@@ -1,10 +1,11 @@
 //! Grow static branches on the CPU; leaves remain individually culled SDF sheets.
 use crate::{
     home::{DEFAULT_LIGHT_COLOR, Kind, Material, Object},
+    parallel,
     scene::{leaf_height, leaf_profile},
 };
 use core::f32::consts::PI;
-use isthmus::glam::{UVec3, Vec3, vec2, vec3};
+use isthmus::glam::{Vec3, vec2, vec3};
 
 struct Growth<'scene> {
     objects: &'scene mut Vec<Object>,
@@ -28,9 +29,6 @@ impl Growth<'_> {
                 cos * self.plant.rotation.y - sin * self.plant.rotation.x,
             ),
             kind,
-            surface_cache: u32::MAX,
-            surface_origin: Vec3::ZERO,
-            surface_grid: UVec3::ZERO,
             emission: 0.0,
             emission_color: DEFAULT_LIGHT_COLOR,
             exterior: Vec3::ZERO,
@@ -327,7 +325,7 @@ impl Growth<'_> {
     }
 }
 
-pub(super) fn compile(objects: Vec<Object>) -> Vec<Object> {
+pub(super) fn compile(objects: &[Object]) -> Vec<Object> {
     let walls: Vec<_> = objects
         .iter()
         .copied()
@@ -343,10 +341,18 @@ pub(super) fn compile(objects: Vec<Object>) -> Vec<Object> {
             o
         })
         .collect();
-    let mut result = Vec::with_capacity(objects.len() + 1800);
-    for plant in objects {
-        result.push(plant);
-        let mut growth = Growth { objects: &mut result, plant, walls: &walls };
+    // Each plant grows on its own, so they grow in parallel and are gathered in authored order.
+    let grown = parallel::map(objects.len(), |index| {
+        let plant = objects[index];
+        let mut result = vec![plant];
+        // Only walls the plant can reach can push its growth, so the rest are not checked for every leaf.
+        let reach = plant.size.length() * 1.5 + 0.3;
+        let near: Vec<Object> = walls
+            .iter()
+            .copied()
+            .filter(|wall| ((plant.pos - wall.pos).abs() - wall.size * 0.5).max(Vec3::ZERO).length() < reach)
+            .collect();
+        let mut growth = Growth { objects: &mut result, plant, walls: &near };
         match plant.kind {
             Kind::TrailingPlant => growth.trailing(),
             Kind::Plant => growth.tree(),
@@ -356,8 +362,9 @@ pub(super) fn compile(objects: Vec<Object>) -> Vec<Object> {
             Kind::Alocasia => growth.alocasia(),
             _ => {}
         }
-    }
-    result
+        result
+    });
+    grown.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -379,7 +386,7 @@ mod tests {
                         Object::new(Kind::Box, vec3(-0.05, 0.0, 1.2), vec3(0.10, 8.0, 2.4), Material::Paint),
                         Object::new(Kind::Box, vec3(0.0, -0.05, 1.2), vec3(8.0, 0.10, 2.4), Material::Paint),
                     ];
-                    let parts = compile(vec![walls[0], walls[1], plant]);
+                    let parts = compile(&[walls[0], walls[1], plant]);
                     for part in &parts[3..] {
                         let world = |p: Vec3| {
                             part.pos

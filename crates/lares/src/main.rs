@@ -1,4 +1,8 @@
-use lares::bake::ensure_assets;
+use lares::{
+    bake::load_or_bake,
+    home::rooms,
+    render::{Scene, SunSettings},
+};
 use std::{env, process::ExitCode};
 use tracing::error;
 
@@ -6,10 +10,11 @@ fn main() -> ExitCode {
     lares::init_logging();
     // The bake command can run without a Wayland display.
     if env::args().any(|argument| argument == "--bake") {
-        return match ensure_assets() {
-            Ok(()) => ExitCode::SUCCESS,
+        let scene = Scene::new_at(&rooms(), 0.0, SunSettings::default());
+        return match load_or_bake(&scene) {
+            Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
-                error!(%error, "could not bake lighting assets");
+                error!(%error, "could not bake lighting");
                 ExitCode::FAILURE
             }
         };

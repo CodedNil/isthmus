@@ -33,7 +33,7 @@ impl Shader {
                     let value = quote!(#isthmus::Image::new(#image, *__isthmus_sampler));
                     if matches!(ty, Type::Reference(_)) { quote!(&#value) } else { value }
                 }
-                UploadKind::Slice => quote!(crate::ShaderSlice::from_words(__words, __data.#name)),
+                UploadKind::Slice => quote!(crate::ShaderSlice::from_words(__words, __resident, __data.#name)),
                 UploadKind::Data => quote!(<#ty as #isthmus::Sent>::restore(__data.#name, __shared)),
             };
             let annotation = kind.is_slice().then(|| {
@@ -44,10 +44,11 @@ impl Shader {
             });
             quote!(let #name #annotation = #value;)
         });
-        let raw = self.blend == "Raw";
+        let raw = self.blend == "Raw" || self.blend == "Accumulate";
         let (vertex_name, fragment_name) = (self.vertex_entry(), self.fragment_entry());
         let (vertex_ident, fragment_ident) = (format_ident!("{vertex_name}"), format_ident!("{fragment_name}"));
         let (frame_set, frame_binding, shared_binding) = (abi::FRAME_SET, abi::FRAME_BINDING, abi::SHARED_BINDING);
+        let resident_binding = abi::RESIDENT_BINDING;
         let (image_set, sampler_binding, image_binding) = (abi::IMAGE_SET, abi::SAMPLER_BINDING, abi::IMAGE_BINDING);
         let image_table = self.images().next().is_some().then(|| {
             quote! {
@@ -57,6 +58,17 @@ impl Shader {
                 __isthmus_images: &#isthmus::spirv_std::RuntimeArray<#isthmus::spirv_std::image::Image2d>,
             }
         });
+        let depth_mode = self.depth.then(|| quote!(, depth_replacing, depth_greater));
+        let (depth_output, function, depth_argument) = if self.depth {
+            (quote!(#[spirv(frag_depth)] __depth: &mut f32,), quote!(fragment_depth), quote!(, __depth))
+        } else {
+            (quote!(), quote!(fragment), quote!())
+        };
+        let finish = quote! {
+            #isthmus::__private::#function::<#program, _>(
+                __frame, __fragment, #shape, #paint, #raw, __out #depth_argument
+            );
+        };
         quote! {
             #payload
             #[#isthmus::spirv_std::spirv(vertex(entry_point_name = #vertex_name))]
@@ -73,20 +85,22 @@ impl Shader {
                     __position, __uv, __out_draw,
                 );
             }
-            #[#isthmus::spirv_std::spirv(fragment(entry_point_name = #fragment_name))]
+            #[#isthmus::spirv_std::spirv(fragment(entry_point_name = #fragment_name #depth_mode))]
             pub fn #fragment_ident(
                 #[spirv(frag_coord)] __coord: #isthmus::glam::Vec4,
                 #[spirv(location = 0)] __uv: #isthmus::glam::Vec2,
                 #[spirv(location = 1, flat)] __draw: u32,
                 #[spirv(location = 0)] __out: &mut #isthmus::glam::Vec4,
+                #depth_output
                 #[spirv(storage_buffer, descriptor_set = #frame_set, binding = #frame_binding)] __words: &[u32],
                 #[spirv(storage_buffer, descriptor_set = #frame_set, binding = #shared_binding)] __shared: &[u32],
+                #[spirv(storage_buffer, descriptor_set = #frame_set, binding = #resident_binding)] __resident: &[u32],
                 #image_table
             ) {
                 let (__frame, __data, __fragment) =
                     #isthmus::__private::fragment_input::<#program, #payload_type>(__words, __draw, __coord, __uv);
                 #(#bindings)*
-                #isthmus::__private::fragment::<#program, _>(__frame, __fragment, #shape, #paint, #raw, __out);
+                #finish
             }
         }
     }

@@ -24,6 +24,9 @@ pub enum Blend {
     Add,
     /// Replaces the destination with the source output.
     Replace,
+    /// Adds every raw fragment channel, alpha included, to the destination: for accumulating samples, such as a
+    /// progressive render into a floating-point target, without premultiplication or coverage weighting.
+    Accumulate,
     /// Stores raw fragment channels without blending, alpha premultiplication,
     /// or coverage multiplication. Intended for offscreen data textures.
     Raw,
@@ -44,6 +47,8 @@ pub struct ShaderEntry {
     pub(crate) images: usize,
     /// Optional offscreen attachment format; otherwise the presentation format.
     pub(crate) format: Option<crate::TextureFormat>,
+    /// Whether the shader is depth tested and writes its own depth.
+    pub(crate) depth: bool,
 }
 
 #[cfg(not(target_arch = "spirv"))]
@@ -58,9 +63,10 @@ impl ShaderEntry {
         blend: Blend,
         images: usize,
         format: Option<crate::TextureFormat>,
+        depth: bool,
         entries: [&'static str; 2],
         code: [&'static [u8]; 2],
     ) -> Self {
-        Self { code, entries, name, blend, images, format }
+        Self { code, entries, name, blend, images, format, depth }
     }
 }

@@ -120,6 +120,14 @@ impl Drop for NativeSurface {
     }
 }
 
+/// Descriptor sets for devices without descriptor heaps, such as phones: one set of storage buffers, and one with the
+/// sampler and a partially bound image table, at the same set and binding numbers the shaders use.
+pub struct Classic {
+    pub sets: [vk::DescriptorSetLayout; 2],
+    pub layout: vk::PipelineLayout,
+    pub sampler: vk::Sampler,
+}
+
 pub struct Device {
     pub vulkan: Rc<Vulkan>,
     pub physical: vk::PhysicalDevice,
@@ -128,57 +136,104 @@ pub struct Device {
     pub queue: vk::Queue,
     pub family: u32,
     pub max_images: u32,
-    pub heap: ext::descriptor_heap::Device,
-    pub heap_properties: vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>,
+    /// Descriptor heaps where supported; otherwise [`Self::classic`] holds descriptor set layouts.
+    pub heap: Option<(ext::descriptor_heap::Device, vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>)>,
+    pub classic: Option<Classic>,
     pub swapchain: Option<khr::swapchain::Device>,
     pub present_fences: bool,
+    /// Pipeline statistics, such as register counts, when `ISTHMUS_PIPELINE_STATS` is set.
+    pub statistics: Option<khr::pipeline_executable_properties::Device>,
     debug: Option<ext::debug_utils::Device>,
     fault: Option<ext::device_fault::Device>,
     fault_reported: Cell<bool>,
 }
 
+/// One physical device that can run Isthmus, and how.
+struct Candidate {
+    physical: vk::PhysicalDevice,
+    properties: vk::PhysicalDeviceProperties,
+    family: u32,
+    max_images: u32,
+    heap: Option<vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>>,
+    extensions: Vec<vk::ExtensionProperties>,
+}
+
+/// The most sampled images one classic descriptor table holds.
+const CLASSIC_IMAGES: u32 = 1024;
+
 impl Device {
-    pub fn new(vulkan: Rc<Vulkan>, surface: Option<vk::SurfaceKHR>, images: usize) -> Result<Rc<Self>, SetupError> {
+    pub fn new(
+        vulkan: Rc<Vulkan>,
+        surface: Option<vk::SurfaceKHR>,
+        images: usize,
+        accepts: fn(&vk::PhysicalDeviceProperties) -> bool,
+    ) -> Result<Rc<Self>, SetupError> {
         let instance = &vulkan.instance;
+        // Descriptor sets can be forced on desktops, to test the path phones take.
+        let force_classic = env::var("ISTHMUS_DESCRIPTORS").as_deref() == Ok("classic");
         // SAFETY: the instance is live.
         let devices = unsafe { instance.enumerate_physical_devices() }?;
         let mut candidates = Vec::new();
         for physical in devices {
             // SAFETY: enumeration returned this physical device from the live instance.
             let properties = unsafe { instance.get_physical_device_properties(physical) };
-            if properties.api_version < vk::API_VERSION_1_4 {
+            if properties.api_version < vk::API_VERSION_1_3 || !accepts(&properties) {
                 continue;
             }
             // SAFETY: this physical device belongs to the live instance.
             let extensions = unsafe { instance.enumerate_device_extension_properties(physical) }?;
             let supports = |name| extensions.iter().any(|extension| extension.extension_name_as_c_str() == Ok(name));
-            if !supports(ext::descriptor_heap::NAME) || (surface.is_some() && !supports(khr::swapchain::NAME)) {
+            if surface.is_some() && !supports(khr::swapchain::NAME) {
                 continue;
             }
+            let heap_extension =
+                !force_classic && properties.api_version >= vk::API_VERSION_1_4 && supports(ext::descriptor_heap::NAME);
             let mut indexing = vk::PhysicalDeviceVulkan12Features::default();
+            let mut modern = vk::PhysicalDeviceVulkan13Features::default();
             let mut heap_features = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
-            // SAFETY: the indexing features are initialized and live through the query.
+            // SAFETY: the feature structs are initialized and live through the query.
             let features = unsafe { vk::PhysicalDeviceFeatures2::default().extend(&mut indexing) };
-            // SAFETY: the heap features start with an empty chain and live through the query.
-            let mut features = unsafe { features.extend(&mut heap_features) };
+            // SAFETY: the Vulkan 1.3 features start with an empty chain and live through the query.
+            let features = unsafe { features.extend(&mut modern) };
+            let mut features = if heap_extension {
+                // SAFETY: the heap features start with an empty chain and live through the query.
+                unsafe { features.extend(&mut heap_features) }
+            } else {
+                features
+            };
             // SAFETY: the chain and physical device are live.
             unsafe {
                 instance.get_physical_device_features2(physical, &mut features);
             }
             if indexing.runtime_descriptor_array == 0
                 || indexing.shader_sampled_image_array_non_uniform_indexing == 0
-                || heap_features.descriptor_heap == 0
+                || indexing.buffer_device_address == 0
+                || indexing.vulkan_memory_model == 0
+                || modern.dynamic_rendering == 0
+                || modern.synchronization2 == 0
             {
                 continue;
             }
-            let mut heap_properties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
-            // SAFETY: the output properties are initialized and live through the query.
-            let mut output = unsafe { vk::PhysicalDeviceProperties2::default().extend(&mut heap_properties) };
-            // SAFETY: the physical device and output chain are live.
-            unsafe {
-                instance.get_physical_device_properties2(physical, &mut output);
-            }
-            let max_images = super::heap::Layout::max_images(&heap_properties);
+            let (heap, max_images) = if heap_extension && heap_features.descriptor_heap != 0 {
+                let mut heap_properties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
+                // SAFETY: the output properties are initialized and live through the query.
+                let mut output = unsafe { vk::PhysicalDeviceProperties2::default().extend(&mut heap_properties) };
+                // SAFETY: the physical device and output chain are live.
+                unsafe {
+                    instance.get_physical_device_properties2(physical, &mut output);
+                }
+                (Some(heap_properties), super::heap::Layout::max_images(&heap_properties))
+            } else {
+                if indexing.descriptor_binding_partially_bound == 0 {
+                    continue;
+                }
+                let limits = properties.limits;
+                let table = limits
+                    .max_per_stage_descriptor_sampled_images
+                    .min(limits.max_descriptor_set_sampled_images)
+                    .min(CLASSIC_IMAGES);
+                (None, table)
+            };
             if max_images < (images as u32).max(1) {
                 continue;
             }
@@ -196,24 +251,31 @@ impl Device {
                 {
                     continue;
                 }
-                candidates.push((physical, properties, family, max_images, heap_properties, extensions));
+                candidates.push(Candidate { physical, properties, family, max_images, heap, extensions });
                 break;
             }
         }
-        let (physical, properties, family, max_images, heap_properties, available) = candidates
-            .into_iter()
-            .max_by_key(|(_, properties, ..)| match properties.device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                vk::PhysicalDeviceType::CPU => 0,
-                _ => 1,
-            })
-            .ok_or_else(|| {
-                SetupError::Vulkan("need Vulkan 1.4 with descriptor heaps and sampled-image descriptor indexing".into())
-            })?;
+        let Candidate { physical, properties, family, max_images, heap: heap_properties, extensions: available } =
+            candidates
+                .into_iter()
+                .max_by_key(|candidate| match candidate.properties.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                    vk::PhysicalDeviceType::CPU => 0,
+                    _ => 1,
+                })
+                .ok_or_else(|| {
+                    SetupError::Vulkan(
+                        "need Vulkan 1.3 with dynamic rendering, descriptor indexing and the Vulkan memory model"
+                            .into(),
+                    )
+                })?;
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-        let mut extensions = vec![ext::descriptor_heap::NAME.as_ptr()];
+        let mut extensions = Vec::new();
+        if heap_properties.is_some() {
+            extensions.push(ext::descriptor_heap::NAME.as_ptr());
+        }
         if surface.is_some() {
             extensions.push(khr::swapchain::NAME.as_ptr());
         }
@@ -245,10 +307,18 @@ impl Device {
             extensions.push(ext::device_fault::NAME.as_ptr());
         }
         let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(fault_reports);
+        let statistics =
+            env::var_os("ISTHMUS_PIPELINE_STATS").is_some() && supports(khr::pipeline_executable_properties::NAME);
+        if statistics {
+            extensions.push(khr::pipeline_executable_properties::NAME.as_ptr());
+        }
+        let mut executable =
+            vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(statistics);
         let mut modern = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
         let mut indexing = vk::PhysicalDeviceVulkan12Features::default()
             .runtime_descriptor_array(true)
             .shader_sampled_image_array_non_uniform_indexing(true)
+            .descriptor_binding_partially_bound(heap_properties.is_none())
             .buffer_device_address(true)
             .vulkan_memory_model(true);
         let mut core = vk::PhysicalDeviceVulkan14Features::default().maintenance5(true);
@@ -258,10 +328,14 @@ impl Device {
         let info = unsafe { info.extend(&mut modern) };
         // SAFETY: the Vulkan 1.2 feature struct extends this device create info.
         let info = unsafe { info.extend(&mut indexing) };
-        // SAFETY: the Vulkan 1.4 feature struct extends this device create info.
-        let info = unsafe { info.extend(&mut core) };
-        // SAFETY: the heap feature struct extends this device create info.
-        let info = unsafe { info.extend(&mut heap_features) };
+        let info = if heap_properties.is_some() {
+            // SAFETY: descriptor heaps need Vulkan 1.4, whose feature struct extends this create info.
+            let info = unsafe { info.extend(&mut core) };
+            // SAFETY: the heap feature struct extends this device create info.
+            unsafe { info.extend(&mut heap_features) }
+        } else {
+            info
+        };
         let info = if present_fences {
             // SAFETY: the queried presentation extension is enabled and its feature struct is live.
             unsafe { info.extend(&mut presentation) }
@@ -274,17 +348,26 @@ impl Device {
         } else {
             info
         };
+        let info = if statistics {
+            // SAFETY: the statistics extension is enabled and its feature struct is live.
+            unsafe { info.extend(&mut executable) }
+        } else {
+            info
+        };
         // SAFETY: the instance and selected device are live, and the requested features are supported.
         let raw = unsafe { instance.create_device(physical, &info, None) }?;
         // SAFETY: queue zero was requested in this family.
         let queue = unsafe { raw.get_device_queue(family, 0) };
-        let heap = ext::descriptor_heap::Device::load(instance, &raw);
+        let heap = heap_properties.map(|properties| (ext::descriptor_heap::Device::load(instance, &raw), properties));
+        let classic = if heap.is_none() { Some(Classic::new(&raw, max_images)?) } else { None };
         let swapchain = surface.map(|_| khr::swapchain::Device::load(instance, &raw));
         let debug = vulkan.debug_labels.then(|| ext::debug_utils::Device::load(instance, &raw));
         let fault = fault_reports.then(|| ext::device_fault::Device::load(instance, &raw));
+        let statistics = statistics.then(|| khr::pipeline_executable_properties::Device::load(instance, &raw));
         tracing::debug!(
             present_fences,
             fault_reports,
+            heaps = heap.is_some(),
             debug_labels = vulkan.debug_labels,
             "Vulkan diagnostics and presentation"
         );
@@ -297,9 +380,10 @@ impl Device {
             family,
             max_images,
             heap,
-            heap_properties,
+            classic,
             swapchain,
             present_fences,
+            statistics,
             debug,
             fault,
             fault_reported: Cell::new(false),
@@ -371,9 +455,78 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if let Some(classic) = &self.classic {
+            // SAFETY: pipelines using the sampler were destroyed with the Gpu, which waits for its submissions.
+            unsafe {
+                self.raw.destroy_sampler(classic.sampler, None);
+            }
+            // SAFETY: as above, nothing uses the layout any more.
+            unsafe {
+                self.raw.destroy_pipeline_layout(classic.layout, None);
+            }
+            for set in classic.sets {
+                // SAFETY: as above, nothing uses the set layouts any more.
+                unsafe {
+                    self.raw.destroy_descriptor_set_layout(set, None);
+                }
+            }
+        }
         // SAFETY: resources hold references, and Gpu waits for its submissions before releasing them.
         unsafe {
             self.raw.destroy_device(None);
         }
+    }
+}
+
+impl Classic {
+    fn new(device: &ash::Device, images: u32) -> Result<Self, vk::Result> {
+        use isthmus_abi as abi;
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        let buffers: Vec<_> = (0..abi::BUFFER_COUNT as u32)
+            .map(|binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(abi::FRAME_BINDING + binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(stages)
+            })
+            .collect();
+        let image_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(abi::SAMPLER_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(stages),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(abi::IMAGE_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(images)
+                .stage_flags(stages),
+        ];
+        let image_flags = [vk::DescriptorBindingFlags::empty(), vk::DescriptorBindingFlags::PARTIALLY_BOUND];
+        let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&image_flags);
+        // SAFETY: the bindings describe valid descriptor types for this device.
+        let frame = unsafe {
+            device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&buffers), None)
+        }?;
+        let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&image_bindings);
+        // SAFETY: the binding flags extend this create info and live through the call.
+        let info = unsafe { info.extend(&mut flags) };
+        // SAFETY: partially bound image tables are a supported, enabled feature.
+        let table = unsafe { device.create_descriptor_set_layout(&info, None) }?;
+        let sets = [frame, table];
+        // SAFETY: both set layouts are live.
+        let layout = unsafe {
+            device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)
+        }?;
+        let sampler = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        // SAFETY: the sampler create info is valid for this device.
+        let sampler = unsafe { device.create_sampler(&sampler, None) }?;
+        Ok(Self { sets, layout, sampler })
     }
 }

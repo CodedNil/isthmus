@@ -1,6 +1,9 @@
 //! Host-side images: shared RGBA8 pixels, or the identity of a texture a renderer owns.
 use super::straight;
-use crate::glam::{self, Vec4};
+use crate::{
+    TextureFormat,
+    glam::{self, Vec4},
+};
 use std::sync::Arc;
 
 /// Shared image pixels or an identity registered with a renderer.
@@ -8,6 +11,8 @@ use std::sync::Arc;
 pub struct Image {
     pub(crate) size: [u32; 2],
     pub(crate) pixels: Arc<[u8]>,
+    /// How the texels are stored; RGBA8 unless made with [`Image::data`].
+    pub(crate) format: TextureFormat,
 }
 
 impl Image {
@@ -41,7 +46,7 @@ impl Image {
             size.into_iter().try_fold(4usize, |bytes, dimension| bytes.checked_mul(dimension as usize)),
             "RGBA8 image data has the wrong length"
         );
-        Self { size, pixels }
+        Self { size, pixels, format: TextureFormat::Rgba8Unorm }
     }
 
     /// Samples straight RGBA after filtering premultiplied pixels to avoid transparent-edge halos.
@@ -56,9 +61,23 @@ impl Image {
         )
     }
 
+    /// Texels in any texture format, uploaded as given: for data the GPU filters, such as half-float fields.
+    /// Only RGBA8 images can also be sampled on the CPU.
+    pub fn data(size: [u32; 2], format: TextureFormat, texels: impl Into<Arc<[u8]>>) -> Self {
+        let texels = texels.into();
+        assert!(size[0] > 0 && size[1] > 0, "image dimensions must be non-zero");
+        assert_eq!(
+            texels.len(),
+            size[0] as usize * size[1] as usize * format.texel_bytes(),
+            "image data has the wrong length for its format"
+        );
+        Self { size, pixels: texels, format }
+    }
+
     /// Filters the stored channels directly, for depth/moment data textures.
     pub fn sample_raw(&self, uv: glam::Vec2) -> Vec4 {
         let pixels = self.pixels().expect("GPU images cannot be sampled on the CPU");
+        assert_eq!(self.format, TextureFormat::Rgba8Unorm, "only RGBA8 images are sampled on the CPU");
         let size = glam::IVec2::from_array(self.size.map(|value| value as i32));
         let pixel = |point: glam::IVec2| {
             let point = point.clamp(glam::IVec2::ZERO, size - 1);

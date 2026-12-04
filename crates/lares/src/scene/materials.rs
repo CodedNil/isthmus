@@ -39,7 +39,8 @@ impl Default for Surface {
     }
 }
 
-pub(super) const fn family(kind: Material) -> u32 {
+#[cfg(test)]
+const fn family(kind: Material) -> u32 {
     match kind {
         Material::Wood | Material::Maple | Material::MapleHorizontal | Material::Floorboards => 1,
         Material::Carpet | Material::Fabric | Material::Satin | Material::Knit | Material::Shag => 2,

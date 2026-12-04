@@ -9,19 +9,19 @@ pub(super) fn inverse(direction: Vec3) -> Vec3 {
     vec3(component(direction.x), component(direction.y), component(direction.z))
 }
 
-pub(super) struct Ray {
+pub struct Ray {
     origin: Vec3,
     inverse: Vec3,
 }
 
 impl Ray {
-    pub(super) fn new(origin: Vec3, direction: Vec3) -> Self {
+    pub(crate) fn new(origin: Vec3, direction: Vec3) -> Self {
         let inverse = inverse(direction);
         Self { origin, inverse }
     }
 
     #[inline(never)]
-    pub(super) fn bounds(&self, min: Vec3, max: Vec3) -> (f32, f32) {
+    pub(crate) fn bounds(&self, min: Vec3, max: Vec3) -> (f32, f32) {
         let a = (min - self.origin) * self.inverse;
         let b = (max - self.origin) * self.inverse;
         let parallel = self.inverse.cmpeq(Vec3::ZERO);
@@ -49,7 +49,15 @@ pub fn march(
     for _ in 0..192 {
         // Primary rays stop within 0.1 pixel; shadow and depth queries pass pixel_angle = 0 for an exact tolerance.
         let epsilon = (travelled * pixel_angle * 0.08).max_num(MIN_HIT_DISTANCE).min_num(0.002);
-        let radius = distance(origin + direction * travelled).abs();
+        let signed = distance(origin + direction * travelled);
+        // A relaxed step that lands inside a surface steps back; an unrelaxed one cannot cross it.
+        if signed < 0.0 && step > previous {
+            travelled -= step - previous;
+            previous = 0.0;
+            step = 0.0;
+            continue;
+        }
+        let radius = signed.max_num(0.0);
         if previous + radius < step {
             travelled -= step - previous;
             previous = 0.0;
@@ -102,7 +110,7 @@ fn overlap(a: Vec2, b: Vec2) -> Vec2 {
 
 /// Exact intersection with the cupped leaf, as two half-leaves of quadratic inequalities.
 #[inline(never)]
-pub(super) fn leaf(origin: Vec3, direction: Vec3, size: Vec3, enter: f32, exit: f32, shield: bool) -> f32 {
+pub fn leaf(origin: Vec3, direction: Vec3, size: Vec3, enter: f32, exit: f32, shield: bool) -> f32 {
     let o = decor::leaf_frame(origin, size);
     let d = decor::leaf_frame(direction, size);
     let length = size.x * 0.5;
@@ -156,7 +164,7 @@ pub(super) fn leaf(origin: Vec3, direction: Vec3, size: Vec3, enter: f32, exit: 
 }
 
 #[inline(never)]
-pub(super) fn stem(o: Vec3, d: Vec3, size: Vec3) -> f32 {
+pub fn stem(o: Vec3, d: Vec3, size: Vec3) -> f32 {
     let radius = stem_radius(size);
     let length = size.length();
     let axis = size / length.max_num(1.0e-8);

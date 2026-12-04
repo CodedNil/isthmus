@@ -4,8 +4,9 @@ pub use error::{RenderError, SetupError};
 pub use frame::Frame;
 pub use images::TextureFormat;
 pub use renderer::{Render, Renderer};
+pub use resident::Resident;
 pub use setup::Window;
-pub use shader::{Record, Shader, Shaped, Upload};
+pub use shader::{PaintOutput, Record, Shader, Shaped, Upload};
 pub use surface::SurfaceHandle;
 #[cfg(feature = "wayland")]
 pub use wayland::WaylandWindow;
@@ -19,6 +20,7 @@ mod heap;
 mod images;
 mod pipelines;
 mod renderer;
+mod resident;
 mod setup;
 mod shader;
 mod surface;

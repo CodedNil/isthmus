@@ -49,6 +49,11 @@ impl<'draw, 'value: 'draw> Upload<'draw> for &'value Image {
 
 impl<'draw, T: ShaderData> Upload<'draw> for &[T] {
     fn upload(self, record: &mut Record<'draw>) {
+        let resident = record.gpu.resident.borrow().find(self.as_ptr() as usize, self.len(), T::WORDS);
+        if let Some(range) = resident {
+            record.push(range);
+            return;
+        }
         let words = &mut record.arena().words;
         let range = [
             u32::try_from(words.len()).expect("frame words exceed u32"),
@@ -87,6 +92,8 @@ pub struct Shader<'draw, P: Program> {
     name: &'static str,
     blend: Blend,
     format: Option<crate::TextureFormat>,
+    depth: bool,
+    near: f32,
     record: Record<'draw>,
 }
 
@@ -95,9 +102,19 @@ impl<P: Program> Frame<'_, P> {
     pub fn shader(&mut self, name: &'static str) -> Shader<'_, P> {
         let mut payload = mem::take(&mut self.gpu.scratch);
         payload.clear();
-        payload.resize(<[Vec2; 4]>::WORDS, 0);
+        // The region to rasterize, then the draw's nearest depth.
+        payload.resize(<[Vec2; 4]>::WORDS + 1, 0);
         let record = Record { gpu: &mut *self.gpu, payload, images: SmallVec::new() };
-        Shader { surface: &mut *self.surface, state: self.state, name, blend: Blend::Over, format: None, record }
+        Shader {
+            surface: &mut *self.surface,
+            state: self.state,
+            name,
+            blend: Blend::Over,
+            format: None,
+            depth: false,
+            near: 0.0,
+            record,
+        }
     }
 }
 
@@ -145,8 +162,8 @@ pub struct Shaped<'draw, P: Program, S> {
 
 impl<P: Program, S: Primitive> Shaped<'_, P, S> {
     /// The colour of each pixel the shape covers. The GPU runs this once per pixel; the CPU only checks it.
-    pub fn paint(self, _: impl FnOnce(ShaderFrame<P>, Fragment<S::Sample>) -> Vec4) {
-        let Shader { surface, name, blend, format, mut record, .. } = self.shader;
+    pub fn paint<O: PaintOutput>(self, _: impl FnOnce(ShaderFrame<P>, Fragment<S::Sample>) -> O) {
+        let Shader { surface, name, blend, format, depth, near, mut record, .. } = self.shader;
         let Some(region) = self.region else {
             record.gpu.scratch = record.payload;
             return;
@@ -160,11 +177,37 @@ impl<P: Program, S: Primitive> Shaped<'_, P, S> {
             return;
         }
         debug_assert!(
-            P::SHADERS[index].blend == blend && P::SHADERS[index].format == format,
+            P::SHADERS[index].blend == blend && P::SHADERS[index].format == format && P::SHADERS[index].depth == depth,
             "shader {name:?} must declare the same blend and format literally, so the build can see them"
         );
         region.write(&mut record.payload, 0);
+        near.write(&mut record.payload, <[Vec2; 4]>::WORDS);
         record.gpu.emit(surface, index, &record.payload, &record.images);
         record.gpu.scratch = record.payload;
+    }
+}
+
+/// What a paint closure returns: a colour, or with [`Shader::depth`], a colour and its depth in [0, 1].
+pub trait PaintOutput {}
+
+impl PaintOutput for Vec4 {}
+
+impl PaintOutput for (Vec4, f32) {}
+
+impl<P: Program> Shader<'_, P> {
+    /// Depth-tests the draw against earlier draws on the surface: its paint returns `(colour, depth)`, and only the
+    /// nearest depth so far is kept. Every draw on a surface that uses depth must use it. The build reads this too.
+    pub const fn depth(mut self) -> Self {
+        self.depth = true;
+        self
+    }
+}
+
+impl<P: Program> Shader<'_, P> {
+    /// The nearest depth the draw can write, in [0, 1]. With [`Self::depth`], fragments behind what is already drawn
+    /// there are rejected before the shader runs, so it must never write a depth nearer than this.
+    pub const fn near(mut self, depth: f32) -> Self {
+        self.near = depth;
+        self
     }
 }

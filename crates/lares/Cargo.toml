@@ -4,20 +4,19 @@ license.workspace = true
 name = "lares"
 version = "0.1.0"
 
+[lib]
+# The Android app is the library, loaded by the system's native activity.
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 # Workspace crates
-isthmus = { workspace = true, features = ["wayland"] }
+isthmus.workspace = true
 isthmus_2d.workspace = true
 
 # Scene data and baked lighting
 bitflags = "2.13.2"
-flate2.workspace = true
-
-# Wayland
-calloop.workspace = true
-calloop-wayland-source.workspace = true
-wayland-client.workspace = true
-wayland-protocols = { workspace = true, features = ["unstable"] }
+half = "2.7.1"
+bytemuck.workspace = true
 
 # Async runtime and networking
 futures-util.workspace = true
@@ -32,6 +31,20 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Wayland
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+isthmus = { workspace = true, features = ["wayland"] }
+wayland-client.workspace = true
+wayland-protocols = { workspace = true, features = ["unstable"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Native activity, window and log
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", features = ["rwh_06"] }
+ndk-sys = "0.6"
+raw-window-handle = "0.6"
 [build-dependencies]
 # Shader compilation
 isthmus_build.workspace = true

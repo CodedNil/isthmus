@@ -17,8 +17,8 @@ pub use frame::{FrameState, ShaderFrame};
 pub use host::WaylandWindow;
 #[cfg(not(target_arch = "spirv"))]
 pub use host::{
-    Arena, Frame, Record, Render, RenderError, Renderer, SetupError, Shader, Shaped, SurfaceHandle, TextureFormat,
-    Upload, Window,
+    Arena, Frame, PaintOutput, Record, Render, RenderError, Renderer, Resident, SetupError, Shader, Shaped,
+    SurfaceHandle, TextureFormat, Upload, Window,
 };
 pub use image::Image;
 pub use isthmus_macros::{ShaderData, program};
@@ -58,7 +58,7 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod __private {
     #[cfg(target_arch = "spirv")]
-    pub use crate::gpu::{ShaderSlice, fragment, fragment_input, vertex};
+    pub use crate::gpu::{ShaderSlice, fragment, fragment_depth, fragment_input, vertex};
     #[cfg(not(target_arch = "spirv"))]
     pub use crate::program::ShaderEntry;
 }

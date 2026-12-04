@@ -167,7 +167,7 @@ pub(super) fn shade(
 }
 
 #[inline(never)]
-pub(super) fn display(color: Vec3, exposure: f32) -> Vec3 {
+pub fn display(color: Vec3, exposure: f32) -> Vec3 {
     let x = color * exposure;
     let mapped = ((x * (x * 2.51 + 0.03)) / (x * (x * 2.43 + 0.59) + 0.14)).clamp_num(Vec3::ZERO, Vec3::ONE);
     // Output is display-referred; the canvas uses an unorm target.

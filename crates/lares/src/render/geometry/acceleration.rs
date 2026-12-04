@@ -1,22 +1,19 @@
-//! Stackless SDF acceleration shared by view, visibility and lighting rays.
+//! The compiled scene: its objects, a BVH for CPU tools, the moving objects and the state of every light source.
 use crate::{
     home::{Kind, Object, Room},
-    irradiance,
     render::{
         geometry::{
-            layout, light_culling,
+            layout,
             motion::{MOVERS, Mover},
             plants,
         },
         light::sun::{Sun, SunSettings},
     },
-    scene,
 };
 use isthmus::{
     ShaderData,
     glam::{UVec4, Vec3},
 };
-use std::{fs, io};
 
 #[derive(Clone, Copy, ShaderData)]
 pub struct Node {
@@ -33,21 +30,16 @@ pub struct Scene {
     pub objects: Vec<Object>,
     pub nodes: Vec<Node>,
     pub lights: Vec<u32>,
-    pub light_masks: Vec<u32>,
-    pub contacts: Vec<u32>,
     /// The object reflected rays follow, or 0 when the home has no mirror.
     pub mirror: u32,
+    /// Changes whenever a light source or a moving object changes, so the cache is recomposed.
     pub lighting_revision: u64,
     light_entities: Vec<(&'static str, u32)>,
     movers: Vec<Mover>,
     pub radius: f32,
     pub sun: Sun,
     pub sun_settings: SunSettings,
-    indirect: irradiance::Cache,
     clock: f64,
-    last_bake: f64,
-    pub grid: irradiance::Grid,
-    pub probes: Vec<irradiance::Probe>,
 }
 
 impl Scene {
@@ -56,56 +48,16 @@ impl Scene {
         source_signature(rooms)
     }
 
-    pub fn encode_light_controls(&mut self) -> Result<Vec<u8>, io::Error> {
-        self.indirect.encode_controls(self.signature, self.sun, &self.objects, &self.nodes)
-    }
-
     pub const fn signature(&self) -> u64 {
         self.signature
     }
 
-    pub fn transport_statistics(&self) -> (usize, usize, usize) {
-        self.indirect.statistics()
-    }
-
-    /// Exposure and white balance for this view's illumination.
-    pub fn camera_settings(&self, eye: Vec3, forward: Vec3, right: Vec3, up: Vec3) -> (f32, Vec3) {
-        scene::camera_settings(self, eye, forward, right, up)
-    }
-
     /// Builds the scene for an explicit clock, so previews and tests are deterministic.
     pub fn new_at(rooms: &[Room], unix_seconds: f64, sun_settings: SunSettings) -> Self {
-        let controls = fs::read(irradiance::bake::baked_dir().join("lighting.bin")).ok();
-        let controls = controls.and_then(|bytes| irradiance::Controls::decode(&bytes, source_signature(rooms)).ok());
-        Self::build_scene(rooms, unix_seconds, sun_settings, controls)
-    }
-
-    /// Builds the scene from baked fixture responses, rejecting stale data.
-    pub fn from_baked_at(
-        rooms: &[Room],
-        unix_seconds: f64,
-        sun_settings: SunSettings,
-        bytes: &[u8],
-    ) -> Result<Self, &'static str> {
-        let controls = irradiance::Controls::decode(bytes, source_signature(rooms))?;
-        Ok(Self::build_scene(rooms, unix_seconds, sun_settings, Some(controls)))
-    }
-
-    fn build_scene(
-        rooms: &[Room],
-        unix_seconds: f64,
-        sun_settings: SunSettings,
-        controls: Option<irradiance::Controls>,
-    ) -> Self {
         let sun = Sun::at_utc(unix_seconds, sun_settings);
-        let (mut objects, nodes, light_entities) = geometry(rooms);
+        let (objects, nodes, light_entities) = geometry(rooms);
         let radius = nodes.first().map_or(0.0, |node| node.min.abs().max(node.max.abs()).length());
-        let min = nodes.first().map_or(Vec3::ZERO, |n| n.min);
-        let max = nodes.first().map_or(Vec3::ONE, |n| n.max);
         let lights: Vec<u32> = (0..objects.len() as u32).filter(|&i| objects[i as usize].is_light()).collect();
-        let light_masks = light_culling::masks(&objects, &nodes, &lights);
-        let contacts = scene::contacts::build(&objects, &nodes, min, max);
-        let signature = source_signature(rooms);
         let mirror = objects.iter().position(|item| item.kind == Kind::Mirror).unwrap_or(0) as u32;
         let movers: Vec<_> = objects
             .iter()
@@ -115,30 +67,30 @@ impl Scene {
             .map(|((index, object), motion)| Mover::new(index, object, motion))
             .collect();
         assert!(movers.len() <= MOVERS, "at most {MOVERS} objects can move");
-        let (grid, mut probes, mut indirect) =
-            irradiance::bake_cached(&mut objects, &nodes, &lights, min, max, sun, controls);
-        indirect.bind_groups(&light_entities);
-        indirect.prepare_controls(sun, &objects, &mut probes);
         Self {
-            signature,
+            signature: source_signature(rooms),
             sun,
             sun_settings,
-            indirect,
             clock: unix_seconds,
-            last_bake: unix_seconds,
             objects,
             nodes,
             lights,
-            light_masks,
-            contacts,
             mirror,
             lighting_revision: 0,
             light_entities,
             movers,
             radius,
-            grid,
-            probes,
         }
+    }
+
+    /// The scene's bounds.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        self.nodes.first().map_or((Vec3::ZERO, Vec3::ONE), |node| (node.min, node.max))
+    }
+
+    /// Each fixture's object index with the entity that controls it.
+    pub fn light_entity_list(&self) -> Vec<(&'static str, u32)> {
+        self.light_entities.clone()
     }
 
     /// Sets an entity's output in [0, 1] on every fixture in its group, including bounced light.
@@ -146,7 +98,7 @@ impl Scene {
         self.set_light_states(&[(entity_id, brightness)])
     }
 
-    /// Applies several entity changes with one blend of the solved field.
+    /// Applies several entity changes with one recomposition of the cache.
     pub fn set_light_states(&mut self, states: &[(&str, f32)]) -> bool {
         let mut found = false;
         let mut changed = false;
@@ -162,7 +114,6 @@ impl Scene {
         }
         if changed {
             self.lighting_revision = self.lighting_revision.wrapping_add(1);
-            self.indirect.fixture_changes(&self.objects, &mut self.probes);
         }
         found
     }
@@ -182,7 +133,6 @@ impl Scene {
         }
         if changed {
             self.lighting_revision = self.lighting_revision.wrapping_add(1);
-            self.indirect.fixture_changes(&self.objects, &mut self.probes);
         }
         found
     }
@@ -192,7 +142,7 @@ impl Scene {
         &self.movers
     }
 
-    /// Where the moving objects are in `objects`, for the shaders that shadow them; unused slots hold `u32::MAX`.
+    /// Where the moving objects are in `objects`; unused slots hold `u32::MAX`.
     pub fn dynamic_objects(&self) -> UVec4 {
         let mut slots = [u32::MAX; MOVERS];
         for (slot, mover) in slots.iter_mut().zip(&self.movers) {
@@ -201,22 +151,20 @@ impl Scene {
         UVec4::from_array(slots)
     }
 
-    /// Slides a moving object between its authored pose (0) and its moved one (1), restarting sample
-    /// accumulation if it moved. Returns whether any object has that name.
+    /// Slides a moving object between its authored pose (0) and its moved one (1). Returns whether any object has
+    /// that name.
     pub fn set_motion(&mut self, entity_id: &str, progress: f32) -> bool {
         let mut found = false;
         for mover in &self.movers {
             if mover.entity_id == entity_id {
                 found = true;
-                if mover.apply(&mut self.objects, progress) {
-                    self.lighting_revision = self.lighting_revision.wrapping_add(1);
-                }
+                mover.apply(&mut self.objects, progress);
             }
         }
         found
     }
 
-    /// Direct sun updates every second and bounced sun every minute, in small batches.
+    /// Moves the sun to the clock; the light cache follows when the sun has moved far enough.
     pub fn update_time(&mut self, unix_seconds: f64) {
         if !unix_seconds.is_finite() {
             return;
@@ -224,30 +172,17 @@ impl Scene {
         if self.clock as i64 != unix_seconds as i64 {
             self.sun = Sun::at_utc(unix_seconds, self.sun_settings);
         }
-        let jumped = (unix_seconds - self.clock).abs() > 120.0;
         self.clock = unix_seconds;
-        if jumped {
-            self.lighting_revision = self.lighting_revision.wrapping_add(1);
-            // A restored tab can cross sunrise or sunset, so source colours update at once.
-            self.indirect.compose(self.sun, &self.objects, &mut self.probes);
-        }
-        if jumped || (!self.indirect.updating() && (unix_seconds - self.last_bake).abs() >= 60.0) {
-            self.indirect.begin_update();
-            self.last_bake = unix_seconds;
-        }
-        self.indirect.step(self.sun, &self.objects, &self.nodes, &mut self.probes);
     }
 
-    /// Relights immediately, for time jumps and captures.
+    /// Jumps to a time, for captures.
     pub fn set_time(&mut self, unix_seconds: f64) {
         if !unix_seconds.is_finite() {
             return;
         }
         self.clock = unix_seconds;
         self.lighting_revision = self.lighting_revision.wrapping_add(1);
-        self.last_bake = unix_seconds;
         self.sun = Sun::at_utc(unix_seconds, self.sun_settings);
-        self.indirect.relight(self.sun, &self.objects, &self.nodes, &mut self.probes);
     }
 }
 
@@ -292,7 +227,7 @@ fn source_signature(rooms: &[Room]) -> u64 {
 }
 
 fn geometry(rooms: &[Room]) -> (Vec<Object>, Vec<Node>, Vec<(&'static str, u32)>) {
-    let objects = plants::compile(layout::compile(rooms));
+    let objects = plants::compile(&layout::compile(rooms));
     let mut names = rooms.iter().flat_map(|room| room.lights.iter().map(|light| light.entity_id));
     // Fixture bindings follow their objects through the BVH reordering.
     let entities: Vec<_> = objects.iter().map(|o| if o.is_light() { names.next() } else { None }).collect();
@@ -308,8 +243,13 @@ fn geometry(rooms: &[Room]) -> (Vec<Object>, Vec<Node>, Vec<(&'static str, u32)>
         })
         .collect();
     let mut nodes = Vec::with_capacity(leaves.len() * 2);
-    if !leaves.is_empty() {
+    if cfg!(test) && !leaves.is_empty() {
         build(&mut leaves, &mut nodes);
+    } else if !leaves.is_empty() {
+        // Rays walk the grids; only tests walk the hierarchy, so the app keeps just its root for the bounds.
+        let min = leaves.iter().fold(Vec3::splat(f32::MAX), |v, n| v.min(n.min));
+        let max = leaves.iter().fold(Vec3::splat(f32::MIN), |v, n| v.max(n.max));
+        nodes.push(Node { min, max, skip: 1, object: BRANCH });
     }
     // Object IDs keep authored order so baked responses and light slots match baked assets.
     let light_entities =

@@ -31,6 +31,31 @@ rec {
         ];
       };
       cantus = pkgs.callPackage ./crates/cantus/package.nix { inherit rust; };
+      # Lares for Android: the same nightly with the Android standard library, and an SDK with the NDK.
+      androidRust = rust.override {
+        targets = [
+          "aarch64-linux-android"
+          "x86_64-linux-android"
+        ];
+      };
+      androidPkgs = import nixpkgs {
+        inherit system;
+        config = {
+          allowUnfree = true;
+          android_sdk.accept_license = true;
+        };
+      };
+      android = androidPkgs.androidenv.composeAndroidPackages {
+        platformVersions = [ "35" ];
+        buildToolsVersions = [ "35.0.0" ];
+        includeNDK = true;
+        ndkVersions = [ "27.2.12479018" ];
+        # An x86_64 emulator image, to run the APK on this machine.
+        includeEmulator = true;
+        includeSystemImages = true;
+        systemImageTypes = [ "google_apis" ];
+        abiVersions = [ "x86_64" ];
+      };
     in
     {
       packages.${system} = {
@@ -38,18 +63,36 @@ rec {
         default = cantus;
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        name = "isthmus";
-        inputsFrom = [ cantus ];
-        packages = with pkgs; [
-          rust
-          just
-          nixfmt
-          pipewire
-          spirv-tools
-          wireplumber
-        ];
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          name = "isthmus";
+          inputsFrom = [ cantus ];
+          packages = with pkgs; [
+            rust
+            just
+            nixfmt
+            pipewire
+            spirv-tools
+            wireplumber
+          ];
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
+        };
+
+        # `nix develop .#android`, then `just apk`.
+        android = pkgs.mkShell {
+          name = "isthmus-android";
+          inputsFrom = [ cantus ];
+          packages = [
+            androidRust
+            pkgs.just
+            pkgs.jdk17_headless
+            pkgs.zip
+            pkgs.spirv-tools
+          ];
+          ANDROID_HOME = "${android.androidsdk}/libexec/android-sdk";
+          ANDROID_NDK_HOME = "${android.androidsdk}/libexec/android-sdk/ndk/27.2.12479018";
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
+        };
       };
 
       formatter.${system} = pkgs.nixfmt;

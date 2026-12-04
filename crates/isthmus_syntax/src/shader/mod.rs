@@ -19,6 +19,7 @@ pub struct Shader {
     paint: ExprClosure,
     blend: Ident,
     format: Option<Ident>,
+    depth: bool,
     /// The identifier of its fragment entry point, derived from the name.
     entry: String,
 }
@@ -26,7 +27,7 @@ pub struct Shader {
 impl Shader {
     /// A shader from its chain, given the type of each variable the chain sends.
     pub fn new(chain: Chain, types: Vec<Type>) -> syn::Result<Self> {
-        let Chain { name, with, shape, paint, blend, format } = chain;
+        let Chain { name, with, shape, paint, blend, format, depth } = chain;
         for (closure, parameters, shape_of) in
             [(&shape, 1, "|frame| primitive"), (&paint, 2, "|frame, fragment| color")]
         {
@@ -40,7 +41,7 @@ impl Shader {
         let identifier: String =
             name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
         let entry = format!("isthmus_{identifier}");
-        Ok(Self { name, uploads, shape, paint, blend, format, entry })
+        Ok(Self { name, uploads, shape, paint, blend, format, depth, entry })
     }
 
     /// The uploads as typed parameters around the closures, which the build script walks for references. `program`
@@ -70,7 +71,7 @@ impl Shader {
     }
 
     pub fn metadata(&self, isthmus: &TokenStream) -> TokenStream {
-        let (name, blend) = (&self.name, &self.blend);
+        let (name, blend, depth) = (&self.name, &self.blend, self.depth);
         let (vertex, fragment) = (self.vertex_entry(), self.fragment_entry());
         let images = self.images().count();
         let format = self.format.as_ref().map_or_else(
@@ -79,7 +80,7 @@ impl Shader {
         );
         quote!(unsafe {
             ShaderEntry::new(
-                #name, Blend::#blend, #images, #format,
+                #name, Blend::#blend, #images, #format, #depth,
                 [concat!(#vertex, "\0"), concat!(#fragment, "\0")],
                 [
                     include_bytes!(concat!(env!("OUT_DIR"), "/", #vertex, ".spv")),
@@ -107,7 +108,9 @@ impl Shader {
         });
         quote! {
             #[derive(Clone, Copy, #isthmus::ShaderData)]
-            struct #name<#(#parameters),*> { region: [#isthmus::glam::Vec2; 4], #(#fields,)* #(#images: u32),* }
+            struct #name<#(#parameters),*> {
+                region: [#isthmus::glam::Vec2; 4], near: f32, #(#fields,)* #(#images: u32),*
+            }
         }
     }
 

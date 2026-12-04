@@ -61,6 +61,60 @@ pub fn room_position(x: f32, y: f32) -> Vec2 {
     vec2(plan.x, PLAN_CENTRE_Y - plan.y)
 }
 
+/// Simultaneous stationary desk, kitchen and hall readings, in metres in each radar's frame.
+fn lounge_to_reference(point: Vec2) -> Vec2 {
+    let desk = vec2(0.09, 1.16);
+    let kitchen = vec2(-0.10, 5.97);
+    let hall = vec2(2.47, 2.72);
+    let reference_desk = vec2(1.54, 5.11);
+    let reference_kitchen = vec2(-1.62, 1.07);
+    let reference_hall = vec2(-1.38, 4.87);
+    let lounge_edges = Mat2::from_cols(kitchen - desk, hall - desk);
+    let reference_edges = Mat2::from_cols(reference_kitchen - reference_desk, reference_hall - reference_desk);
+    reference_desk + reference_edges * lounge_edges.inverse() * (point - desk)
+}
+
+fn fuse(first: &Snapshot, lounge: &Snapshot) -> Snapshot {
+    let active = |s: &Snapshot| s.connected && !s.stale;
+    let mut tracks = if active(first) { first.tracks.clone() } else { Vec::new() };
+    if active(lounge) {
+        let mut secondary = lounge.tracks.clone();
+        for track in &mut secondary {
+            let p = lounge_to_reference(vec2(track.x, track.y));
+            track.x = p.x;
+            track.y = p.y;
+        }
+        let mut pairs = Vec::new();
+        for (i, a) in tracks.iter().enumerate() {
+            for (j, b) in secondary.iter().enumerate() {
+                let distance = room_position(a.x, a.y).distance(room_position(b.x, b.y));
+                if distance <= 0.75 {
+                    pairs.push((distance, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut matched_first = vec![false; tracks.len()];
+        let mut matched_lounge = vec![false; secondary.len()];
+        for (_, i, j) in pairs {
+            if matched_first[i] || matched_lounge[j] {
+                continue;
+            }
+            matched_first[i] = true;
+            matched_lounge[j] = true;
+            tracks[i].x = tracks[i].x.midpoint(secondary[j].x);
+            tracks[i].y = tracks[i].y.midpoint(secondary[j].y);
+        }
+        for (mut track, matched) in secondary.into_iter().zip(matched_lounge) {
+            if !matched {
+                track.id |= 1 << 31;
+                tracks.push(track);
+            }
+        }
+    }
+    Snapshot { connected: first.connected || lounge.connected, stale: !active(first) && !active(lounge), tracks }
+}
+
 #[derive(Clone, Copy, ShaderData)]
 pub struct Ghost {
     pub position: Vec3,
@@ -105,12 +159,8 @@ impl Presence {
             detection.visible = false;
         }
         if snapshot.connected && !snapshot.stale {
-            for track in snapshot.tracks.into_iter().take(10) {
-                if !track.x.is_finite()
-                    || !track.y.is_finite()
-                    || track.x.abs() > 20.0
-                    || !(0.0..=20.0).contains(&track.y)
-                {
+            for track in snapshot.tracks.into_iter().take(20) {
+                if !track.x.is_finite() || !track.y.is_finite() || track.x.abs() > 20.0 || track.y.abs() > 20.0 {
                     continue;
                 }
                 let point = room_position(track.x, track.y);
@@ -185,6 +235,26 @@ impl Presence {
 mod tests {
     use crate::{home, home::Kind, presence::*};
     use core::time::Duration;
+
+    #[test]
+    fn overlapping_tracks_merge_once_and_either_sensor_can_supply_the_position() {
+        let sample = |id, x, y| Track { id, x, y, z: 0.0, minz: None, maxz: None };
+        let first = Snapshot { connected: true, stale: false, tracks: vec![sample(1, -1.62, 1.07)] };
+        let mut lounge = Snapshot { connected: true, stale: false, tracks: vec![sample(1, -0.10, 5.97)] };
+        let merged = fuse(&first, &lounge);
+        assert_eq!(merged.tracks.len(), 1);
+        assert_eq!(merged.tracks[0].id, 1);
+        assert!((merged.tracks[0].x + 1.62).abs() < 0.001);
+        lounge.tracks.push(sample(2, 2.47, 2.72));
+        let both = fuse(&first, &lounge);
+        assert_eq!(both.tracks.len(), 2);
+        assert_ne!(both.tracks[0].id, both.tracks[1].id);
+        let fallback = fuse(&Snapshot::empty(false), &lounge);
+        assert!(!fallback.stale);
+        assert_eq!(fallback.tracks.len(), 2);
+        assert!((fallback.tracks[1].y - 4.87).abs() < 0.001);
+        assert_eq!(fuse(&first, &Snapshot::empty(true)).tracks.len(), 1);
+    }
 
     #[test]
     fn people_glide_linearly_between_samples_instead_of_stopping_after_each_one() {

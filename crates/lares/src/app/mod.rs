@@ -1,14 +1,20 @@
 use crate::{
     app::camera::Camera,
+    lighting::solver::Lighting,
     presence::Presence,
     render::{Globals, geometry::acceleration::Scene},
 };
 use isthmus::glam::{Vec2, Vec3};
+#[cfg(not(target_os = "android"))]
 pub use wayland::run;
 
+#[cfg(target_os = "android")]
+mod android;
+pub mod bench;
 pub mod camera;
-mod runtime;
+pub(crate) mod runtime;
 pub mod views;
+#[cfg(not(target_os = "android"))]
 mod wayland;
 
 /// How far a moving object is between its authored pose (0) and its moved one (1).
@@ -31,11 +37,20 @@ pub struct App {
 }
 
 impl App {
-    fn from_scene(scene: Scene) -> Self {
-        let camera =
-            Camera { target: Vec2::ZERO, distance: (scene.radius * 2.0).clamp(6.0, 40.0), ..Camera::default() };
+    pub fn from_scene(scene: Scene, lighting: &Lighting) -> Self {
+        let camera = Self::initial_camera(&scene);
         let (eye, forward, right, up) = camera.rays(1.0);
-        let display = scene.camera_settings(eye, forward, right, up);
+        let display = lighting.meter(&scene.objects, eye, forward, right, up);
+        Self::with_display(scene, display)
+    }
+
+    fn initial_camera(scene: &Scene) -> Camera {
+        Camera { target: Vec2::ZERO, distance: (scene.radius * 2.0).clamp(6.0, 40.0), ..Camera::default() }
+    }
+
+    /// An app whose exposure and white balance are already known.
+    pub fn with_display(scene: Scene, display: (f32, Vec3)) -> Self {
+        let camera = Self::initial_camera(&scene);
         let motion = vec![Progress::default(); scene.movers().len()];
         Self { presence: Presence::default(), scene, camera, dragging: None, pointer: Vec2::ZERO, motion, display }
     }
@@ -99,11 +114,7 @@ impl App {
             up,
             pixel_angle,
             sun: self.scene.sun,
-            sample_index: 0,
-            interleaved: false,
-            parity: 0,
             normal_samples: 4,
-            dynamic: self.scene.dynamic_objects(),
         }
     }
 }
@@ -113,30 +124,9 @@ mod tests {
     use crate::{app::*, home, render::light::sun::SunSettings};
 
     #[test]
-    fn offscreen_passes_submit_and_resolve() {
-        use crate::render::{Renderer, light::shadows::ShadowAtlas, pipeline::targets::Targets};
-        use isthmus::TextureFormat;
-        use std::time::Duration;
-
-        let room =
-            home::Room::new(Vec2::ZERO, Vec2::splat(3.0), home::Material::Paint).downlights("test", &[(0.0, 0.0)]);
-        let scene = Scene::new_at(&[room], 1_782_043_200.0, SunSettings::default());
-        let shadows = ShadowAtlas::bake_cpu(&scene, 16);
-        let app = App::from_scene(scene);
-        let mut renderer = Renderer::headless(TextureFormat::Bgra8Unorm).unwrap();
-        let size = [32, 24];
-        let targets = Targets::new(&mut renderer, size);
-        let (output, _) = renderer.add_image(size);
-        targets.record(&mut renderer, &app, &shadows, output, 0, 1, true).unwrap();
-        targets.record(&mut renderer, &app, &shadows, output, 1, 3, true).unwrap();
-        targets.record(&mut renderer, &app, &shadows, output, 1, 3, false).unwrap();
-        renderer.wait(Duration::from_secs(10)).unwrap();
-    }
-
-    #[test]
     fn dragging_stays_anchored_across_duplicate_events_and_zoom() {
         let scene = Scene::new_at(&[], 1_782_043_200.0, SunSettings::default());
-        let mut app = App::from_scene(scene);
+        let mut app = App::with_display(scene, (1.0, Vec3::ONE));
         let viewport = Vec2::new(1600.0, 900.0);
         let origin = Vec2::new(800.0, 450.0);
         let initial = app.camera;

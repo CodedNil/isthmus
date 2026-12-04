@@ -23,6 +23,7 @@ pub struct Renderer<P: Program> {
     surfaces: SlotMap<SurfaceHandle, SurfaceTarget>,
     pub(super) gpu: Gpu,
     program: PhantomData<P>,
+    accepts: fn(&PhysicalDeviceProperties) -> bool,
     started: Instant,
     last_frame: f64,
     order: SmallVec<[SurfaceHandle; 4]>,
@@ -64,12 +65,21 @@ impl<P: Program> Render<'_, P> {
 impl<P: Program> Renderer<P> {
     /// Creates a renderer that owns its presentation target.
     pub fn new(window: impl Window, size: [u32; 2]) -> Result<(Self, SurfaceHandle), SetupError> {
+        Self::new_with_adapter_filter(window, size, |_| true)
+    }
+
+    /// Selects the highest-ranked presentation adapter accepted by the program.
+    pub fn new_with_adapter_filter(
+        window: impl Window,
+        size: [u32; 2],
+        accepts: fn(&PhysicalDeviceProperties) -> bool,
+    ) -> Result<(Self, SurfaceHandle), SetupError> {
         let vulkan = Vulkan::new(Some(&window))?;
         let surface = vulkan.create_surface(window)?;
-        let device = Device::new(Rc::clone(&surface.vulkan), Some(surface.raw), P::max_images())?;
+        let device = Device::new(Rc::clone(&surface.vulkan), Some(surface.raw), P::max_images(), accepts)?;
         let (format, native_format) = surface_format(&device, &surface, None)?;
         let gpu = Gpu::new::<P>(device, format)?;
-        let mut renderer = Self::with_gpu(gpu);
+        let mut renderer = Self::with_gpu(gpu, accepts);
         let handle = renderer.surfaces.insert(SurfaceTarget::new(Target::Window(WindowTarget::new(
             surface,
             size,
@@ -78,11 +88,12 @@ impl<P: Program> Renderer<P> {
         Ok((renderer, handle))
     }
 
-    fn with_gpu(gpu: Gpu) -> Self {
+    fn with_gpu(gpu: Gpu, accepts: fn(&PhysicalDeviceProperties) -> bool) -> Self {
         Self {
             surfaces: SlotMap::with_key(),
             gpu,
             program: PhantomData,
+            accepts,
             started: Instant::now(),
             last_frame: 0.0,
             order: SmallVec::new(),
@@ -119,8 +130,10 @@ impl<P: Program> Renderer<P> {
             Target::Window(window) => Some(window.surface.raw),
             Target::Image(_) => None,
         });
-        let device = Device::new(Rc::clone(&self.gpu.device.vulkan), surface, P::max_images())?;
+        let device = Device::new(Rc::clone(&self.gpu.device.vulkan), surface, P::max_images(), self.accepts)?;
         let mut gpu = Gpu::new::<P>(device, self.gpu.format)?;
+        self.gpu.resident.borrow_mut().invalidate();
+        gpu.resident = Rc::clone(&self.gpu.resident);
         let mut formats = SmallVec::<[_; 4]>::new();
         for (handle, target) in &self.surfaces {
             match &target.target {
@@ -142,8 +155,8 @@ impl<P: Program> Renderer<P> {
 
     /// Creates a renderer without a window for offscreen rendering and GPU tests.
     pub fn headless(format: TextureFormat) -> Result<Self, SetupError> {
-        let device = Device::new(Vulkan::new(None)?, None, P::max_images())?;
-        Ok(Self::with_gpu(Gpu::new::<P>(device, format)?))
+        let device = Device::new(Vulkan::new(None)?, None, P::max_images(), |_| true)?;
+        Ok(Self::with_gpu(Gpu::new::<P>(device, format)?, |_| true))
     }
 
     /// Describes the selected Vulkan device.
@@ -160,6 +173,17 @@ impl<P: Program> Renderer<P> {
         self.gpu.wait(timeout)
     }
 
+    /// Keeps `data` on the GPU. Slices of the result sent to draws reference it instead of being copied each frame.
+    pub fn resident<T: ShaderData>(&mut self, data: Vec<T>) -> super::Resident<T> {
+        super::Resident::new(&self.gpu.resident, data)
+    }
+
+    /// Copies a rendered offscreen image back to the host, waiting for the GPU. Pixels are in the image's format.
+    pub fn read_image(&mut self, image: &Image) -> Result<Vec<u8>, RenderError> {
+        let memory = Rc::clone(&self.gpu.memory);
+        self.gpu.images.read(&memory, image)
+    }
+
     /// Adds a persistent offscreen target, allocated on its first use.
     pub fn add_image(&mut self, size: [u32; 2]) -> (SurfaceHandle, Image) {
         self.add_image_format(size, self.gpu.format)
@@ -173,7 +197,7 @@ impl<P: Program> Renderer<P> {
 
     /// Adds a persistent offscreen target with an explicit filterable color format.
     pub fn add_image_format(&mut self, size: [u32; 2], format: TextureFormat) -> (SurfaceHandle, Image) {
-        let image = Image { size, pixels: [].into() };
+        let image = Image { size, pixels: [].into(), format };
         self.gpu.images.register(&image, format);
         let handle = self.surfaces.insert(SurfaceTarget::new(Target::Image(image.clone())));
         (handle, image)

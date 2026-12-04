@@ -27,7 +27,7 @@ fn storage_growth_stops_at_the_binding_limit_without_poisoning_the_device() {
     let mut buffer = UploadBuffer::new(&memory, "bounded storage regression", true).unwrap();
     buffer.limit = 96;
     buffer.upload(&[1; 23]).unwrap();
-    assert_eq!(buffer.address_range().size, 96);
+    assert_eq!(buffer.binding().range.size, 96);
     assert!(matches!(buffer.upload(&[2; 25]), Err(RenderError::ResourceLimit { .. })));
     buffer.upload(&[3]).unwrap();
     buffer.upload(&[4; 23]).unwrap();

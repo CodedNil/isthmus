@@ -1,15 +1,16 @@
 //! Descriptor bytes and binding offsets shared by all graphics pipelines.
 use super::{
-    buffer::{Buffer, Memory, UploadBuffer},
+    buffer::{Buffer, Memory},
     error::RenderError,
     images::{SAMPLED_LAYOUT, Texture, view_info},
-    setup::Device,
+    setup::{Classic, Device},
 };
-use ash::vk;
+use ash::{ext, vk};
 use isthmus_abi as abi;
 use std::{mem, rc::Rc};
 
 type Properties = vk::PhysicalDeviceDescriptorHeapPropertiesEXT<'static>;
+type HeapDevice = ext::descriptor_heap::Device;
 
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -118,9 +119,8 @@ pub struct FrameHeap {
 }
 
 impl FrameHeap {
-    pub fn new(memory: &Rc<Memory>) -> Result<Self, RenderError> {
+    fn new(memory: &Rc<Memory>, loader: &HeapDevice, properties: &Properties) -> Result<Self, RenderError> {
         let device = &memory.device;
-        let properties = &device.heap_properties;
         let layout = Layout::new(properties);
         let resources = HeapBuffer::new(
             memory,
@@ -145,29 +145,29 @@ impl FrameHeap {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let slot = vk::HostAddressRangeEXT::default().address(&mut sampler.buffer.mapped()[..sampler_size as usize]);
         // SAFETY: the new heap is mapped, has room for this sampler, and is idle.
-        unsafe { device.heap.write_sampler_descriptors(&[info], &[slot]) }?;
+        unsafe { loader.write_sampler_descriptors(&[info], &[slot]) }?;
         Ok(Self { layout, resources, sampler, sampled: Vec::new() })
     }
 
-    pub fn bind(
+    fn bind(
         &mut self,
-        device: &Device,
+        loader: &HeapDevice,
+        properties: &Properties,
         cmd: vk::CommandBuffer,
-        buffers: &[UploadBuffer; abi::BUFFER_COUNT],
+        buffers: [BufferBinding; abi::BUFFER_COUNT],
         sampled: &mut Vec<Rc<Texture>>,
     ) -> Result<(), RenderError> {
-        let properties = &device.heap_properties;
         let mapped = self.resources.buffer.mapped();
-        for (index, buffer) in buffers.iter().enumerate() {
+        for (index, binding) in buffers.into_iter().enumerate() {
+            let address = binding.range;
             let offset = self.layout.buffer_stride as usize * index;
-            let address = buffer.address_range();
             let descriptor = vk::ResourceDescriptorInfoEXT::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .data(vk::ResourceDescriptorDataEXT { p_address_range: &raw const address });
             let slot = vk::HostAddressRangeEXT::default()
                 .address(&mut mapped[offset..][..properties.buffer_descriptor_size as usize]);
             // SAFETY: the frame fence has signalled, the buffer remains alive, and the slot fits the heap.
-            unsafe { device.heap.write_resource_descriptors(&[descriptor], &[slot]) }?;
+            unsafe { loader.write_resource_descriptors(&[descriptor], &[slot]) }?;
         }
         let start = self.sampled.iter().zip(sampled.iter()).take_while(|(a, b)| Rc::ptr_eq(a, b)).count();
         for (index, texture) in sampled.iter().enumerate().skip(start) {
@@ -180,19 +180,160 @@ impl FrameHeap {
             let slot = vk::HostAddressRangeEXT::default()
                 .address(&mut mapped[offset..][..properties.image_descriptor_size as usize]);
             // SAFETY: the frame fence has signalled and recording enforces the texture table capacity.
-            unsafe { device.heap.write_resource_descriptors(&[descriptor], &[slot]) }?;
+            unsafe { loader.write_resource_descriptors(&[descriptor], &[slot]) }?;
         }
         mem::swap(&mut self.sampled, sampled);
         sampled.clear();
         // SAFETY: the recording command buffer and both addressable heaps belong to this device.
         // The frame owns the heaps and referenced resources until its fence signals.
         unsafe {
-            device.heap.cmd_bind_resource_heap(cmd, &self.resources.binding);
+            loader.cmd_bind_resource_heap(cmd, &self.resources.binding);
         }
         // SAFETY: the frame also owns its sampler heap until the fence signals.
         unsafe {
-            device.heap.cmd_bind_sampler_heap(cmd, &self.sampler.binding);
+            loader.cmd_bind_sampler_heap(cmd, &self.sampler.binding);
         }
         Ok(())
+    }
+}
+
+/// A storage buffer as the shaders bind it: the buffer for descriptor sets, and its address range for heaps.
+#[derive(Clone, Copy)]
+pub struct BufferBinding {
+    pub raw: vk::Buffer,
+    pub range: vk::DeviceAddressRangeEXT,
+}
+
+/// One frame's descriptor sets, for devices without descriptor heaps.
+pub struct FrameSets {
+    pool: vk::DescriptorPool,
+    sets: [vk::DescriptorSet; 2],
+    sampled: Vec<Rc<Texture>>,
+    device: Rc<Device>,
+}
+
+impl FrameSets {
+    fn new(device: &Rc<Device>, classic: &Classic) -> Result<Self, RenderError> {
+        let raw = &device.raw;
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: abi::BUFFER_COUNT as u32,
+            },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: 1 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: device.max_images },
+        ];
+        // SAFETY: the pool sizes cover the two sets allocated from it.
+        let pool = unsafe {
+            raw.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)
+        }?;
+        // SAFETY: the pool and layouts are live, and the pool has room for both sets.
+        let sets = unsafe {
+            raw.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&classic.sets),
+            )
+        }?;
+        let image_info = [vk::DescriptorImageInfo::default().sampler(classic.sampler)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(sets[1])
+            .dst_binding(abi::SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&image_info);
+        // SAFETY: the new set is idle and the sampler is live.
+        unsafe {
+            raw.update_descriptor_sets(&[write], &[]);
+        }
+        Ok(Self { pool, sets: [sets[0], sets[1]], sampled: Vec::new(), device: Rc::clone(device) })
+    }
+
+    fn bind(
+        &mut self,
+        classic: &Classic,
+        cmd: vk::CommandBuffer,
+        buffers: [BufferBinding; abi::BUFFER_COUNT],
+        sampled: &mut Vec<Rc<Texture>>,
+    ) {
+        let raw = &self.device.raw;
+        let infos = buffers
+            .map(|binding| [vk::DescriptorBufferInfo::default().buffer(binding.raw).offset(0).range(vk::WHOLE_SIZE)]);
+        let mut writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(index, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.sets[0])
+                    .dst_binding(abi::FRAME_BINDING + index as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
+        let start = self.sampled.iter().zip(sampled.iter()).take_while(|(a, b)| Rc::ptr_eq(a, b)).count();
+        let images: Vec<_> = sampled[start..]
+            .iter()
+            .map(|texture| [vk::DescriptorImageInfo::default().image_view(texture.view).image_layout(SAMPLED_LAYOUT)])
+            .collect();
+        for (index, info) in images.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.sets[1])
+                    .dst_binding(abi::IMAGE_BINDING)
+                    .dst_array_element((start + index) as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(info),
+            );
+        }
+        // SAFETY: the frame fence has signalled, so these sets are idle; every buffer and view is live.
+        unsafe {
+            raw.update_descriptor_sets(&writes, &[]);
+        }
+        mem::swap(&mut self.sampled, sampled);
+        sampled.clear();
+        // SAFETY: the sets match the pipeline layout every pipeline was created with.
+        unsafe {
+            raw.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, classic.layout, 0, &self.sets, &[]);
+        }
+    }
+}
+
+impl Drop for FrameSets {
+    fn drop(&mut self) {
+        // SAFETY: Gpu waits for submissions before dropping frames, so the sets are idle.
+        unsafe {
+            self.device.raw.destroy_descriptor_pool(self.pool, None);
+        }
+    }
+}
+
+/// How one frame binds its resources: a descriptor heap, or descriptor sets.
+pub enum FrameBindings {
+    Heap(Box<FrameHeap>),
+    Sets(FrameSets),
+}
+
+impl FrameBindings {
+    pub fn new(memory: &Rc<Memory>) -> Result<Self, RenderError> {
+        let device = &memory.device;
+        match (&device.heap, &device.classic) {
+            (Some((loader, properties)), _) => Ok(Self::Heap(Box::new(FrameHeap::new(memory, loader, properties)?))),
+            (None, Some(classic)) => Ok(Self::Sets(FrameSets::new(device, classic)?)),
+            (None, None) => Err(RenderError::Gpu("the device has no way to bind descriptors".into())),
+        }
+    }
+
+    pub fn bind(
+        &mut self,
+        device: &Device,
+        cmd: vk::CommandBuffer,
+        buffers: [BufferBinding; abi::BUFFER_COUNT],
+        sampled: &mut Vec<Rc<Texture>>,
+    ) -> Result<(), RenderError> {
+        match (self, &device.heap, &device.classic) {
+            (Self::Heap(heap), Some((loader, properties)), _) => heap.bind(loader, properties, cmd, buffers, sampled),
+            (Self::Sets(sets), _, Some(classic)) => {
+                sets.bind(classic, cmd, buffers, sampled);
+                Ok(())
+            }
+            _ => Err(RenderError::Gpu("descriptor bindings do not match the device".into())),
+        }
     }
 }

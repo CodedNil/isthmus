@@ -1,11 +1,12 @@
 //! Vulkan command recording and the resources kept alive by each submission.
 use super::{
     arena::Arena,
-    buffer::{Memory, UploadBuffer},
+    buffer::{Buffer, Memory, UploadBuffer},
     error::RenderError,
-    heap::FrameHeap,
+    heap::FrameBindings,
     images::{self, Images, SAMPLED_LAYOUT, Texture, TextureFormat, Upload},
     pipelines::Pipelines,
+    resident::ResidentStore,
     setup::Device,
     surface::{Acquired, FRAMES, Paint, SurfaceHandle, SurfaceTarget, Target},
     timings::{Queries, Timings},
@@ -15,24 +16,25 @@ use ash::vk;
 use isthmus_abi as abi;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
-use std::{collections::HashMap, mem, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, mem, rc::Rc, sync::Arc, time::Duration};
 
 struct Submission {
     device: Rc<Device>,
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    buffers: [UploadBuffer; abi::BUFFER_COUNT],
+    buffers: [UploadBuffer; 2],
+    retained: Vec<Buffer>,
     uploads: Vec<Upload>,
     textures: Vec<Rc<Texture>>,
-    heap: FrameHeap,
+    heap: FrameBindings,
     queries: Option<Queries>,
 }
 
 impl Submission {
     fn new(memory: &Rc<Memory>) -> Result<Self, RenderError> {
         let device = &memory.device;
-        let heap = FrameHeap::new(memory)?;
+        let heap = FrameBindings::new(memory)?;
         let buffers =
             [UploadBuffer::new(memory, "isthmus frame", false)?, UploadBuffer::new(memory, "isthmus shared", true)?];
         // SAFETY: this queue family was selected when creating the device.
@@ -50,6 +52,7 @@ impl Submission {
             cmd: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             buffers,
+            retained: Vec::new(),
             uploads: Vec::new(),
             textures: Vec::new(),
             heap,
@@ -76,6 +79,7 @@ impl Submission {
     fn begin(&mut self) -> Result<(), RenderError> {
         self.wait(u64::MAX)?;
         self.textures.clear();
+        self.retained.clear();
         self.uploads.clear();
         // SAFETY: the fence has completed and no command buffers in this pool are pending.
         unsafe { self.device.raw.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()) }?;
@@ -106,7 +110,7 @@ impl Drop for Submission {
 pub struct Gpu {
     pub device: Rc<Device>,
     pub format: TextureFormat,
-    memory: Rc<Memory>,
+    pub(super) memory: Rc<Memory>,
     pipelines: Pipelines,
     frames: [Submission; FRAMES],
     cursor: usize,
@@ -116,6 +120,7 @@ pub struct Gpu {
     sampled: Vec<Rc<Texture>>,
     pub images: Images,
     pub arena: Arena,
+    pub resident: Rc<RefCell<ResidentStore>>,
     pub(super) scratch: Vec<u32>,
     record_error: Option<RenderError>,
     pub error: Option<RenderError>,
@@ -139,6 +144,7 @@ impl Gpu {
             sampled: Vec::new(),
             images: Images::default(),
             arena: Arena::default(),
+            resident: Rc::default(),
             scratch: Vec::new(),
             record_error: None,
             error: None,
@@ -264,7 +270,9 @@ impl Gpu {
         };
         frame.buffers[abi::FRAME_BINDING as usize].upload(&self.arena.words)?;
         frame.buffers[abi::SHARED_BINDING as usize].upload(&self.arena.shared)?;
-        frame.heap.bind(&self.device, frame.cmd, &frame.buffers, &mut self.sampled)?;
+        let resident = self.resident.borrow_mut().record(&self.memory, frame.cmd, &mut frame.retained)?;
+        let ranges = [frame.buffers[0].binding(), frame.buffers[1].binding(), resident];
+        frame.heap.bind(&self.device, frame.cmd, ranges, &mut self.sampled)?;
         frame.uploads = mem::take(&mut self.pending);
         for upload in &frame.uploads {
             upload.record(&self.device.raw, frame.cmd);
@@ -292,6 +300,26 @@ impl Gpu {
                 },
                 |output| (output.image, output.view, output.size, output.previous, vk::ImageLayout::PRESENT_SRC_KHR),
             );
+            let depth = if surface.paints.iter().any(|paint| P::SHADERS[paint.shader].depth) {
+                if surface.paints.iter().any(|paint| !P::SHADERS[paint.shader].depth) {
+                    error.get_or_insert_with(|| RenderError::Gpu("a pass mixes depth-tested and plain shaders".into()));
+                    continue;
+                }
+                let texture = match &surface.depth {
+                    Some(texture) if texture.size == size => Rc::clone(texture),
+                    _ => {
+                        let texture = Texture::depth(&self.memory, [size.width, size.height])?;
+                        surface.depth = Some(Rc::clone(&texture));
+                        texture
+                    }
+                };
+                images::prepare_depth(&self.device.raw, frame.cmd, texture.raw);
+                let view = texture.view;
+                frame.textures.push(texture);
+                Some(view)
+            } else {
+                None
+            };
             let labels = self.device.label(frame.cmd, surface.name);
             let mut queries = timed.then(|| frame.queries.as_mut().unwrap());
             let start = queries.as_mut().map(|queries| queries.start(frame.cmd, (surface.name, None)));
@@ -304,6 +332,7 @@ impl Gpu {
                 view,
                 size,
                 output.is_some(),
+                depth,
                 queries.as_deref_mut().filter(|_| shader_timings),
             );
             images::transition(&self.device.raw, frame.cmd, image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, next);
@@ -388,6 +417,7 @@ fn draw<P: Program>(
     view: vk::ImageView,
     size: vk::Extent2D,
     clear: bool,
+    depth: Option<vk::ImageView>,
     mut queries: Option<&mut Queries>,
 ) {
     let raw = &device.raw;
@@ -406,7 +436,16 @@ fn draw<P: Program>(
         .load_op(if clear { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } })];
+    let depth_attachment = depth.map(|view| {
+        vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } })
+    });
     let rendering = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments);
+    let rendering = depth_attachment.as_ref().map_or(rendering, |depth| rendering.depth_attachment(depth));
     // SAFETY: the attachment was transitioned and is retained until submission completes.
     unsafe {
         raw.cmd_begin_rendering(cmd, &rendering);

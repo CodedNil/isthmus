@@ -33,7 +33,7 @@ pub fn map<T: Send>(len: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::irradiance::parallel::map;
+    use crate::parallel::map;
 
     #[test]
     fn results_come_back_in_order_for_any_length() {

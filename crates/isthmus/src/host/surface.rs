@@ -21,6 +21,8 @@ pub struct SurfaceTarget {
     pub(super) paints: Vec<Paint>,
     pub(super) frame: u32,
     pub(super) name: &'static str,
+    /// The depth attachment of passes whose shaders use depth, kept between frames.
+    pub(super) depth: Option<Rc<super::images::Texture>>,
 }
 
 pub(super) enum Target {
@@ -30,7 +32,7 @@ pub(super) enum Target {
 
 impl SurfaceTarget {
     pub(super) const fn new(target: Target) -> Self {
-        Self { target, paints: Vec::new(), frame: 0, name: "" }
+        Self { target, paints: Vec::new(), frame: 0, name: "", depth: None }
     }
 
     pub(super) const fn size(&self) -> [u32; 2] {

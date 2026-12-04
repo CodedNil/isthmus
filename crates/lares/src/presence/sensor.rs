@@ -14,23 +14,23 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::debug;
 
-const SENSOR: &str = "ws://192.168.0.133/rpc";
+const FIRST: &str = "ws://192.168.0.133/rpc";
 const STALE: Duration = Duration::from_secs(5);
 
 /// Keeps one sensor connection alive, publishing every update to `latest`.
 #[expect(clippy::infinite_loop, reason = "the sensor is reconnected for as long as the app runs")]
-async fn run(latest: watch::Sender<Snapshot>) {
+async fn run(url: &'static str, latest: watch::Sender<Snapshot>) {
     loop {
-        if let Err(error) = stream(&latest).await {
-            debug!(%error, "presence sensor stream ended");
+        if let Err(error) = stream(url, &latest).await {
+            debug!(url, %error, "presence sensor stream ended");
         }
         latest.send_replace(Snapshot::empty(false));
         sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn stream(latest: &watch::Sender<Snapshot>) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (mut sensor, _) = timeout(Duration::from_secs(4), connect_async(SENSOR)).await??;
+async fn stream(url: &str, latest: &watch::Sender<Snapshot>) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (mut sensor, _) = timeout(Duration::from_secs(4), connect_async(url)).await??;
     latest.send_replace(Snapshot::empty(true));
     let mut renew = interval(Duration::from_secs(40));
     let mut watchdog = interval(Duration::from_secs(1));
@@ -91,9 +91,30 @@ fn parse_tracks(text: &str) -> Option<Vec<Track>> {
     )
 }
 
-pub fn subscribe() -> watch::Receiver<Snapshot> {
+fn receiver(url: &'static str) -> watch::Receiver<Snapshot> {
     let (latest, updates) = watch::channel(Snapshot::empty(false));
-    tokio::spawn(run(latest));
+    tokio::spawn(run(url, latest));
+    updates
+}
+
+pub fn subscribe() -> watch::Receiver<Snapshot> {
+    let mut first = receiver(FIRST);
+    let mut lounge = receiver("ws://192.168.0.145/rpc");
+    let (latest, updates) = watch::channel(Snapshot::empty(false));
+    tokio::spawn(async move {
+        loop {
+            let changed = tokio::select! {
+                result = first.changed() => result,
+                result = lounge.changed() => result,
+            };
+            if changed.is_err() || latest.is_closed() {
+                break;
+            }
+            // Coalesce near-simultaneous radar frames into one animation update.
+            sleep(Duration::from_millis(50)).await;
+            latest.send_replace(super::fuse(&first.borrow_and_update(), &lounge.borrow_and_update()));
+        }
+    });
     updates
 }
 

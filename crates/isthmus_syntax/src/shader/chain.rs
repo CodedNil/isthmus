@@ -10,6 +10,8 @@ pub struct Chain {
     pub paint: ExprClosure,
     pub blend: Ident,
     pub format: Option<Ident>,
+    /// Whether `.depth()` asked for depth testing, with the paint returning its depth too.
+    pub depth: bool,
 }
 
 /// The shader painted by `statement`, if that statement is a complete shader draw.
@@ -32,8 +34,8 @@ pub fn parse(statement: &Stmt) -> syn::Result<Option<Chain>> {
     } else {
         return Ok(None);
     };
-    let Some((name, with, blend, format)) = start(&geometry.receiver)? else { return Ok(None) };
-    Ok(Some(Chain { name, with, shape, paint: paint_closure.clone(), blend, format }))
+    let Some((name, with, blend, format, depth)) = start(&geometry.receiver)? else { return Ok(None) };
+    Ok(Some(Chain { name, with, shape, paint: paint_closure.clone(), blend, format, depth }))
 }
 
 fn method<'expr>(expr: &'expr Expr, name: &str) -> Option<&'expr ExprMethodCall> {
@@ -45,8 +47,8 @@ fn method<'expr>(expr: &'expr Expr, name: &str) -> Option<&'expr ExprMethodCall>
 
 /// The name, sent variables and pipeline options of `frame.shader("name").with(..).blend(..).format(..)`.
 #[expect(clippy::type_complexity, reason = "a private helper returning the pieces of one chain")]
-fn start(mut expr: &Expr) -> syn::Result<Option<(String, Vec<Ident>, Ident, Option<Ident>)>> {
-    let (mut with, mut blend, mut format) = (None, None, None);
+fn start(mut expr: &Expr) -> syn::Result<Option<(String, Vec<Ident>, Ident, Option<Ident>, bool)>> {
+    let (mut with, mut blend, mut format, mut depth) = (None, None, None, false);
     let last = |expr: &Expr| match expr {
         Expr::Path(path) => path.path.segments.last().map(|segment| segment.ident.clone()),
         _ => None,
@@ -55,7 +57,7 @@ fn start(mut expr: &Expr) -> syn::Result<Option<(String, Vec<Ident>, Ident, Opti
         match (call.method.to_string().as_str(), call.args.first()) {
             ("shader", Some(Expr::Lit(literal))) if let Lit::Str(name) = &literal.lit => {
                 let blend = blend.unwrap_or_else(|| Ident::new("Over", call.method.span()));
-                return Ok(Some((name.value(), with.unwrap_or_default(), blend, format)));
+                return Ok(Some((name.value(), with.unwrap_or_default(), blend, format, depth)));
             }
             ("shader", _) => {
                 return Err(syn::Error::new_spanned(
@@ -64,6 +66,9 @@ fn start(mut expr: &Expr) -> syn::Result<Option<(String, Vec<Ident>, Ident, Opti
                 ));
             }
             ("with", Some(values)) => with = Some(names(values)?),
+            ("depth", None) => depth = true,
+            // A per-draw value, not a pipeline option.
+            ("near", Some(_)) => {}
             ("blend" | "format", Some(value)) => {
                 let variant = last(value)
                     .ok_or_else(|| syn::Error::new_spanned(value, "write the variant out, such as `Blend::Add`"))?;

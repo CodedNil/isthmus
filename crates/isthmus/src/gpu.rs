@@ -24,16 +24,17 @@ pub fn vertex(
 ) {
     let record = draw as usize * (payload_words + 1);
     // SAFETY: The recorder aligns complete records to this stride; the region is the payload's first field,
-    // and the screen size is the first field of the frame state it points to.
-    let (screen_size, corner) = unsafe {
+    // followed by its nearest depth, and the screen size is the first field of the frame state it points to.
+    let (screen_size, corner, near) = unsafe {
         let frame = <u32 as ShaderData>::read_unchecked(words, record) as usize;
         (
             <Vec2 as ShaderData>::read_unchecked(words, frame),
             <Vec2 as ShaderData>::read_unchecked(words, record + 1 + (index as usize & 3) * 2),
+            <f32 as ShaderData>::read_unchecked(words, record + 9),
         )
     };
     let ndc = corner / screen_size * 2.0 - 1.0;
-    *position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
+    *position = vec4(ndc.x, -ndc.y, near, 1.0);
     *uv = vec2((index & 1) as f32, (index >> 1) as f32);
     *out_draw = draw;
 }
@@ -80,18 +81,46 @@ pub fn fragment<P: Program, S: Primitive>(
     };
 }
 
+/// [`fragment`] for depth-tested shaders, whose paint also returns the fragment's depth in [0, 1].
+#[doc(hidden)]
+pub fn fragment_depth<P: Program, S: Primitive>(
+    frame: ShaderFrame<P>,
+    fragment: Fragment,
+    stage: impl FnOnce(ShaderFrame<P>) -> S,
+    shade: impl FnOnce(ShaderFrame<P>, Fragment<S::Sample>) -> (Vec4, f32),
+    raw: bool,
+    out: &mut Vec4,
+    depth: &mut f32,
+) {
+    let (sample, coverage) = stage(frame).sample(fragment);
+    let (color, z) = shade(frame, fragment.sampled(sample, coverage));
+    if coverage <= 0.0 {
+        kill();
+    }
+    *depth = z;
+    *out = if raw {
+        color
+    } else {
+        let alpha = color.w * coverage;
+        (color.truncate() * alpha).extend(alpha)
+    };
+}
 /// A captured slice, read from the frame's words without a panic path.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct ShaderSlice<'a, T: ShaderData> {
     words: &'a [u32],
+    resident: &'a [u32],
     range: [u32; 2],
     marker: PhantomData<T>,
 }
 
+/// Marks a range in the resident buffer rather than the frame's words; the host sets the same bit.
+const RESIDENT_FLAG: u32 = 1 << 31;
+
 impl<'a, T: ShaderData> ShaderSlice<'a, T> {
-    pub const fn from_words(words: &'a [u32], range: [u32; 2]) -> Self {
-        Self { words, range, marker: PhantomData }
+    pub const fn from_words(words: &'a [u32], resident: &'a [u32], range: [u32; 2]) -> Self {
+        Self { words, resident, range, marker: PhantomData }
     }
 
     pub const fn len(self) -> usize {
@@ -99,6 +128,10 @@ impl<'a, T: ShaderData> ShaderSlice<'a, T> {
     }
 
     pub fn load(self, index: usize) -> T {
-        if index >= self.len() { T::ZERO } else { T::read(self.words, self.range[0] as usize + index * T::WORDS) }
+        if index >= self.len() {
+            return T::ZERO;
+        }
+        let offset = (self.range[0] & !RESIDENT_FLAG) as usize + index * T::WORDS;
+        if self.range[0] & RESIDENT_FLAG == 0 { T::read(self.words, offset) } else { T::read(self.resident, offset) }
     }
 }

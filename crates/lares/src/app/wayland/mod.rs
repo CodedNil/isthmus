@@ -7,7 +7,10 @@ use isthmus::{
     rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle},
 };
 use std::{
+    env,
     error::Error,
+    fs,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -63,6 +66,21 @@ macro_rules! dispatch {
 mod input;
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    // Drivers compile each shader once, then reuse the result from this cache.
+    if env::var_os("ISTHMUS_PIPELINE_CACHE").is_none() {
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
+            .map(|root| root.join("lares"));
+        if let Some(cache) = cache
+            && fs::create_dir_all(&cache).is_ok()
+        {
+            // SAFETY: no other thread has started yet to read the environment concurrently.
+            unsafe {
+                env::set_var("ISTHMUS_PIPELINE_CACHE", cache.join("pipelines.bin"));
+            }
+        }
+    }
     let background = Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let _background = background.enter();
     let connection = Connection::connect_to_env()?;

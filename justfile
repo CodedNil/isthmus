@@ -13,3 +13,7 @@ bake:
 
 lares:
     cargo run -p lares
+
+# Builds the Android APK; run inside `nix develop .#android`.
+apk:
+    crates/lares/android/apk.sh

@@ -90,6 +90,15 @@ pub struct Buffer {
 
 impl Buffer {
     pub fn new(memory: &Rc<Memory>, size: u64, usage: vk::BufferUsageFlags) -> Result<Self, RenderError> {
+        Self::with_location(memory, size, usage, MemoryLocation::CpuToGpu)
+    }
+
+    pub fn with_location(
+        memory: &Rc<Memory>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+    ) -> Result<Self, RenderError> {
         let device = &memory.device.raw;
         let info = vk::BufferCreateInfo::default().size(size).usage(usage);
         // SAFETY: the create info is valid for this device and has a nonzero size.
@@ -97,7 +106,7 @@ impl Buffer {
         let mut buffer = Self { memory: Rc::clone(memory), allocation: None, raw, size };
         // SAFETY: the buffer is live and was created by this device.
         let requirements = unsafe { device.get_buffer_memory_requirements(raw) };
-        buffer.allocation = Some(memory.allocate(requirements, MemoryLocation::CpuToGpu, true)?);
+        buffer.allocation = Some(memory.allocate(requirements, location, true)?);
         let allocation = buffer.allocation.as_ref().unwrap();
         // SAFETY: the allocator satisfies this buffer's memory requirements and alignment.
         let memory_handle = unsafe { allocation_memory(allocation) };
@@ -172,10 +181,6 @@ impl UploadBuffer {
         self.mapped.write(start * 4, bytemuck::cast_slice(&words[start..]));
         Ok(())
     }
-
-    pub fn address_range(&self) -> vk::DeviceAddressRangeEXT {
-        self.mapped.address_range()
-    }
 }
 
 const STORAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
@@ -191,4 +196,10 @@ fn common_prefix(a: &[u32], b: &[u32]) -> usize {
         at += CHUNK;
     }
     at + a[at..shared].iter().zip(&b[at..shared]).take_while(|(x, y)| x == y).count()
+}
+
+impl UploadBuffer {
+    pub fn binding(&self) -> super::heap::BufferBinding {
+        super::heap::BufferBinding { raw: self.mapped.raw, range: self.mapped.address_range() }
+    }
 }

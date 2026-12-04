@@ -4,7 +4,7 @@ use crate::render::{
 };
 use isthmus::{
     ShaderData,
-    glam::{UVec3, Vec2, Vec3, vec2},
+    glam::{Vec2, Vec3, vec2},
 };
 use std::sync::Arc;
 
@@ -125,11 +125,6 @@ pub struct Object {
     pub rotation: Vec2,
     pub kind: Kind,
     pub material: Material,
-    /// Base of automatically projected surface irradiance samples, or MAX.
-    pub surface_cache: u32,
-    /// Baked chart layout, so the GPU never recomputes integer bounds.
-    pub surface_origin: Vec3,
-    pub surface_grid: UVec3,
     /// Preview light output; zero for objects that do not emit light.
     pub emission: f32,
     /// Linear RGB source colour, separate from the fixture's material.
@@ -149,9 +144,6 @@ impl Object {
             rotation: Vec2::Y,
             kind,
             material,
-            surface_cache: u32::MAX,
-            surface_origin: Vec3::ZERO,
-            surface_grid: UVec3::ZERO,
             emission: 0.0,
             emission_color: DEFAULT_LIGHT_COLOR,
             exterior: Vec3::ZERO,
