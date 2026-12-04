@@ -11,7 +11,7 @@ isthmus_2d.workspace = true
 
 # Graphics and audio analysis
 bytemuck.workspace = true
-image = { workspace = true, features = ["jpeg", "png"] }
+image = { workspace = true, features = ["ico", "jpeg", "png"] }
 microfft = { version = "0.6.0", default-features = false, features = [
     "size-1024",
 ] }

@@ -3,7 +3,7 @@ use crate::{
     catalog::AppCatalog,
     config::SearchProvider,
     interaction::key,
-    platform,
+    platform::{self, DesktopApp},
     render::{
         GAP, PADDING, TEXT_COLOR, TEXT_HEADING, TEXT_SMALL, TEXT_TITLE, UNIT, UiContext,
         sdf::{deform, glass, presence},
@@ -13,6 +13,7 @@ use crate::{
 use fend_core::Context;
 use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
+use reqwest::{Client, Response, StatusCode, header::USER_AGENT};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -20,8 +21,9 @@ use std::{
     ops::Range,
     slice::SliceIndex,
     sync::OnceLock,
-    time::Instant,
+    time::{Duration, Instant},
 };
+use tokio::time::sleep;
 use unicode_segmentation::UnicodeSegmentation;
 
 const PANEL_WIDTH: f32 = 520.0;
@@ -42,13 +44,6 @@ const SEARCH_ICON: u32 = 2;
 const TIMER_ICON: u32 = 3;
 /// Confidence of a calculation result; an exact app name still wins.
 const ANSWER_CONFIDENCE: f32 = 0.9;
-/// Currency rates relative to USD, read by fend for conversions.
-static EXCHANGE_RATES: OnceLock<HashMap<String, f64>> = OnceLock::new();
-
-/// Slices text safely; a stale offset gives an empty string.
-fn slice(text: &str, range: impl SliceIndex<str, Output = str>) -> &str {
-    text.get(range).unwrap_or_default()
-}
 
 /// Coverage of a magnifying glass centered on the origin.
 fn magnifier_icon(point: Vec2) -> f32 {
@@ -100,8 +95,13 @@ fn action_badge(point: Vec2, half_size: f32, shift: bool) -> Vec4 {
     color.extend(body.max(edge).max(glyph))
 }
 
+/// Slices text safely; a stale offset gives an empty string.
+fn slice(text: &str, range: impl SliceIndex<str, Output = str>) -> &str {
+    text.get(range).unwrap_or_default()
+}
+
 #[derive(Default)]
-pub struct TextField {
+struct TextField {
     pub text: String,
     /// Byte offset of the caret, and of the other end of the selection.
     cursor: usize,
@@ -111,11 +111,11 @@ pub struct TextField {
 }
 
 impl TextField {
-    pub fn selection(&self) -> Range<usize> {
+    fn selection(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
 
-    pub fn set_cursor(&mut self, index: usize, select: bool) {
+    fn set_cursor(&mut self, index: usize, select: bool) {
         self.cursor = self
             .text
             .grapheme_indices(true)
@@ -137,7 +137,7 @@ impl TextField {
         }
     }
 
-    pub fn insert(&mut self, insertion: &str) {
+    fn insert(&mut self, insertion: &str) {
         let range = self.selection();
         let remaining =
             64usize.saturating_sub(self.text.chars().count() - slice(&self.text, range.clone()).chars().count());
@@ -148,7 +148,7 @@ impl TextField {
     }
 
     /// Deletes the selection, or one character in `forward`'s direction.
-    pub fn erase(&mut self, forward: bool) {
+    fn erase(&mut self, forward: bool) {
         if self.selection().is_empty() {
             self.set_cursor(self.step(forward), true);
         }
@@ -156,7 +156,7 @@ impl TextField {
     }
 
     /// Moves the caret, collapsing the selection unless `select` extends it.
-    pub fn move_cursor(&mut self, forward: bool, select: bool) {
+    fn move_cursor(&mut self, forward: bool, select: bool) {
         let range = self.selection();
         let target = if select || range.is_empty() {
             self.step(forward)
@@ -173,7 +173,7 @@ impl TextField {
 pub struct LauncherState {
     pub open: bool,
     pub session: u64,
-    pub field: TextField,
+    field: TextField,
     entries: Vec<Entry>,
     /// The highlighted entry, which enter acts on.
     pub selected: usize,
@@ -199,12 +199,13 @@ struct SearchEngine {
 enum Entry {
     Answer(String),
     App(usize),
-    Search(usize),
+    Search { provider: usize, query: String },
     Timer { request: Request, label: String },
 }
 
 #[derive(Default)]
 struct EntryView<'entry> {
+    identity: u64,
     image: Option<&'entry Image>,
     icon_kind: u32 = SEARCH_ICON,
     name: &'entry str,
@@ -215,39 +216,18 @@ struct EntryView<'entry> {
 
 impl LauncherState {
     pub(crate) fn new(background: &Background, providers: impl IntoIterator<Item = SearchProvider>) -> Self {
-        let mut calc = Context::new();
-        let rates_http = background.http.clone();
-        tokio::spawn(async move {
-            #[derive(Deserialize)]
-            struct Rates {
-                usd: HashMap<String, f64>,
-            }
-            if let Ok(response) = rates_http
-                .get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json")
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                && let Ok(rates) = response.json::<Rates>().await
-            {
-                let rates = rates.usd.into_iter().map(|(code, rate)| (code.to_ascii_uppercase(), rate)).collect();
-                let _initialized = EXCHANGE_RATES.set(rates);
-            }
-        });
-        calc.set_exchange_rate_handler_v2(ExchangeRates);
+        let calc = calculator(&background.http);
         let providers = providers
             .into_iter()
             .map(|config| SearchEngine { label: format!("Search with {}", config.name), config, icon: None })
             .collect::<Vec<_>>();
         platform::start_app_catalog(&background.updater);
         for (index, provider) in providers.iter().enumerate() {
-            let icon = provider.config.icon.clone();
+            let config = provider.config.clone();
             let http = background.http.clone();
             background.spawn_update(async move {
-                let bytes = http.get(icon).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
-                let icon = platform::decode_icon(&bytes)?;
-                Some(move |app: &mut CantusApp| {
-                    app.launcher.providers[index].icon = Some(icon);
-                })
+                let icon = load_provider_icon(&http, &config, &ICON_RETRY_DELAYS).await?;
+                Some(move |app: &mut CantusApp| app.launcher.providers[index].icon = Some(icon))
             });
         }
         Self { calc, providers, background: Some(background.clone()), ..Default::default() }
@@ -259,30 +239,27 @@ impl LauncherState {
         self.edit(|field| *field = TextField::default());
     }
 
+    fn app(&self, entry: &Entry) -> Option<&DesktopApp> {
+        if let Entry::App(index) = entry { Some(&self.catalog.apps[*index]) } else { None }
+    }
+
     /// Swaps in new app metadata, keeping the highlighted app.
-    #[expect(clippy::wildcard_enum_match_arm, reason = "Only a few variants need handling; the rest take the default")]
     pub(crate) fn set_catalog(&mut self, catalog: AppCatalog) {
-        let selected = self.entries.get(self.selected).and_then(|entry| match entry {
-            Entry::App(index) => Some(self.catalog.apps[*index].id.clone()),
-            _ => None,
-        });
+        let selected = self.entries.get(self.selected).and_then(|entry| self.app(entry)).map(|app| app.id.clone());
         self.catalog = catalog;
-        self.icon_revision = self.icon_revision.wrapping_add(1);
-        self.icon_requests.clear();
         let sources: HashSet<_> = self.catalog.apps.iter().filter_map(|app| app.icon.as_ref()).collect();
         self.icons.retain(|source, _| sources.contains(source));
-        self.refresh_matches();
-        if let Some(selected) = selected
-            && let Some(index) = self.entries.iter().position(|entry| match entry {
-                Entry::App(index) => self.catalog.apps[*index].id == selected,
-                _ => false,
-            })
-        {
-            self.selected = index;
+        self.rebuild_entries();
+        self.refresh_icons();
+        if let Some(id) = selected {
+            self.selected = self
+                .entries
+                .iter()
+                .position(|entry| self.app(entry).is_some_and(|app| app.id == id))
+                .unwrap_or_default();
         }
     }
 
-    #[expect(clippy::wildcard_enum_match_arm, reason = "Only a few variants need handling; the rest take the default")]
     fn request_visible_icons(&mut self) {
         let Some(background) = self.background.as_ref().filter(|_| self.open) else {
             return;
@@ -292,7 +269,7 @@ impl LauncherState {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::App(index) => self.catalog.apps[*index].icon.as_ref(),
-                _ => None,
+                Entry::Answer(_) | Entry::Search { .. } | Entry::Timer { .. } => None,
             })
             .filter(|source| self.icon_requests.insert((*source).clone()))
             .cloned()
@@ -319,7 +296,7 @@ impl LauncherState {
     }
 
     /// Runs one edit against the search field, then re-runs the query.
-    pub fn edit(&mut self, edit: impl FnOnce(&mut TextField)) {
+    fn edit(&mut self, edit: impl FnOnce(&mut TextField)) {
         edit(&mut self.field);
         self.refresh_matches();
     }
@@ -331,12 +308,9 @@ impl LauncherState {
         match key {
             "Escape" => self.open = false,
             "Enter" => self.activate(self.selected, shift),
-            "ArrowUp" => self.move_selection(-1),
-            "ArrowDown" => self.move_selection(1),
-            "Backspace" => self.edit(|field| field.erase(false)),
-            "Delete" => self.edit(|field| field.erase(true)),
-            "ArrowLeft" => self.field.move_cursor(false, shift),
-            "ArrowRight" => self.field.move_cursor(true, shift),
+            "ArrowUp" | "ArrowDown" => self.move_selection(if key == "ArrowUp" { -1 } else { 1 }),
+            "Backspace" | "Delete" => self.edit(|field| field.erase(key == "Delete")),
+            "ArrowLeft" | "ArrowRight" => self.field.move_cursor(key == "ArrowRight", shift),
             "Home" => self.field.set_cursor(0, shift),
             "End" => self.field.set_cursor(self.field.text.len(), shift),
             "a" | "A" if control => {
@@ -363,43 +337,43 @@ impl LauncherState {
         }
     }
 
-    pub fn refresh_matches(&mut self) {
-        let (provider, query) = self.search_query();
-        let explicit_search = provider.is_some();
-        let query = query.to_owned();
-        let has_search = !self.providers.is_empty() && (!query.trim().is_empty() || explicit_search);
+    fn refresh_matches(&mut self) {
+        self.rebuild_entries();
+        self.request_visible_icons();
+    }
+
+    fn rebuild_entries(&mut self) {
+        let (provider, query) = Self::search_query(&self.providers, &self.field.text);
+        let has_search = provider.is_some() || (!self.providers.is_empty() && !query.is_empty());
         let mut scored = Vec::new();
-        if !explicit_search {
-            if let Some((request, confidence)) = timer::parse(&query) {
-                let label = request.label();
-                scored.push((confidence, Entry::Timer { request, label }));
+        if provider.is_none() {
+            if let Some((request, confidence)) = timer::parse(query) {
+                scored.push((confidence, Entry::Timer { request, label: request.label() }));
             }
-            if let Some(answer) = self.evaluate(&query) {
+            if let Some(answer) = Self::evaluate(&mut self.calc, query) {
                 scored.push((ANSWER_CONFIDENCE, Entry::Answer(answer)));
             }
             scored.extend(
                 self.catalog
-                    .search(&query, MAX_VISIBLE)
+                    .search(query, MAX_VISIBLE)
                     .into_iter()
                     .map(|(index, confidence)| (confidence, Entry::App(index))),
             );
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored.truncate(MAX_VISIBLE - usize::from(has_search));
-        self.entries = scored.into_iter().map(|(_, entry)| entry).collect();
+        self.entries = scored.into_iter().take(MAX_VISIBLE - usize::from(has_search)).map(|(_, entry)| entry).collect();
         if has_search {
-            self.entries.push(Entry::Search(provider.unwrap_or_default()));
+            self.entries.push(Entry::Search { provider: provider.unwrap_or_default(), query: query.to_owned() });
         }
         self.selected = 0;
-        self.request_visible_icons();
     }
 
     /// Evaluates the query, ignoring answers that just repeat it.
-    fn evaluate(&mut self, query: &str) -> Option<String> {
+    fn evaluate(calc: &mut Context, query: &str) -> Option<String> {
         if query.len() < 4 {
             return None;
         }
-        let answer = fend_core::evaluate(query, &mut self.calc).ok()?.get_main_result().to_owned();
+        let answer = fend_core::evaluate(query, calc).ok()?.get_main_result().to_owned();
         (!answer.is_empty() && answer != query).then_some(answer)
     }
 
@@ -417,9 +391,9 @@ impl LauncherState {
             }
             Some(Entry::Answer(answer)) => self.pending_copy = Some(answer.to_owned()),
             Some(Entry::Timer { request, .. }) => self.pending_timer = Some(*request),
-            Some(Entry::Search(index)) => {
-                let engine = &self.providers[*index];
-                let encoded = form_urlencoded::byte_serialize(self.search_query().1.as_bytes()).collect::<String>();
+            Some(Entry::Search { provider, query }) => {
+                let engine = &self.providers[*provider];
+                let encoded = form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
                 platform::open_url(&engine.config.url.replace("{searchTerms}", &encoded));
             }
             None => return,
@@ -428,19 +402,18 @@ impl LauncherState {
         self.edit(|field| *field = TextField::default());
     }
 
-    fn search_query(&self) -> (Option<usize>, &str) {
-        let query = self.field.text.trim();
-        self.providers
+    fn search_query<'query>(providers: &[SearchEngine], query: &'query str) -> (Option<usize>, &'query str) {
+        let query = query.trim();
+        providers
             .iter()
-            .position(|provider| {
-                !provider.config.alias.is_empty()
-                    && query
-                        .strip_prefix(provider.config.alias.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .enumerate()
+            .find_map(|(index, provider)| {
+                let alias = provider.config.alias.as_str();
+                let rest = query.strip_prefix(alias)?;
+                (!alias.is_empty() && (rest.is_empty() || rest.starts_with(char::is_whitespace)))
+                    .then(|| (Some(index), rest.trim()))
             })
-            .map_or((None, query), |index| {
-                (Some(index), slice(query, self.providers[index].config.alias.len()..).trim())
-            })
+            .unwrap_or((None, query))
     }
 
     pub(crate) fn bounds(&self, screen_size: Vec2) -> (Vec2, Vec2) {
@@ -449,22 +422,6 @@ impl LauncherState {
             + if rows == 0 { 0.0 } else { PADDING * 2.0 + rows as f32 * ROW_HEIGHT + (rows - 1) as f32 * GAP };
         let size = vec2(PANEL_WIDTH, height);
         ((screen_size - size) * 0.5, size)
-    }
-}
-
-struct ExchangeRates;
-
-impl fend_core::ExchangeRateFnV2 for ExchangeRates {
-    fn relative_to_base_currency(
-        &self,
-        currency: &str,
-        _options: &fend_core::ExchangeRateFnV2Options,
-    ) -> Result<f64, Box<dyn Error + Send + Sync>> {
-        EXCHANGE_RATES
-            .get()
-            .and_then(|rates| rates.get(currency))
-            .copied()
-            .ok_or_else(|| "exchange rates not loaded yet".into())
     }
 }
 
@@ -532,54 +489,60 @@ impl LauncherState {
 
     /// Draws every row and handles its input.
     fn show_entries(&mut self, context: &mut UiContext, origin: Vec2) {
-        let (x, width) = (origin.x + PADDING, PANEL_WIDTH - PADDING * 2.0);
+        let width = PANEL_WIDTH - PADDING * 2.0;
+        let origin = origin + vec2(PADDING, HEADER_HEIGHT + PADDING);
         let text_left = ROW_HEIGHT * 0.5 + ICON_SIZE * 0.5 + GAP + UNIT;
 
         let mut activated = None;
         for index in 0..self.entries.len() {
-            let y = origin.y + HEADER_HEIGHT + PADDING + index as f32 * (ROW_HEIGHT + GAP);
-            let pill: Rect = Rect::new(vec2(x, y), vec2(x + width, y + ROW_HEIGHT));
-            let identity = match &self.entries[index] {
-                Entry::App(index) => key(("app", &self.catalog.apps[*index].id)),
-                Entry::Answer(answer) => key(("answer", answer)),
-                Entry::Search(index) => key(("search", &self.providers[*index].config.url, self.search_query().1)),
-                Entry::Timer { .. } => key("timer"),
-            };
-            let response = context.interaction.interact(identity, Shape::pill(pill));
-            if response.hovered {
-                self.selected = index;
-            }
-            if response.clicked {
-                activated = Some(index);
-            }
+            let top = origin + vec2(0.0, index as f32 * (ROW_HEIGHT + GAP));
+            let pill: Rect = Rect::new(top, top + vec2(width, ROW_HEIGHT));
             let entry = match &self.entries[index] {
                 Entry::App(index) => {
                     let app = &self.catalog.apps[*index];
                     EntryView {
                         image: app.icon.as_ref().and_then(|source| self.icons.get(source)).and_then(Option::as_ref),
+                        identity: key(("app", &app.id)),
                         name: &app.name,
                         detail: &app.comment,
                         alternate: app.action.as_ref().map(|(label, _)| label.as_str()),
                         ..Default::default()
                     }
                 }
-                Entry::Answer(answer) => {
-                    EntryView { icon_kind: CALCULATOR_ICON, name: answer, action: "Copy", ..Default::default() }
-                }
-                Entry::Search(index) => {
-                    let engine = &self.providers[*index];
+                Entry::Answer(answer) => EntryView {
+                    identity: key(("answer", answer)),
+                    icon_kind: CALCULATOR_ICON,
+                    name: answer,
+                    action: "Copy",
+                    ..Default::default()
+                },
+                Entry::Search { provider, query } => {
+                    let engine = &self.providers[*provider];
                     EntryView {
+                        identity: key(("search", &engine.config.url, query)),
                         image: engine.icon.as_ref(),
                         name: &engine.label,
-                        detail: self.search_query().1,
+                        detail: query,
                         action: "Search",
                         ..Default::default()
                     }
                 }
-                Entry::Timer { request, label } => {
-                    EntryView { icon_kind: TIMER_ICON, name: label, action: request.into(), ..Default::default() }
-                }
+                Entry::Timer { request, label } => EntryView {
+                    identity: key("timer"),
+                    icon_kind: TIMER_ICON,
+                    name: label,
+                    action: request.into(),
+                    ..Default::default()
+                },
             };
+
+            let response = context.interaction.interact(entry.identity, Shape::pill(pill));
+            if response.hovered {
+                self.selected = index;
+            }
+            if response.clicked {
+                activated = Some(index);
+            }
 
             let mut action_lines = smallvec::SmallVec::<[(Line, Vec2); 4]>::new();
             let mut edge = width - ROW_HEIGHT * 0.5;
@@ -644,10 +607,7 @@ impl LauncherState {
                     glass(surface, color) * vec4(1.0, 1.0, 1.0, 0.7)
                 });
             if let Some(image) = entry.image {
-                let rect: Rect = Rect::from_center_size(
-                    pill.center() - vec2((pill.size().x - pill.size().y) * 0.5, 0.0),
-                    Vec2::splat(ICON_SIZE),
-                );
+                let rect: Rect = Rect::from_center_size(top + Vec2::splat(ROW_HEIGHT * 0.5), Vec2::splat(ICON_SIZE));
                 let image: &Image = image;
                 context
                     .frame
@@ -657,13 +617,12 @@ impl LauncherState {
                     .paint(|_, fragment| image.sample(fragment.uv));
             }
 
-            let origin = vec2(x, y);
             let texts =
                 [(name.at(vec2(text_left, name_y)), TEXT_COLOR), (detail.at(vec2(text_left, detail_y)), MUTED_COLOR)]
                     .into_iter()
                     .chain(action_lines.iter().map(|(line, edge)| (line.at(Vec2::ZERO).right(*edge), MUTED_COLOR)));
             for (text, color) in texts {
-                context.paint_text(pill, ROW_HEIGHT * 0.5, text.translated(origin), color.extend(1.0));
+                context.paint_text(pill, ROW_HEIGHT * 0.5, text.translated(top), color.extend(1.0));
             }
         }
         if let Some(index) = activated {
@@ -672,10 +631,176 @@ impl LauncherState {
     }
 }
 
+const ICON_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
+const ICON_USER_AGENT: &str = concat!("Cantus/", env!("CARGO_PKG_VERSION"), " (https://github.com/CodedNil/isthmus)");
+/// Currency rates relative to USD, read by fend for conversions.
+static EXCHANGE_RATES: OnceLock<HashMap<String, f64>> = OnceLock::new();
+
+async fn load_provider_icon(http: &Client, config: &SearchProvider, delays: &[Duration]) -> Option<Image> {
+    let mut delays = delays.iter();
+    loop {
+        let response = async {
+            http.get(&config.icon).header(USER_AGENT, ICON_USER_AGENT).send().await?.error_for_status()?.bytes().await
+        }
+        .await;
+        let error = match response {
+            Ok(bytes) => {
+                return platform::decode_icon(&bytes).or_else(|| {
+                    tracing::warn!(provider = %config.name, "Could not decode search provider icon");
+                    None
+                });
+            }
+            Err(error) => error,
+        };
+        let transient = error.status().map_or_else(
+            || !error.is_builder() && !error.is_redirect(),
+            |status| {
+                status.is_server_error()
+                    || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+            },
+        );
+        let Some(delay) = delays.next().filter(|_| transient) else {
+            tracing::warn!(provider = %config.name, %error, "Could not download search provider icon");
+            return None;
+        };
+        tracing::debug!(provider = %config.name, %error, "Retrying search provider icon");
+        sleep(*delay).await;
+    }
+}
+
+fn calculator(http: &Client) -> Context {
+    let mut calc = Context::new();
+    let rates_http = http.clone();
+    tokio::spawn(async move {
+        #[derive(Deserialize)]
+        struct Rates {
+            usd: HashMap<String, f64>,
+        }
+        if let Ok(response) = rates_http
+            .get("https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json")
+            .send()
+            .await
+            .and_then(Response::error_for_status)
+            && let Ok(rates) = response.json::<Rates>().await
+        {
+            let rates = rates.usd.into_iter().map(|(code, rate)| (code.to_ascii_uppercase(), rate)).collect();
+            let _initialized = EXCHANGE_RATES.set(rates);
+        }
+    });
+    calc.set_exchange_rate_handler_v2(ExchangeRates);
+    calc
+}
+
+struct ExchangeRates;
+
+impl fend_core::ExchangeRateFnV2 for ExchangeRates {
+    fn relative_to_base_currency(
+        &self,
+        currency: &str,
+        _options: &fend_core::ExchangeRateFnV2Options,
+    ) -> Result<f64, Box<dyn Error + Send + Sync>> {
+        EXCHANGE_RATES
+            .get()
+            .and_then(|rates| rates.get(currency))
+            .copied()
+            .ok_or_else(|| "exchange rates not loaded yet".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::DesktopApp;
+    use std::io::{self, Cursor};
+    use tokio::{
+        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn provider_icon_retries_and_decodes_svg() {
+        const SVG: &[u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48"/></svg>"#;
+        let mut png = Cursor::new(Vec::new());
+        let mut ico = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut ico, image::ImageFormat::Ico).unwrap();
+        image::DynamicImage::new_rgb8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = SearchProvider {
+            name: "Test".into(),
+            icon: format!("http://{}/icon", listener.local_addr().unwrap()),
+            alias: "!test".into(),
+            url: String::new(),
+        };
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("503 Service Unavailable", &[][..]),
+                ("200 OK", SVG),
+                ("200 OK", &b"invalid"[..]),
+                ("200 OK", png.get_ref().as_slice()),
+                ("200 OK", ico.get_ref().as_slice()),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                let mut user_agent = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        user_agent |= name.eq_ignore_ascii_case("user-agent") && value.trim() == ICON_USER_AGENT;
+                    }
+                }
+                assert!(user_agent);
+                let header =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+            Ok::<_, io::Error>(())
+        });
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let svg = load_provider_icon(&http, &config, &[Duration::ZERO]).await.expect("SVG after retry");
+        assert_eq!(svg.size(), [48, 48]);
+        assert_eq!(svg.pixels().unwrap()[3], 255);
+        assert!(load_provider_icon(&http, &config, &[]).await.is_none());
+        assert!(load_provider_icon(&http, &config, &[]).await.is_some());
+        assert!(load_provider_icon(&http, &config, &[]).await.is_some());
+        server.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn search_rows_capture_the_query_for_display_and_activation() {
+        let mut launcher = LauncherState {
+            providers: ["!g", "!gh"]
+                .map(|alias| SearchEngine {
+                    config: SearchProvider {
+                        alias: alias.into(),
+                        name: String::new(),
+                        icon: String::new(),
+                        url: String::new(),
+                    },
+                    label: String::new(),
+                    icon: None,
+                })
+                .into(),
+            ..Default::default()
+        };
+        for (input, expected_provider, expected_query) in
+            [("  !gh  café  ", 1, "café"), ("!gh", 1, ""), ("!github", 0, "!github")]
+        {
+            launcher.edit(|field| {
+                *field = TextField::default();
+                field.insert(input);
+            });
+            assert!(matches!(
+                launcher.entries.last(),
+                Some(Entry::Search { provider, query })
+                    if *provider == expected_provider && query == expected_query
+            ));
+        }
+    }
 
     #[test]
     fn warm_catalog_survives_reopening_and_updates_preserve_selection() {
