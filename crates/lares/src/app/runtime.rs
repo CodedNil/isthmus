@@ -1,16 +1,27 @@
 //! The scene and its paced GPU render loop.
 use super::{App, camera::Camera};
+#[cfg(not(target_os = "android"))]
+use crate::net::Snapshot;
 use crate::{
     home,
-    presence::{self, Track},
-    render::{Renderer, Scene, SunSettings, View, sun::utc_now},
+    net::client,
+    render::{LightDimmer, Renderer, Scene, SunSettings, View, sun::utc_now},
 };
 use isthmus::{RenderError, SurfaceHandle, Window, glam::Vec2};
 use std::{
     error::Error,
     time::{Duration, Instant},
 };
+#[cfg(not(target_os = "android"))]
 use tokio::sync::watch;
+
+#[derive(PartialEq)]
+struct FrameStamp {
+    camera: Camera,
+    scene: (u64, u64),
+    dimmer: LightDimmer,
+    size: [u32; 2],
+}
 
 pub(super) struct Runtime {
     pub app: App,
@@ -19,13 +30,26 @@ pub(super) struct Runtime {
     surface: SurfaceHandle,
     view: View,
     size: [u32; 2],
-    presence: watch::Receiver<Vec<Track>>,
-    /// What the last frame showed: the camera, scene revisions and the window size.
-    last_rendered: Option<(Camera, (u64, u64), [u32; 2])>,
+    connection: client::Connection,
+    /// The camera, scene revisions, dimmer and window size in the last frame.
+    last_rendered: Option<FrameStamp>,
     last_frame: Instant,
 }
 
 impl Runtime {
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn light_updates(&self) -> watch::Receiver<Snapshot> {
+        self.connection.lights.clone()
+    }
+
+    pub(super) fn send_light_commands(&mut self) {
+        for command in self.app.commands.drain(..) {
+            if let Err(error) = self.connection.commands.try_send(command) {
+                tracing::warn!(%error, "Could not send light command to the Lares server");
+            }
+        }
+    }
+
     pub(super) fn new(window: impl Window, size: [u32; 2]) -> Result<Self, Box<dyn Error>> {
         let (mut gpu, surface) = Renderer::new(window, size)?;
         let app = App::from_scene(Scene::new_at(&home::rooms(), utc_now(), SunSettings::default()));
@@ -38,7 +62,7 @@ impl Runtime {
             surface,
             view,
             size,
-            presence: presence::subscribe(),
+            connection: client::subscribe(),
             last_rendered: None,
             last_frame: now,
         })
@@ -49,24 +73,39 @@ impl Runtime {
         let started = Instant::now();
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
-        if self.presence.has_changed()? {
-            self.app.presence.ingest(&self.presence.borrow_and_update());
+        if self.connection.tracks.has_changed().unwrap_or(false) {
+            self.app.presence.ingest(&self.connection.tracks.borrow_and_update());
         }
+        let lights_fading = self.app.scene.advance_lights(elapsed);
+        let lights_updated = self.connection.lights.has_changed().unwrap_or(false);
+        if lights_updated {
+            self.app.scene.sync_home(&self.connection.lights.borrow_and_update());
+        }
+        self.send_light_commands();
         let presence_moving = self.app.presence.advance();
+        self.app.advance_light_press(started);
         self.app.advance_motion(elapsed);
         self.app.scene.update_time(utc_now());
         if size != self.size {
             self.gpu.resize(self.surface, size);
             self.size = size;
         }
-        let stamp = (self.app.camera, (self.app.scene.geometry_revision, self.app.scene.lighting_revision), size);
+        let viewport = Vec2::from_array(size.map(|value| value as f32));
+        let globals = self.app.globals_at(viewport, started);
+        let stamp = FrameStamp {
+            camera: self.app.camera,
+            scene: (self.app.scene.geometry_revision, self.app.scene.lighting_revision),
+            dimmer: globals.dimmer,
+            size,
+        };
         // Poll presence triggers and the clock between frames while the scene is idle.
-        if self.last_rendered == Some(stamp) && !presence_moving {
+        if self.last_rendered.as_ref() == Some(&stamp) && !presence_moving && !lights_updated && !lights_fading {
             self.next_frame = started + Duration::from_millis(100);
+            if let Some(deadline) = self.app.light_deadline() {
+                self.next_frame = self.next_frame.min(deadline);
+            }
             return Ok(true);
         }
-        let viewport = Vec2::from_array(size.map(|value| value as f32));
-        let globals = self.app.globals(viewport);
         let result = self.view.record(
             &mut self.gpu,
             globals,

@@ -1,8 +1,10 @@
 //! Analytic intersection of a 2D cap and the sides swept from its footprint.
 use super::{
     cloth::woven,
+    fixtures,
     granite::sample,
-    style::{self, Mark, RUG, WALL},
+    illumination::{TEXEL, rounded_span},
+    style::{self, HEIGHT_SCALE, Mark, RUG, WALL},
     wood::furniture,
 };
 use crate::home::Kind;
@@ -14,8 +16,10 @@ pub struct Surface {
     pub alpha: f32,
     pub response: Vec3,
     pub receiver: Vec2,
+    pub normal: Vec3,
     pub height: f32,
     pub finish: Vec4,
+    pub thin_cap: bool,
 }
 
 impl Surface {
@@ -25,7 +29,9 @@ impl Surface {
         height: -1.0,
         response: Vec3::ZERO,
         receiver: Vec2::ZERO,
+        normal: Vec3::Z,
         finish: Vec4::ZERO,
+        thin_cap: false,
     };
 
     pub fn lit(self, light: Vec3) -> Vec3 {
@@ -56,37 +62,6 @@ fn face(mark: Mark, point: Vec2, lean: Vec2, axis: Vec2, half: Vec2, pixel: f32)
     (style::coverage(contour, pixel), height.clamp(mark.base, mark.top), base_point, normal)
 }
 
-/// Interval cut from the line `point - direction * t` by a box about the origin.
-fn box_span(point: Vec2, direction: Vec2, half: Vec2) -> Vec2 {
-    let signs = vec2(if direction.x < 0.0 { -1.0 } else { 1.0 }, if direction.y < 0.0 { -1.0 } else { 1.0 });
-    let axis = direction.abs().max(Vec2::splat(0.000_001)) * signs;
-    let a = (point - half) / axis;
-    let b = (point + half) / axis;
-    let low = a.min(b).max_element();
-    let high = a.max(b).min_element();
-    if low <= high { vec2(low, high) } else { vec2(f32::MAX, f32::MIN) }
-}
-
-fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
-    // A round rectangle is the union of two crossed strips and four corner circles.
-    let x = box_span(point, direction, core + Vec2::X * radius);
-    let y = box_span(point, direction, core + Vec2::Y * radius);
-    let mut span = vec2(x.x.min(y.x), x.y.max(y.y));
-    for i in 0..4 {
-        let corner = core * vec2((i & 1) as f32, (i >> 1) as f32).mul_add(Vec2::splat(2.0), Vec2::NEG_ONE);
-        let delta = point - corner;
-        let across = delta.perp_dot(direction);
-        let remainder = radius * radius - across * across;
-        if remainder >= 0.0 {
-            let center = delta.dot(direction);
-            let reach = remainder.sqrt();
-            span.x = span.x.min(center - reach);
-            span.y = span.y.max(center + reach);
-        }
-    }
-    span
-}
-
 fn curved_side(mark: Mark, point: Vec2, sweep: Vec2, pixel: f32) -> (f32, f32, Vec2, Vec2) {
     let speed = sweep.length();
     if speed < 0.001 || mark.top - mark.base < 0.009 {
@@ -113,10 +88,37 @@ fn curved_side(mark: Mark, point: Vec2, sweep: Vec2, pixel: f32) -> (f32, f32, V
     (coverage, height.clamp(mark.base, mark.top), q.point(front), world_normal)
 }
 
+fn wall_paint(mark: Mark, height: f32, orientation: f32, pixel: f32) -> (Vec3, Vec3) {
+    let trim = style::coverage(height - 0.017, pixel);
+    let paint = (mark.color * 0.91).lerp(vec3(0.89, 0.86, 0.80), trim);
+    let brightness = (0.82 + 0.18 * (height - mark.base) / (mark.top - mark.base)) * orientation;
+    let response = paint * (0.42 * brightness);
+    (paint * (0.40 * brightness) + vec3(0.18, 0.22, 0.25) * response, response)
+}
+
 pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
+    if mark.kind == Kind::WallFace {
+        let normal = mark.quad.axis;
+        if lean.dot(normal) >= -0.002 {
+            return Surface::EMPTY;
+        }
+        let (alpha, height, foot, _) = face(mark, point, lean, normal, vec2(0.0, mark.quad.size.y * 0.5), pixel);
+        let orientation = normal.dot(vec2(-0.49, -0.87)) * 0.19 + 0.75;
+        let (color, response) = wall_paint(mark, height, orientation, pixel);
+        return Surface {
+            color,
+            response,
+            receiver: foot + normal * 0.014,
+            normal: normal.extend(0.0),
+            alpha,
+            height,
+            ..Surface::EMPTY
+        };
+    }
     let cap_point = point - lean * mark.top;
     let distance = mark.distance(cap_point);
-    let mut cap = style::coverage(distance, pixel);
+    let edge_pixel = if mark.layer == RUG { pixel.max(0.0055) } else { pixel };
+    let mut cap = style::coverage(distance, edge_pixel);
 
     // Loose decor can use a raised SDF cap alone. Thick furniture and walls also show their front faces.
     let (mut side, mut side_height, mut foot, mut normal) = (0.0, 0.0, point, Vec2::ZERO);
@@ -145,11 +147,9 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         let orientation = normal.dot(vec2(-0.49, -0.87)) * 0.19 + 0.75;
         let height = (side_height - mark.base) / (mark.top - mark.base);
         if mark.layer == WALL {
-            let trim = style::coverage(side_height - 0.017, pixel);
-            let paint = (mark.color * 0.91).lerp(vec3(0.89, 0.86, 0.80), trim);
-            let brightness = (0.82 + 0.18 * height) * orientation;
-            side_response = paint * (0.42 * brightness);
-            paint * (0.40 * brightness) + ambient * side_response
+            let (color, response) = wall_paint(mark, side_height, orientation, pixel);
+            side_response = response;
+            color
         } else if mark.kind == Kind::GlassPane {
             let q = mark.quad;
             let relative = (q.local(foot) / q.size).abs();
@@ -174,7 +174,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                 let q = mark.quad;
                 let p = q.local(foot);
                 let along = if normal.dot(q.axis).abs() > 0.5 { p.y } else { p.x };
-                let cloth_point = vec2(along, side_height / 0.19);
+                let cloth_point = vec2(along, side_height / HEIGHT_SCALE);
                 let channel = if mark.kind == Kind::Headboard {
                     let edge = ((height * 4.0).fract_gl() - 0.5).abs();
                     0.83 + 0.19 * (1.0 - 2.0 * edge).sqrt()
@@ -182,6 +182,11 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                     1.0
                 };
                 mark.color * channel * woven(cloth_point, pixel, 0.0096)
+            } else if matches!(mark.kind, Kind::AirFryer | Kind::Kettle | Kind::Microwave | Kind::Toaster) {
+                fixtures::appliance_side(mark, foot, normal, height, pixel)
+            } else if mark.kind == Kind::Bath {
+                let lip = style::coverage((0.88 - height) * span, pixel);
+                mark.color * (0.87 + height * 0.11 + lip * 0.17)
             } else if matches!(mark.kind, Kind::Counter | Kind::KitchenSink) {
                 let slab = style::coverage(mark.top - side_height - 0.009, pixel);
                 vec3(0.66, 0.48, 0.28).lerp(mark.color, slab)
@@ -189,10 +194,15 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                 let along = mark.quad.local(foot).x;
                 let flutes = (0.5 + 0.5 * (along * 450.0).sin()) * (1.0 - pixel * 145.0).clamp(0.0, 1.0);
                 mark.color * (1.0 - 0.24 * flutes)
+            } else if mark.kind == Kind::Radiator {
+                let q = mark.quad;
+                let front = normal.dot(q.axis.perp()).abs();
+                let grille = style::radiator_flutes(q.local(foot).x, pixel) * front;
+                mark.color * (0.96 - grille * 0.24)
             } else if mark.kind == Kind::TowerFan {
                 let forward = normal.dot(mark.quad.axis.perp());
                 let grille = style::coverage((0.75 - forward) * 0.09, pixel)
-                    * style::coverage(((height - 0.56).abs() - 0.32) * 0.19, pixel);
+                    * style::coverage(((height - 0.56).abs() - 0.32) * HEIGHT_SCALE, pixel);
                 let slat = ((mark.quad.local(foot).x / 0.009).fract_gl() - 0.5).abs() * 0.009;
                 let slot = style::coverage(slat - 0.0016, pixel);
                 mark.color.lerp(vec3(0.50, 0.54, 0.54), grille * (0.42 + slot * 0.58))
@@ -207,7 +217,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                     let rail = style::coverage((0.86 - height) * (mark.top - mark.base), pixel);
                     side *= slats.max(frame).max(rail);
                 }
-                let height = side_height / 0.19;
+                let height = side_height / HEIGHT_SCALE;
                 let coordinates = if mark.is_maple() { vec2(height, along) } else { vec2(along, height) };
                 let (shade, _) = furniture(coordinates + q.center * 0.37, q.axis, mark.is_maple(), pixel);
                 mark.color * shade
@@ -258,20 +268,45 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     if alpha <= 0.0 {
         return Surface::EMPTY;
     }
+    let top = cap >= side;
     Surface {
         color: (cap_color * cap + side_color * side) / alpha,
         response: (cap_response * cap + side_response * side) / alpha,
-        receiver: if cap >= side { cap_point } else { foot + normal * 0.014 },
+        receiver: if top { cap_point } else { foot + normal * 0.014 },
+        normal: if top { Vec3::Z } else { normal.extend(0.0) },
         alpha: alpha.min(1.0),
-        height: if cap >= side { mark.top } else { side_height },
-        finish: if side > cap { Vec4::ZERO } else { finish },
+        height: if top { mark.top } else { side_height },
+        finish: if top { finish } else { Vec4::ZERO },
+        thin_cap: top && mark.solid && mark.quad.size.min_element() < TEXEL,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home::{Material, Object};
+    use crate::{
+        home::{Material, Object},
+        render::style::FURNITURE,
+    };
+
+    #[test]
+    fn a_swinging_door_uses_smooth_bounce_only_on_its_thin_cap() {
+        for angle in [-0.48f32, 0.0, 0.48] {
+            let (sin, cos) = angle.sin_cos();
+            let door = Object {
+                rotation: vec2(sin, cos),
+                ..Object::new(Kind::Door, vec3(0.0, 0.0, 1.025), vec3(0.8, 0.044, 2.05), Material::Wood)
+            };
+            let mark = Mark::new(door, FURNITURE);
+            let across = mark.quad.axis.perp();
+            let lean = across * 0.30;
+            let cap = paint(mark, lean * mark.top, lean, 0.001);
+            let edge = -across * (mark.quad.size.y * 0.5);
+            let side = paint(mark, edge + lean * f32::midpoint(mark.base, mark.top), lean, 0.001);
+            assert!(cap.alpha > 0.99 && cap.thin_cap);
+            assert!(side.alpha > 0.99 && !side.thin_cap);
+        }
+    }
 
     #[test]
     fn rounded_sides_follow_the_curve_and_use_its_normal() {

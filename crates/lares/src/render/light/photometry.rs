@@ -1,9 +1,25 @@
 //! Photometric scale: one linear renderer unit = 100 lux (incident) or
 //! 100 cd/m² (radiance). Geometry is in metres. RGB luminance is CIE Y.
-use core::f32::consts::TAU;
+use core::f32::consts::{FRAC_1_SQRT_2, TAU};
 use isthmus::glam::{Vec3, vec3};
 
 pub const UNITS: f32 = 100.0;
+
+pub fn linear_srgb(rgb: [u8; 3]) -> Vec3 {
+    Vec3::from_array(rgb.map(|part| {
+        let value = f32::from(part) / 255.0;
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    }))
+}
+
+/// Axially symmetric beam with half its peak intensity at half the specified beam angle.
+/// Integrate the cosine lobe over the rated cone to recover the declared flux.
+pub fn spotlight(lumens: f32, beam_degrees: f32) -> (f32, f32) {
+    let exponent = 0.5f32.ln() / (beam_degrees.to_radians() * 0.5).cos().ln();
+    let cone = TAU * (1.0 - FRAC_1_SQRT_2.powf(exponent + 1.0)) / (exponent + 1.0);
+    (exponent, lumens / (cone * UNITS))
+}
+
 /// Linear sRGB from CIE xy, normalized to luminance Y=1 so lumens survive a white-point change.
 pub fn xy_rgb(x: f32, y: f32) -> Vec3 {
     let xyz = vec3(x / y, 1.0, (1.0 - x - y) / y);
@@ -26,6 +42,12 @@ pub fn warm_white(kelvin: f32) -> Vec3 {
         -0.954_947_6 * x.powi(3) - 1.374_185_9 * x.powi(2) + 2.091_37 * x - 0.167_488_66
     };
     xy_rgb(x, y)
+}
+
+/// Partial visual adaptation to indoor white light, preserving its luminance and warmth.
+pub fn indoor_white(kelvin: f32) -> Vec3 {
+    let white = if kelvin <= 4000.0 { warm_white(kelvin) } else { daylight(kelvin) };
+    white.lerp(Vec3::ONE, 0.74)
 }
 
 /// CIE D-series daylight locus, with D65 close to the sRGB white point.
@@ -60,12 +82,26 @@ pub fn clear_sky(up: f32, day: f32) -> (f32, f32) {
 mod tests {
     use crate::render::light::photometry::*;
     #[test]
+    fn gu10_profile_reaches_half_power_at_twenty_degrees() {
+        let (exponent, peak) = spotlight(345.0, 40.0);
+        let half_power = 20.0f32.to_radians().cos().powf(exponent);
+        assert!((half_power - 0.5).abs() < 0.0001);
+        let cone = TAU * (1.0 - FRAC_1_SQRT_2.powf(exponent + 1.0)) / (exponent + 1.0);
+        assert!((peak * UNITS * cone - 345.0).abs() < 0.001);
+    }
+
+    #[test]
     fn whites_preserve_photometric_brightness_and_daylight_energy_is_bounded() {
         for t in (1700..=25000).step_by(137) {
             let c = if t < 4000 { warm_white(t as f32) } else { daylight(t as f32) };
             assert!(c.is_finite() && c.min_element() >= 0.0);
             assert!((c.dot(vec3(0.2126, 0.7152, 0.0722)) - 1.0).abs() < 1e-5);
         }
+        let lounge = indoor_white(2800.0);
+        let hall = indoor_white(3000.0);
+        assert!(lounge.x > lounge.y && lounge.y > lounge.z);
+        assert!(lounge.z < hall.z);
+        assert!((lounge.dot(vec3(0.2126, 0.7152, 0.0722)) - 1.0).abs() < 1e-5);
         assert!((daylight(6504.0) - Vec3::ONE).abs().max_element() < 0.002);
         for day in (0..366).step_by(30) {
             for degree in 0..=90 {

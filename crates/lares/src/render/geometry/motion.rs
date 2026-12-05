@@ -28,10 +28,11 @@ pub struct Mover {
     index: usize,
     rest: (Vec3, f32),
     moved: (Vec3, f32),
-    trigger: Trigger,
+    trigger: Option<Trigger>,
     delay: f32,
     duration: f32,
     hinge: Option<Hinge>,
+    progress: f32,
 }
 
 struct Hinge {
@@ -49,10 +50,11 @@ impl Mover {
             index,
             rest: (object.pos, object.rotation.x.atan2(object.rotation.y)),
             moved: (object.pos + offset, motion.rotation.to_radians()),
-            trigger: Arc::clone(&motion.trigger),
+            trigger: Some(Arc::clone(&motion.trigger)),
             delay: motion.delay,
             duration: motion.duration,
             hinge: None,
+            progress: f32::NAN,
         }
     }
 
@@ -68,10 +70,11 @@ impl Mover {
             index,
             rest: (object.pos, angle),
             moved: (position, open),
-            trigger: Arc::new(|_| false),
+            trigger: None,
             delay: 0.0,
             duration: 0.29,
             hinge: Some(Hinge { pivot, half_width, height: Mark::new(object, FURNITURE).top }),
+            progress: f32::NAN,
         }
     }
 
@@ -107,7 +110,7 @@ impl Mover {
 
     /// Whether the object should be at its destination right now.
     pub fn wanted(&self, presence: &Presence) -> bool {
-        (self.trigger)(&Inputs { presence, destination: self.destination() })
+        self.trigger.as_ref().is_some_and(|trigger| trigger(&Inputs { presence, destination: self.destination() }))
     }
 
     /// Seconds the trigger must hold before the object moves.
@@ -122,8 +125,12 @@ impl Mover {
 
     /// Places the object `progress` of the way from its authored pose to the moved one, easing at both ends,
     /// and returns whether that changed anything.
-    pub fn apply(&self, objects: &mut [Object], progress: f32) -> bool {
+    pub fn apply(&mut self, objects: &mut [Object], progress: f32) -> bool {
         let t = progress.clamp(0.0, 1.0);
+        if self.progress.to_bits() == t.to_bits() {
+            return false;
+        }
+        self.progress = t;
         let eased = t * t * (3.0 - 2.0 * t);
         // The shortest way round, so nothing spins the long way.
         let turn = (self.moved.1 - self.rest.1 + PI).rem_euclid(TAU) - PI;

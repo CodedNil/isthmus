@@ -1,6 +1,8 @@
 //! The local Shelly live tracking stream.
-use super::{Track, fuse};
-use futures_util::{SinkExt as _, StreamExt as _};
+use super::{
+    tracks::{Sensor, Track, fuse},
+    websocket::{Message, Socket},
+};
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -8,57 +10,66 @@ use tokio::{
     sync::watch,
     time::{interval, sleep, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const STALE: Duration = Duration::from_secs(5);
-const LIVE_TRACK: &str = r#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
+const LIVE_TRACK: &[u8] = br#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
 
-async fn run(url: &'static str, latest: watch::Sender<Vec<Track>>) {
+async fn run(authority: &'static str, latest: watch::Sender<Vec<Track>>) {
     while !latest.is_closed() {
         tokio::select! {
             () = latest.closed() => break,
-            () = stream(url, &latest) => latest.send_replace(Vec::new()),
+            () = stream(authority, &latest) => latest.send_replace(Vec::new()),
         };
         sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn stream(url: &str, latest: &watch::Sender<Vec<Track>>) {
-    let Ok(Ok((mut sensor, _))) = timeout(Duration::from_secs(4), connect_async(url)).await else { return };
+async fn stream(authority: &str, latest: &watch::Sender<Vec<Track>>) {
+    let Ok(Ok(Socket { mut reader, mut writer })) =
+        timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await
+    else {
+        return;
+    };
     let mut renew = interval(Duration::from_secs(40));
     let mut watchdog = interval(Duration::from_secs(1));
-    let mut received = Instant::now();
+    let mut last_message = Instant::now();
+    let mut last_track = last_message;
     loop {
-        tokio::select! {
-            _ = renew.tick() => {
-                // LiveTrack is a temporary subscription, so it is renewed.
-                if sensor.send(Message::Text(LIVE_TRACK.into())).await.is_err() {
-                    return;
-                }
-            }
-            _ = watchdog.tick() => {
-                if received.elapsed() >= Duration::from_secs(15) {
-                    return;
-                }
-                if received.elapsed() >= STALE && !latest.borrow().is_empty() {
-                    latest.send_replace(Vec::new());
-                }
-            }
-            message = sensor.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    if let Some(tracks) = parse_tracks(text.as_ref()) {
-                        received = Instant::now();
-                        latest.send_replace(tracks);
-                    }
-                }
-                Some(Ok(Message::Ping(bytes))) => {
-                    if sensor.send(Message::Pong(bytes)).await.is_err() {
+        let next = reader.message();
+        tokio::pin!(next);
+        let packet = loop {
+            tokio::select! {
+                _ = renew.tick() => {
+                    if writer.frame(1, LIVE_TRACK).await.is_err() {
                         return;
                     }
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
-                _ => {}
+                _ = watchdog.tick() => {
+                    if last_message.elapsed() >= Duration::from_secs(50) {
+                        return;
+                    }
+                    if last_track.elapsed() >= STALE && !latest.borrow().is_empty() {
+                        latest.send_replace(Vec::new());
+                    }
+                }
+                message = &mut next => break message,
             }
+        };
+        match packet {
+            Ok(Message::Text(text)) => {
+                last_message = Instant::now();
+                if let Some(tracks) = parse_tracks(&text) {
+                    last_track = last_message;
+                    latest.send_replace(tracks);
+                }
+            }
+            Ok(Message::Ping(bytes)) => {
+                if writer.frame(10, &bytes).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Message::Pong) => {}
+            Ok(Message::Close(_)) | Err(_) => return,
         }
     }
 }
@@ -69,9 +80,11 @@ fn parse_tracks(text: &str) -> Option<Vec<Track>> {
         return None;
     }
     let event = value.get("params")?.get("events")?.as_array()?.iter().rev().find(|event| {
-        event.get("component").and_then(Value::as_str) == Some("presence")
-            && event.get("event").and_then(Value::as_str) == Some("track")
+        event["component"] == "presence" && matches!(event["event"].as_str(), Some("track" | "no_track"))
     })?;
+    if event["event"] == "no_track" {
+        return Some(Vec::new());
+    }
     let objects = event.get("object")?.as_array()?;
     Some(
         objects
@@ -96,14 +109,14 @@ fn receiver(url: &'static str) -> watch::Receiver<Vec<Track>> {
 }
 
 pub fn subscribe() -> watch::Receiver<Vec<Track>> {
-    let mut first = receiver("ws://192.168.0.133/rpc");
-    let mut lounge = receiver("ws://192.168.0.145/rpc");
+    let [mut kitchen, mut lounge, mut bedroom] = Sensor::ALL.map(|sensor| receiver(sensor.authority()));
     let (latest, updates) = watch::channel(Vec::new());
     tokio::spawn(async move {
         loop {
             let changed = tokio::select! {
-                result = first.changed() => result,
+                result = kitchen.changed() => result,
                 result = lounge.changed() => result,
+                result = bedroom.changed() => result,
                 () = latest.closed() => break,
             };
             if changed.is_err() {
@@ -111,7 +124,11 @@ pub fn subscribe() -> watch::Receiver<Vec<Track>> {
             }
             // Coalesce near-simultaneous radar frames into one animation update.
             sleep(Duration::from_millis(50)).await;
-            latest.send_replace(fuse(&first.borrow_and_update(), &lounge.borrow_and_update()));
+            latest.send_replace(fuse([
+                &kitchen.borrow_and_update(),
+                &lounge.borrow_and_update(),
+                &bedroom.borrow_and_update(),
+            ]));
         }
     });
     updates
@@ -119,7 +136,7 @@ pub fn subscribe() -> watch::Receiver<Vec<Track>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::presence::sensor::*;
+    use super::*;
     #[test]
     fn live_events_clear_absent_people_and_ignore_other_notifications() {
         let message = r#"{"method":"NotifyEvent","params":{"events":[{"component":"presence","event":"track","object":[{"id":3,"x":0.27,"y":5.04,"z":-0.09,"minz":0.70,"maxz":0.82}]}]}}"#;
@@ -127,6 +144,8 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, 3);
         assert_eq!(tracks[0].y, 5.04);
+        let [min, max] = tracks[0].height_bounds().unwrap();
+        assert!((min - 0.70).abs() < 0.001 && (max - 0.82).abs() < 0.001);
         assert!(
             parse_tracks(
                 r#"{"method":"NotifyEvent","params":{"events":[{"component":"presence","event":"track","object":[]}]}}"#
@@ -134,6 +153,9 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+        assert!(parse_tracks(r#"{"method":"NotifyEvent","params":{"events":[{"component":"presence","event":"no_track","ts":1796491228.56}]}}"#)
+            .unwrap()
+            .is_empty());
         assert!(parse_tracks(r#"{"method":"NotifyStatus","params":{}}"#).is_none());
         assert!(parse_tracks("truncated").is_none());
     }

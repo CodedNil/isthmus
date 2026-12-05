@@ -84,7 +84,7 @@ impl Touch {
                 app.pointer_pressed();
             }
             MotionAction::PointerDown => {
-                app.pointer_released();
+                app.pointer_cancelled();
                 if motion.pointer_count() >= 2 {
                     self.spread = Some(point(1).distance(point(0)));
                 }
@@ -110,12 +110,16 @@ impl Touch {
                 let remaining = usize::from(lifted == 0);
                 if motion.pointer_count() > remaining {
                     app.pointer_moved(point(remaining), viewport);
-                    app.pointer_pressed();
+                    app.pointer_pan();
                 }
             }
-            MotionAction::Up | MotionAction::Cancel => {
+            MotionAction::Up => {
                 self.spread = None;
                 app.pointer_released();
+            }
+            MotionAction::Cancel => {
+                self.spread = None;
+                app.pointer_cancelled();
             }
             _ => {}
         }

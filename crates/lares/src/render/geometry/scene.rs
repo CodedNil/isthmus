@@ -2,16 +2,34 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    render::{Sun, SunSettings},
+    net::{EnergyReadings, Snapshot},
+    render::{
+        Perspective, Sun, SunSettings,
+        light::photometry,
+        style::{FURNITURE, Mark},
+    },
 };
-use isthmus::glam::{Vec2, Vec3};
+use isthmus::glam::{FloatExt as _, Vec2, Vec3};
+
+struct ControlledLight {
+    entity: &'static str,
+    index: usize,
+    default_color: Vec3,
+    dimmable: Option<bool>,
+    level: f32,
+    color: Vec3,
+}
 
 pub struct Scene {
     pub(crate) floors: Vec<Object>,
     pub(crate) walls: Vec<Object>,
+    pub(crate) wall_faces: Vec<Object>,
+    pub(crate) opening_walls: Vec<Object>,
     pub(crate) objects: Vec<Object>,
     pub(crate) bounds: (Vec2, Vec2),
-    light_entities: Vec<(&'static str, usize)>,
+    pub(crate) power_meter: Option<Vec2>,
+    pub energy: EnergyReadings,
+    light_entities: Vec<ControlledLight>,
     movers: Vec<Mover>,
     pub(crate) lighting_revision: u64,
     pub(crate) geometry_revision: u64,
@@ -23,7 +41,11 @@ pub struct Scene {
 impl Scene {
     pub fn new_at(rooms: &[Room], unix_seconds: f64, sun_settings: SunSettings) -> Self {
         let origin = layout::origin(rooms);
-        let (floors, walls) = layout::compile(rooms, origin);
+        let (floors, walls, wall_faces) = layout::compile(rooms, origin);
+        let opening_walls = rooms
+            .iter()
+            .flat_map(|room| room.opening_walls.iter().map(move |&wall| layout::place(room, wall, origin)))
+            .collect();
         let mut objects = Vec::new();
         let mut movers = Vec::new();
         let mut light_entities = Vec::new();
@@ -34,21 +56,30 @@ impl Scene {
                 let index = first + motion.furniture;
                 movers.push(Mover::new(index, &objects[index], motion));
             }
-            for (offset, &item) in room.furniture.iter().enumerate() {
-                if matches!(item.kind, Kind::Door | Kind::EntryDoor)
+            for (offset, &door) in objects[first..].iter().enumerate() {
+                if matches!(door.kind, Kind::Door | Kind::EntryDoor)
                     && !room.motions.iter().any(|m| m.furniture == offset)
                 {
-                    let index = first + offset;
-                    let door = objects[index];
-                    movers.push(Mover::door(index, door, layout::inward_turn(room, door, origin)));
+                    movers.push(Mover::door(first + offset, door, layout::inward_turn(room, door, origin)));
                 }
             }
-            for door in layout::doors(room, origin) {
-                movers.push(Mover::door(objects.len(), door, layout::inward_turn(room, door, origin)));
-                objects.push(door);
+            for door in &room.doors {
+                let leaf = layout::place(room, door.leaf, origin);
+                let turn = layout::inward_turn(room, leaf, origin);
+                movers.push(Mover::door(objects.len(), leaf, if door.outward { -turn } else { turn }));
+                objects.push(leaf);
             }
             for light in &room.lights {
-                light_entities.push((light.entity_id, objects.len()));
+                if let Some(entity) = light.entity_id {
+                    light_entities.push(ControlledLight {
+                        entity,
+                        index: objects.len(),
+                        default_color: light.fixture.emission_color,
+                        dimmable: None,
+                        level: light.fixture.emission,
+                        color: light.fixture.emission_color,
+                    });
+                }
                 objects.push(layout::place(room, light.fixture, origin));
             }
         }
@@ -61,7 +92,11 @@ impl Scene {
             bounds: if floors.is_empty() { (-Vec2::ONE, Vec2::ONE) } else { bounds },
             floors,
             walls,
+            wall_faces,
+            opening_walls,
             objects,
+            power_meter: rooms.iter().find(|room| room.power_meter).map(|room| layout::world(room.position, origin)),
+            energy: EnergyReadings::default(),
             movers,
             light_entities,
             lighting_revision: 0,
@@ -77,13 +112,11 @@ impl Scene {
     }
 
     pub(crate) fn move_object(&mut self, index: usize, progress: f32) {
-        let mover = &self.movers[index];
+        let mover = &mut self.movers[index];
         if mover.apply(&mut self.objects, progress) {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
             let item = self.objects[mover.index()];
-            // Direct shadows follow the moving leaf. Refresh the cached bounce when it settles.
-            let settled = !mover.hinged() || progress <= 0.0 || progress >= 1.0;
-            if settled && (matches!(item.kind, Kind::Door | Kind::EntryDoor | Kind::Window) || item.is_light()) {
+            if item.kind == Kind::Window || item.is_light() {
                 self.lighting_revision = self.lighting_revision.wrapping_add(1);
             }
         }
@@ -101,38 +134,98 @@ impl Scene {
     }
 
     pub fn light_entity_list(&self) -> Vec<(&'static str, u32)> {
-        self.light_entities.iter().map(|&(entity, index)| (entity, index as u32)).collect()
+        self.light_entities.iter().map(|light| (light.entity, light.index as u32)).collect()
+    }
+
+    pub(crate) fn light_sources(&self) -> impl Iterator<Item = &Object> {
+        let windows = self.objects.iter().filter(|item| item.kind == Kind::Window);
+        windows.chain(self.light_entities.iter().map(|light| &self.objects[light.index]))
+    }
+
+    pub(crate) fn light_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
+        self.light_entities
+            .iter()
+            .filter_map(|light| {
+                let dimmable = light.dimmable?;
+                let (center, radius) = self.light_marker(view, light.index);
+                let distance = (center - cursor).length_squared();
+                (distance <= radius.max(13.0).powi(2)).then_some(((light.index, light.entity, dimmable), distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(light, _)| light)
+    }
+
+    pub(crate) fn light_marker(&self, view: Perspective, index: usize) -> (Vec2, f32) {
+        let mark = Mark::new(self.objects[index], FURNITURE);
+        let (center, scale) = view.project_at(mark.quad.center, mark.top);
+        (center, mark.radius * scale)
     }
 
     pub fn set_light_state(&mut self, entity_id: &str, brightness: f32) -> bool {
-        self.set_light_states(&[(entity_id, brightness)])
-    }
-
-    pub fn set_light_states(&mut self, states: &[(&str, f32)]) -> bool {
         let (mut found, mut changed) = (false, false);
-        for &(entity, brightness) in states {
-            let brightness = if brightness.is_finite() { brightness.clamp(0.0, 1.0) } else { 0.0 };
-            for &(_, index) in self.light_entities.iter().filter(|&&(name, _)| name == entity) {
-                let light = &mut self.objects[index];
-                changed |= light.emission.to_bits() != brightness.to_bits();
-                light.emission = brightness;
-                found = true;
-            }
+        let brightness = if brightness.is_finite() { brightness.clamp(0.0, 1.0) } else { 0.0 };
+        for light in self.light_entities.iter_mut().filter(|light| light.entity == entity_id) {
+            let fixture = &mut self.objects[light.index];
+            changed |= fixture.emission.to_bits() != brightness.to_bits();
+            fixture.emission = brightness;
+            light.level = brightness;
+            found = true;
         }
         self.lighting_revision = self.lighting_revision.wrapping_add(u64::from(changed));
         found
     }
 
-    pub fn set_light_color(&mut self, entity_id: &str, color: Vec3) -> bool {
-        let color = if color.is_finite() { color.max(Vec3::ZERO) } else { Vec3::ZERO };
-        let mut found = false;
-        for &(_, index) in self.light_entities.iter().filter(|&&(entity, _)| entity == entity_id) {
-            let light = &mut self.objects[index];
-            self.lighting_revision = self.lighting_revision.wrapping_add(u64::from(light.emission_color != color));
-            light.emission_color = color;
-            found = true;
+    pub(crate) fn sync_home(&mut self, snapshot: &Snapshot) {
+        self.energy = snapshot.energy;
+        let mut changed = false;
+        for control in &mut self.light_entities {
+            let light = snapshot.light(control.entity);
+            let fixture = &mut self.objects[control.index];
+            control.dimmable = light.map(|light| light.dimmable);
+            // A power-on report can arrive before the dimmer level.
+            if light.is_some_and(|light| light.awaiting_brightness) {
+                continue;
+            }
+            control.level = light.and_then(|light| light.level).unwrap_or_default();
+            if let Some(light) = light.filter(|_| control.level > 0.0) {
+                control.color = light.kelvin.map_or_else(
+                    || light.rgb.map_or(control.default_color, photometry::linear_srgb),
+                    |kelvin| photometry::indoor_white(f32::from(kelvin)),
+                );
+                if fixture.emission <= 0.0 {
+                    fixture.emission_color = control.color;
+                }
+            } else if light.is_none() {
+                changed |= fixture.emission > 0.0;
+                fixture.emission = 0.0;
+            }
         }
-        found
+        self.lighting_revision = self.lighting_revision.wrapping_add(u64::from(changed));
+    }
+
+    pub(crate) fn advance_lights(&mut self, elapsed: f32) -> bool {
+        let blend = 1.0 - (-elapsed * 28.0).exp();
+        let mut changed = false;
+        let mut fading = false;
+        for control in &self.light_entities {
+            let fixture = &mut self.objects[control.index];
+            let level = if (fixture.emission - control.level).abs() < 0.002 {
+                control.level
+            } else {
+                fixture.emission.lerp(control.level, blend)
+            };
+            let color = if (fixture.emission_color - control.color).abs().max_element() < 0.002 {
+                control.color
+            } else {
+                fixture.emission_color.lerp(control.color, blend)
+            };
+            changed |= fixture.emission.to_bits() != level.to_bits() || fixture.emission_color != color;
+            fading |= control.level.to_bits() != level.to_bits() || control.color != color;
+            fixture.emission = level;
+            fixture.emission_color = color;
+        }
+        self.lighting_revision = self.lighting_revision.wrapping_add(u64::from(changed));
+        fading
     }
 
     pub fn update_time(&mut self, unix_seconds: f64) {
@@ -151,6 +244,63 @@ impl Scene {
                 self.lighting_revision = self.lighting_revision.wrapping_add(1);
             }
             self.sun = sun;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home;
+    use isthmus::glam::vec2;
+
+    #[test]
+    fn bathroom_sink_and_vanity_share_an_outline_flush_with_the_wall() {
+        let scene = Scene::new_at(&home::rooms(), 0.0, SunSettings::default());
+        let fixture = |kind| Mark::new(*scene.objects.iter().find(|item| item.kind == kind).unwrap(), FURNITURE);
+        let sink = fixture(Kind::Sink);
+        let vanity = fixture(Kind::Vanity);
+        assert_eq!(sink.quad.center, vanity.quad.center);
+        assert_eq!(sink.quad.axis, vanity.quad.axis);
+        assert_eq!(sink.quad.size, vanity.quad.size);
+        assert!((sink.radius - vanity.radius).abs() < 0.0001);
+        assert!((sink.base - vanity.top).abs() < 0.0001);
+        let center = sink.quad.center;
+        let wall_face = scene
+            .walls
+            .iter()
+            .filter(|wall| wall.pos.y > center.y && (wall.pos.x - center.x).abs() < wall.size.x * 0.5)
+            .map(|wall| wall.pos.y - wall.size.y * 0.5)
+            .min_by(f32::total_cmp)
+            .unwrap();
+        assert!((wall_face - center.y - sink.quad.size.y * 0.5).abs() < 0.0001);
+    }
+
+    #[test]
+    fn room_doors_swing_from_the_correct_jambs() {
+        let rooms = home::rooms();
+        let origin = layout::origin(&rooms);
+        let mut scene = Scene::new_at(&rooms, 0.0, SunSettings::default());
+        let closed = scene.objects.clone();
+        assert!(scene.set_motion("door", 1.0));
+
+        for (name, location, axis, direction) in [
+            ("bedroom", vec2(3.6, 0.4), Vec2::Y, Vec2::X),
+            ("spare room", vec2(3.1, 1.05), Vec2::X, Vec2::NEG_Y),
+            ("ensuite", vec2(1.9, -2.25), Vec2::NEG_Y, Vec2::NEG_X),
+            ("boiler room", vec2(1.5, -0.05), Vec2::NEG_X, Vec2::NEG_Y),
+        ] {
+            let center = layout::world(location, origin);
+            let index = closed
+                .iter()
+                .position(|door| door.kind == Kind::Door && door.pos.truncate().distance(center) < 0.001)
+                .unwrap_or_else(|| panic!("missing {name} door"));
+            let pivot = |door: Object| door.pos.truncate() - vec2(door.rotation.y, door.rotation.x) * door.size.x * 0.5;
+            let jamb = center - axis * closed[index].size.x * 0.5;
+            let open = scene.objects[index];
+            assert!(pivot(closed[index]).distance(jamb) < 0.001, "{name} closed hinge");
+            assert!(pivot(open).distance(jamb) < 0.001, "{name} open hinge");
+            assert!((open.pos.truncate() - center).dot(direction) > 0.10, "{name} swing direction");
         }
     }
 }

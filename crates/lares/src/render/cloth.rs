@@ -4,6 +4,8 @@ use core::f32::consts::{FRAC_PI_2, TAU};
 use isthmus::prelude::*;
 use isthmus_2d::{Sdf as _, Shape};
 
+pub const FRINGE_REACH: f32 = 0.053;
+
 pub fn woven(point: Vec2, pixel: f32, pitch: f32) -> f32 {
     let thread = point / pitch + (point.yx() * vec2(41.0, 35.0)).sin() * 0.12;
     let warp = (thread.x * TAU).cos();
@@ -101,21 +103,33 @@ pub fn fringe(point: Vec2, half: Vec2, radius: f32, distance: f32) -> f32 {
         point.x + core.x
     };
 
-    let pitch = 0.011;
+    let perimeter = left + height + quarter;
+    let count = (perimeter / 0.022).round().max(1.0);
+    let pitch = perimeter / count;
     let position = along / pitch;
+    let sample = vec2(0.0, distance);
     let mut contour = distance;
     for neighbour in 0..3 {
         let cell = position.floor() + neighbour as f32 - 1.0;
-        let id = vec2(cell, 33.75);
+        let id = vec2(cell - (cell / count).floor() * count, 33.75);
         let offset = hash(id + 10.6);
         let strand = hash(id - 7.93);
-        if strand > 0.18 {
-            let length = 0.0025 + 0.015 * strand.powi(2);
-            let lean = (hash(id + 19.3) - 0.5) * 0.014;
-            let root = vec2((cell + 0.16 + 0.68 * offset - position) * pitch, -0.003);
-            let tip = root + vec2(lean, length + 0.003);
-            let width = 0.0008 + offset * 0.0016;
-            contour = contour.min(Shape::segment(root, tip, width).distance_at(vec2(0.0, distance)));
+        if strand > 0.13 {
+            let length = 0.011 + 0.014 * strand * (1.0 + strand);
+            let bend = (hash(id + 19.3) - 0.5) * 0.026;
+            let curl = (hash(id - 2.7) - 0.5) * 0.017;
+            let root = vec2((cell + 0.22 + 0.56 * offset - position) * pitch, -0.004);
+            let first = root + vec2(bend * 0.75, length * 0.37);
+            let second = root + vec2(bend + curl * 0.35, length * 0.72);
+            let tip = root + vec2(bend * 0.48 + curl, length);
+            let width = 0.010 + offset * 0.006;
+            let fluff = if curl < 0.0 { 1.0 } else { -1.0 };
+            let tuft = tip + vec2(fluff * width * 0.38, -length * 0.14);
+            contour = contour
+                .min(Shape::segment(root, first, width).distance_at(sample))
+                .min(Shape::segment(first, second, width * 0.94).distance_at(sample))
+                .min(Shape::segment(second, tip, width * 0.73).distance_at(sample))
+                .min(Shape::segment(first, tuft, width * 0.59).distance_at(sample));
         }
     }
     contour

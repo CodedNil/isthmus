@@ -1,6 +1,6 @@
 //! Native xdg-shell window and compositor-paced presentation.
 use super::runtime::Runtime;
-use calloop::EventLoop;
+use calloop::{EventLoop, channel};
 use input::Input;
 use isthmus::{
     WaylandWindow,
@@ -11,7 +11,7 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc::TrySendError},
     time::{Duration, Instant},
 };
 use tokio::runtime::Builder;
@@ -113,9 +113,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
     wl.commit();
 
+    let (light_ready, light_events) = channel::sync_channel(1);
     let mut app = Wayland {
         window: Arc::new(NativeWindow { native: WaylandWindow::new(wl), surface, toplevel, scaling, decoration }),
         runtime: None,
+        light_ready,
         input: Input::new(globals.bind(&queue, 1..=1, ()).ok()),
         logical: [1280, 800],
         pending: Configure::default(),
@@ -127,6 +129,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let mut event_loop = EventLoop::try_new()?;
+    event_loop.handle().insert_source(light_events, |event, (), app: &mut Wayland| {
+        if matches!(event, channel::Event::Msg(())) {
+            app.request_redraw();
+        }
+    })?;
     calloop_wayland_source::WaylandSource::new(connection, events).insert(event_loop.handle())?;
     while app.status != WindowStatus::Closed {
         if let Some(wait) = app.wait()
@@ -175,6 +182,7 @@ impl Drop for NativeWindow {
 
 struct Wayland {
     runtime: Option<Runtime>,
+    light_ready: channel::SyncSender<()>,
     window: Arc<NativeWindow>,
     input: Input,
     logical: [i32; 2],
@@ -240,7 +248,17 @@ impl Wayland {
             window.native.wl.set_buffer_scale(self.integer_scale);
         }
         if self.runtime.is_none() {
-            self.runtime = Some(Runtime::new(Arc::clone(window), size)?);
+            let runtime = Runtime::new(Arc::clone(window), size)?;
+            let mut updates = runtime.light_updates();
+            let ready = self.light_ready.clone();
+            tokio::spawn(async move {
+                while updates.changed().await.is_ok() {
+                    if ready.try_send(()) == Err(TrySendError::Disconnected(())) {
+                        break;
+                    }
+                }
+            });
+            self.runtime = Some(runtime);
         }
         self.frame_callback = Some(window.native.wl.frame(queue, ()));
         if !self.runtime.as_mut().expect("runtime initialized").draw(window, size)? {
@@ -249,6 +267,7 @@ impl Wayland {
         }
         // Also submit the callback when Vulkan skipped a presentation.
         window.native.wl.commit();
+        self.update_cursor();
         Ok(())
     }
 }

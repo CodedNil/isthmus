@@ -4,22 +4,29 @@ license.workspace = true
 name = "lares"
 version = "0.1.0"
 
+[features]
+default = ["server", "client"]
+server = []
+client = [
+    "dep:isthmus", "dep:isthmus_2d", "dep:isthmus_build", "dep:bitflags",
+    "dep:calloop", "dep:calloop-wayland-source", "dep:wayland-client", "dep:wayland-protocols",
+    "dep:android-activity", "dep:ndk", "dep:ndk-sys", "dep:raw-window-handle",
+]
+
 [lib]
 # The Android app is the library, loaded by the system's native activity.
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 # Workspace crates
-isthmus.workspace = true
-isthmus_2d.workspace = true
+isthmus = { workspace = true, optional = true }
+isthmus_2d = { workspace = true, optional = true }
 
 # Room data
-bitflags = "2.13.2"
+bitflags = { version = "2.13.2", optional = true }
 
 # Async runtime and networking
-futures-util.workspace = true
-tokio.workspace = true
-tokio-tungstenite.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 
 # Presence sensor messages
 serde.workspace = true
@@ -31,21 +38,21 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Wayland
-calloop.workspace = true
-calloop-wayland-source.workspace = true
-isthmus = { workspace = true, features = ["wayland"] }
-wayland-client.workspace = true
-wayland-protocols = { workspace = true, features = ["unstable"] }
+calloop = { workspace = true, optional = true }
+calloop-wayland-source = { workspace = true, optional = true }
+isthmus = { workspace = true, features = ["wayland"], optional = true }
+wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, features = ["unstable"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Native activity, window and log
-android-activity = { version = "0.6", features = ["native-activity"] }
-ndk = { version = "0.9", features = ["rwh_06"] }
-ndk-sys = "0.6"
-raw-window-handle = "0.6"
+android-activity = { version = "0.6", features = ["native-activity"], optional = true }
+ndk = { version = "0.9", features = ["rwh_06"], optional = true }
+ndk-sys = { version = "0.6", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 [build-dependencies]
 # Shader compilation
-isthmus_build.workspace = true
+isthmus_build = { workspace = true, optional = true }
 
 [lints]
 workspace = true

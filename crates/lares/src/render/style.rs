@@ -1,13 +1,14 @@
 //! The floor plan's silhouettes, materials and inset details.
 use super::{
-    cloth::{drape, fringe, knit, pile, woven},
+    cloth::{FRINGE_REACH, drape, fringe, knit, pile, woven},
+    fixtures,
     granite::tile,
     plants::{is_plant, paint_plant},
     wood::{floorboards, furniture},
 };
 use crate::{
     home::{Kind, Material, Object},
-    render::WALL_THICKNESS,
+    render::{WALL_HEIGHT, WALL_THICKNESS},
 };
 use isthmus::prelude::*;
 use isthmus_2d::{Quad, Sdf as _, Shape};
@@ -16,8 +17,10 @@ pub const FLOOR: u32 = 0;
 pub const RUG: u32 = 1;
 pub const FURNITURE: u32 = 2;
 pub const WALL: u32 = 3;
-pub const WALL_TOP: f32 = 0.47;
-pub const WALL_COLOR: Vec3 = vec3(0.28, 0.25, 0.22);
+/// Compress all authored elevations equally for the fixed overhead cutaway.
+/// Compresses authored heights for the top-down cutaway.
+pub const HEIGHT_SCALE: f32 = 0.195;
+pub const WALL_TOP: f32 = WALL_HEIGHT * HEIGHT_SCALE;
 
 #[derive(Clone, Copy, ShaderData)]
 pub struct Mark {
@@ -40,91 +43,71 @@ impl Mark {
     pub fn new(item: Object, layer: u32) -> Self {
         let kind = item.kind;
         let size = match kind {
-            Kind::Downlight => Vec2::splat(0.077),
-            Kind::Boiler | Kind::Lamp | Kind::SideTable | Kind::TowerFan => {
-                Vec2::splat(item.size.truncate().min_element())
-            }
+            Kind::Downlight => Vec2::splat(0.116),
+            Kind::Lamp => Vec2::splat(item.size.truncate().min_element() * 1.26),
+            Kind::Boiler | Kind::SideTable | Kind::TowerFan => Vec2::splat(item.size.truncate().min_element()),
             Kind::GlassPane => item.size.truncate().max(Vec2::splat(0.014)),
             _ => item.size.truncate().max(Vec2::splat(0.007)),
         };
-        let color = match kind {
-            Kind::Bed | Kind::Sofa | Kind::Ottoman => vec3(0.78, 0.74, 0.69),
-            Kind::Headboard => vec3(0.64, 0.58, 0.55),
-            Kind::Pillow => vec3(0.38, 0.54, 0.62),
-            Kind::Rug => vec3(0.82, 0.80, 0.73),
-            Kind::Chair | Kind::DisplayShelf | Kind::SideTable => vec3(0.22, 0.24, 0.24),
-            Kind::TowerFan => vec3(0.91, 0.91, 0.87),
-            Kind::Dresser | Kind::Nightstand => vec3(0.22, 0.19, 0.17),
-            Kind::ShoeStorage => vec3(0.27, 0.31, 0.35),
-            Kind::DeskMonitor => vec3(0.15, 0.20, 0.26),
-            Kind::Workstation | Kind::Table | Kind::DiningChair => vec3(0.70, 0.50, 0.34),
-            Kind::Bath | Kind::Shower | Kind::Toilet | Kind::Sink | Kind::Radiator => vec3(0.85, 0.89, 0.85),
-            Kind::Boiler => vec3(0.64, 0.67, 0.71),
-            Kind::Oven | Kind::Microwave | Kind::AirFryer | Kind::Kettle => vec3(0.29, 0.33, 0.35),
-            Kind::GlassPane => vec3(0.44, 0.65, 0.69),
-            Kind::Downlight | Kind::Lamp => vec3(0.80, 0.73, 0.61),
-            _ => palette(item.material),
+        let default = palette(item.material);
+        let fabric = vec3(0.78, 0.74, 0.69);
+        let ceramic = vec3(0.85, 0.89, 0.85);
+        let charcoal = vec3(0.22, 0.24, 0.24);
+        let oak = vec3(0.70, 0.50, 0.34);
+        let steel = vec3(0.64, 0.66, 0.67);
+        let bulb = vec3(0.80, 0.73, 0.61);
+        let round = size.x * 0.5;
+        let edge = 0.023;
+        let vanity_radius = 0.066;
+        let (color, radius, volume) = match kind {
+            Kind::Bed => (fabric, 0.052, true),
+            Kind::Sofa | Kind::Ottoman => (fabric, 0.095, true),
+            Kind::Headboard => (vec3(0.64, 0.58, 0.55), edge, true),
+            Kind::Pillow => (vec3(0.38, 0.54, 0.62), 0.054, false),
+            Kind::Rug => (vec3(0.82, 0.80, 0.73), edge, false),
+            Kind::Chair => (charcoal, 0.095, true),
+            Kind::DisplayShelf => (charcoal, edge, true),
+            Kind::SideTable => (charcoal, round, true),
+            Kind::TowerFan => (vec3(0.91, 0.91, 0.87), round, true),
+            Kind::PresenceSensor => (vec3(0.96, 0.96, 0.94), 0.025, true),
+            Kind::Dresser | Kind::Nightstand => (vec3(0.22, 0.19, 0.17), edge, kind == Kind::Dresser),
+            Kind::ShoeStorage => (vec3(0.27, 0.31, 0.35), edge, false),
+            Kind::DeskMonitor => (vec3(0.15, 0.20, 0.26), 0.006, true),
+            Kind::DiningChair => (oak, 0.095, true),
+            Kind::Workstation | Kind::Table => (oak, edge, true),
+            Kind::Shower | Kind::Toilet => (ceramic, edge, true),
+            Kind::Radiator => (ceramic, 0.012, true),
+            Kind::Bath => (ceramic, 0.024, true),
+            Kind::Sink => (ceramic, vanity_radius, true),
+            Kind::Vanity => (default, vanity_radius, true),
+            Kind::PedestalSink => (ceramic, 0.177, true),
+            Kind::Boiler => (vec3(0.64, 0.67, 0.71), round, true),
+            Kind::Oven => (vec3(0.29, 0.33, 0.35), edge, true),
+            Kind::AirFryer => (vec3(0.32, 0.33, 0.34), 0.037, true),
+            Kind::Microwave => (steel, 0.012, true),
+            Kind::Toaster => (steel, 0.029, true),
+            Kind::Kettle => (vec3(0.88, 0.83, 0.72), round, true),
+            Kind::GlassPane => (vec3(0.44, 0.65, 0.69), 0.0, true),
+            Kind::Lamp | Kind::Downlight => (bulb, round, kind == Kind::Lamp),
+            Kind::Door | Kind::EntryDoor | Kind::KitchenUpper => (default, 0.0, true),
+            Kind::Box
+            | Kind::Wardrobe
+            | Kind::Fridge
+            | Kind::Cupboard
+            | Kind::Counter
+            | Kind::DrawerUnit
+            | Kind::KitchenSink => (default, edge, true),
+            _ => (default, edge, false),
         };
-        let solid = layer == WALL
-            || matches!(kind, Kind::Door | Kind::EntryDoor)
-            || (layer == FURNITURE
-                && matches!(
-                    kind,
-                    Kind::Bed
-                        | Kind::Headboard
-                        | Kind::Sofa
-                        | Kind::Ottoman
-                        | Kind::Chair
-                        | Kind::DiningChair
-                        | Kind::Table
-                        | Kind::SideTable
-                        | Kind::Workstation
-                        | Kind::DeskMonitor
-                        | Kind::Wardrobe
-                        | Kind::Dresser
-                        | Kind::Vanity
-                        | Kind::Fridge
-                        | Kind::Boiler
-                        | Kind::Cupboard
-                        | Kind::DisplayShelf
-                        | Kind::Box
-                        | Kind::Toilet
-                        | Kind::Shower
-                        | Kind::GlassPane
-                        | Kind::Sink
-                        | Kind::Lamp
-                        | Kind::TowerFan
-                        | Kind::Bath
-                        | Kind::Counter
-                        | Kind::DrawerUnit
-                        | Kind::Oven
-                        | Kind::KitchenSink
-                ));
-        let height = |z: f32| (z * 0.19).clamp(0.0, 0.45);
-        let (base, top) = if layer == WALL {
-            (0.0, WALL_TOP)
-        } else {
-            match kind {
-                Kind::EntryDoor => (0.0, 0.471),
-                Kind::Downlight => (WALL_TOP + 0.005, WALL_TOP + 0.005),
-                Kind::Shower => (0.0, 0.038),
-                Kind::GlassPane => (
-                    height(item.pos.z - item.size.z * 0.5).max(0.038),
-                    ((item.pos.z + item.size.z * 0.5) * 0.195_4).clamp(0.038, 0.469),
-                ),
-                _ if layer == FLOOR || layer == RUG => (0.0, 0.003),
-                _ => (height(item.pos.z - item.size.z * 0.5), height(item.pos.z + item.size.z * 0.5)),
-            }
-        };
-        let radius = match kind {
-            _ if layer == FLOOR || layer == WALL => 0.0,
-            Kind::Boiler | Kind::Downlight | Kind::Lamp | Kind::SideTable | Kind::TowerFan => size.x * 0.5,
-            Kind::Sofa | Kind::Ottoman | Kind::Chair | Kind::DiningChair | Kind::Bath => 0.095,
-            Kind::Bed => 0.052,
-            Kind::Pillow => 0.054,
-            Kind::Door | Kind::EntryDoor | Kind::GlassPane => 0.0,
-            Kind::DeskMonitor => 0.006,
-            _ => 0.023,
+        let solid = layer == WALL || (volume && layer == FURNITURE) || matches!(kind, Kind::Door | Kind::EntryDoor);
+        let radius = if layer == FLOOR || layer == WALL { 0.0 } else { radius.min(size.min_element() * 0.5) };
+        let height = |z: f32| z.max(0.0) * HEIGHT_SCALE;
+        let (base, top) = match (layer, kind) {
+            (WALL, _) => (0.0, WALL_TOP),
+            (FLOOR | RUG, _) => (0.0, 0.003),
+            // Keep the ceiling light markers visible on the cutaway.
+            (_, Kind::Downlight) => (WALL_TOP + 0.005, WALL_TOP + 0.005),
+            _ => (height(item.pos.z - item.size.z * 0.5), height(item.pos.z + item.size.z * 0.5)),
         };
         Self {
             quad: Quad::new(item.pos.truncate(), size, vec2(item.rotation.y, item.rotation.x)),
@@ -136,44 +119,44 @@ impl Mark {
             kind,
             material: item.material,
             solid,
-            radius: radius.min(size.min_element() * 0.5),
+            radius,
             plant_clearance: Vec4::splat(f32::MAX),
         }
     }
 
-    pub fn bed(self) -> [Self; 4] {
+    /// Place a piece in the parent's local axes, using fractions of its footprint.
+    fn part(self, kind: Kind, center: Vec2, size: Vec2, radius: f32) -> Self {
         let q = self.quad;
+        Self { kind, quad: Quad::new(q.point(q.size * center), q.size * size, q.axis), radius, ..self }
+    }
+
+    fn at_height(self, fraction: f32) -> f32 {
+        self.base + (self.top - self.base) * fraction
+    }
+
+    fn bed(self) -> [Self; 4] {
         let cover = Self {
-            quad: Quad::new(q.point(Vec2::Y * (q.size.y * 0.126)), q.size * vec2(1.019, 0.766), q.axis),
-            kind: Kind::Bedcover,
             color: BED_BLUE,
             base: (self.top - 0.038).max(self.base),
             top: self.top + 0.007,
-            ..self
+            ..self.part(Kind::Bedcover, vec2(0.0, 0.126), vec2(1.019, 0.766), self.radius)
         };
         let pillow = |side: f32| Self {
-            quad: Quad::new(q.point(q.size * vec2(side * 0.23, -0.380)), q.size * vec2(0.42, 0.173), q.axis),
-            kind: Kind::BedPillow,
             color: vec3(0.78, 0.75, 0.71),
-            radius: 0.062,
             base: self.top,
             top: self.top + 0.021,
-            ..self
+            ..self.part(Kind::BedPillow, vec2(side * 0.23, -0.380), vec2(0.42, 0.173), 0.062)
         };
         [self, cover, pillow(-1.0), pillow(1.0)]
     }
 
-    pub fn sofa(self) -> [Self; 6] {
-        let q = self.quad;
-        let base_top = self.base + (self.top - self.base) * 0.40;
-        let cushion = |center: Vec2, size: Vec2, height: f32, radius: f32, tint: f32| Self {
-            quad: Quad::new(q.point(q.size * center), q.size * size, q.axis),
-            kind: Kind::SofaCushion,
-            radius,
+    fn sofa(self) -> [Self; 6] {
+        let base_top = self.at_height(0.40);
+        let cushion = |center, size, height, radius, tint| Self {
             color: self.color * tint,
             base: base_top - 0.006,
-            top: self.base + (self.top - self.base) * height,
-            ..self
+            top: self.at_height(height),
+            ..self.part(Kind::SofaCushion, center, size, radius)
         };
         [
             Self { top: base_top, ..self },
@@ -185,121 +168,127 @@ impl Mark {
         ]
     }
 
-    pub fn desk_chair(self) -> [Self; 5] {
-        let q = self.quad;
-        let span = self.top - self.base;
-        let foot = Self {
-            kind: Kind::ChairFoot,
-            color: self.color * 0.71,
-            solid: false,
-            top: self.base + span * 0.09,
-            ..self
-        };
+    fn desk_chair(self) -> [Self; 5] {
+        let foot =
+            Self { kind: Kind::ChairFoot, color: self.color * 0.71, solid: false, top: self.at_height(0.09), ..self };
         let seat = Self {
-            quad: Quad::new(q.point(q.size * vec2(0.0, 0.065)), q.size * vec2(0.795, 0.70), q.axis),
-            base: self.base + span * 0.28,
-            top: self.base + span * 0.39,
-            radius: 0.071,
-            ..self
+            base: self.at_height(0.28),
+            top: self.at_height(0.39),
+            ..self.part(self.kind, vec2(0.0, 0.065), vec2(0.795, 0.70), 0.071)
         };
-        let back = Self {
-            quad: Quad::new(q.point(q.size * vec2(0.0, -0.380)), q.size * vec2(0.805, 0.18), q.axis),
-            kind: Kind::ChairBack,
-            base: seat.top - 0.009,
-            radius: 0.053,
-            ..self
-        };
+        let back =
+            Self { base: seat.top - 0.009, ..self.part(Kind::ChairBack, vec2(0.0, -0.380), vec2(0.805, 0.18), 0.053) };
         let arm = |side: f32| Self {
-            quad: Quad::new(q.point(q.size * vec2(side * 0.444, 0.0)), q.size * vec2(0.107, 0.56), q.axis),
-            kind: Kind::ChairArm,
             base: seat.top - 0.008,
-            top: self.base + span * 0.48,
-            radius: 0.024,
-            ..self
+            top: self.at_height(0.48),
+            ..self.part(Kind::ChairArm, vec2(side * 0.444, 0.0), vec2(0.107, 0.56), 0.024)
         };
         [foot, seat, back, arm(-1.0), arm(1.0)]
     }
 
-    pub fn dining_chair(self) -> [Self; 2] {
-        let q = self.quad;
-        let seat = Self {
-            quad: Quad::new(q.point(q.size * vec2(0.0, 0.06)), q.size * vec2(1.0, 0.85), q.axis),
-            top: self.base + (self.top - self.base) * 0.51,
-            radius: 0.052,
-            ..self
-        };
-        let back = Self {
-            quad: Quad::new(q.point(q.size * vec2(0.0, -0.412)), q.size * vec2(0.96, 0.155), q.axis),
-            kind: Kind::DiningChairBack,
+    fn dining_chair(self) -> [Self; 2] {
+        let seat = Self { top: self.at_height(0.51), ..self.part(self.kind, vec2(0.0, 0.06), vec2(1.0, 0.85), 0.052) };
+        [seat, Self {
             base: seat.top - 0.013,
-            radius: 0.024,
-            ..self
-        };
-        [seat, back]
+            ..self.part(Kind::DiningChairBack, vec2(0.0, -0.412), vec2(0.96, 0.155), 0.024)
+        }]
     }
 
-    /// Match the outward offset of the exterior wall and seat the glass on its shortened section.
+    /// Match the exterior wall offset and seat the glass on the lowered sill.
     pub fn window(self) -> [Self; 2] {
         let q = self.quad;
         let center = q.center + q.axis.perp() * ((q.size.y - WALL_THICKNESS) * 0.5);
-        let sill = Self {
-            quad: Quad::new(center, q.size, q.axis),
-            color: palette(Material::Paint) * palette(Material::Paint),
-            layer: WALL,
-            base: 0.0,
-            top: self.base,
-            solid: true,
-            radius: 0.0,
-            ..self
-        };
-        let pane = Self {
-            quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis),
-            kind: Kind::GlassPane,
-            top: WALL_TOP,
-            solid: true,
-            radius: 0.0,
-            ..self
-        };
-        [sill, pane]
+        let wall = palette(Material::Paint);
+        [
+            Self {
+                quad: Quad::new(center, q.size, q.axis),
+                color: wall * wall,
+                layer: WALL,
+                base: 0.0,
+                top: self.base,
+                solid: true,
+                radius: 0.0,
+                ..self
+            },
+            Self {
+                quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis),
+                kind: Kind::GlassPane,
+                solid: true,
+                radius: 0.0,
+                ..self
+            },
+        ]
     }
 
-    /// Separate the cistern, bowl and base while retaining the authored toilet footprint.
-    pub fn toilet(self) -> [Self; 3] {
+    fn toilet(self) -> [Self; 3] {
+        let width = self.quad.size.x;
+        [
+            Self {
+                top: self.at_height(0.39),
+                ..self.part(Kind::ToiletPedestal, vec2(0.0, 0.04), vec2(0.49, 0.63), width * 0.20)
+            },
+            Self {
+                base: self.at_height(0.30),
+                top: self.at_height(0.56),
+                ..self.part(self.kind, vec2(0.0, 0.11), vec2(0.94, 0.76), width * 0.43)
+            },
+            Self {
+                base: self.at_height(0.27),
+                ..self.part(Kind::ToiletTank, vec2(0.0, -0.34), vec2(0.91, 0.32), 0.036)
+            },
+        ]
+    }
+
+    fn kettle(self) -> [Self; 2] {
         let q = self.quad;
-        let elevated = self.top - self.base;
-        let bowl = Self {
-            quad: Quad::new(q.point(vec2(0.0, q.size.y * 0.11)), q.size * vec2(0.94, 0.76), q.axis),
-            radius: q.size.x * 0.43,
-            base: self.base + elevated * 0.30,
-            top: self.base + elevated * 0.56,
-            ..self
-        };
-        let tank = Self {
-            quad: Quad::new(q.point(vec2(0.0, -q.size.y * 0.34)), q.size * vec2(0.91, 0.32), q.axis),
-            radius: 0.036,
-            kind: Kind::ToiletTank,
-            base: self.base + elevated * 0.27,
-            ..self
-        };
-        let pedestal = Self {
-            quad: Quad::new(q.point(vec2(0.0, q.size.y * 0.04)), q.size * vec2(0.49, 0.63), q.axis),
-            radius: q.size.x * 0.20,
-            kind: Kind::ToiletPedestal,
-            top: self.base + elevated * 0.39,
-            ..self
-        };
-        [pedestal, bowl, tank]
+        [
+            Self {
+                quad: Quad::new(q.point(Vec2::NEG_Y * 0.121), vec2(0.043, 0.087), q.axis),
+                kind: Kind::KettleHandle,
+                color: vec3(0.40, 0.37, 0.31),
+                base: self.at_height(0.22),
+                top: self.top - 0.003,
+                radius: 0.019,
+                ..self
+            },
+            self,
+        ]
     }
 
-    pub fn blocks_light(self) -> bool {
-        (self.layer == WALL && self.kind != Kind::Window) || matches!(self.kind, Kind::Door | Kind::EntryDoor)
+    fn pedestal_sink(self) -> [Self; 2] {
+        let rim = Self { base: self.top - 0.025, ..self };
+        let offset = vec2(0.0, -0.063 / self.quad.size.y);
+        [Self { top: rim.base + 0.003, ..self.part(Kind::SinkPedestal, offset, vec2(0.36, 0.44), 0.079) }, rim]
+    }
+
+    pub fn parts(self) -> impl Iterator<Item = Self> {
+        let parts: &[Self] = match self.kind {
+            Kind::Bed => &self.bed(),
+            Kind::Sofa => &self.sofa(),
+            Kind::Chair => &self.desk_chair(),
+            Kind::DiningChair => &self.dining_chair(),
+            Kind::Kettle => &self.kettle(),
+            Kind::PedestalSink => &self.pedestal_sink(),
+            Kind::Toilet => &self.toilet(),
+            Kind::Window => &self.window(),
+            _ => &[self],
+        };
+        let mut storage = [self; 6];
+        storage[..parts.len()].copy_from_slice(parts);
+        storage.into_iter().take(parts.len())
+    }
+
+    pub const fn blocks_light(self) -> bool {
+        (self.layer == WALL && !matches!(self.kind, Kind::Window | Kind::WallFace))
+            || matches!(self.kind, Kind::Door | Kind::EntryDoor)
     }
 
     pub fn light_footprint(self) -> Quad {
         let q = self.quad;
         if matches!(self.kind, Kind::Door | Kind::EntryDoor) {
-            // The leaf meets the jamb behind its visible edge.
-            Quad::new(q.center, q.size + vec2(0.020, 0.014), q.axis)
+            // Allow for the seam against the jamb without thickening the leaf.
+            let overlap = if self.kind == Kind::EntryDoor { 0.012 } else { 0.004 };
+            Quad::new(q.center, q.size + vec2(overlap, 0.0), q.axis)
         } else {
             q
         }
@@ -327,7 +316,6 @@ impl Mark {
                         | Kind::Cupboard
                         | Kind::Wardrobe
                         | Kind::DrawerUnit
-                        | Kind::KnifeBlock
                         | Kind::Vanity
                         | Kind::ShoeStorage
                         | Kind::Nightstand
@@ -341,7 +329,7 @@ impl Mark {
             Shape::circle(q.center, q.size.min_element() * 0.55).distance_at(point)
         } else {
             let distance = Shape::rounded_rect(q, self.radius).distance_at(point);
-            if self.layer == RUG && distance.abs() < 0.024 {
+            if self.layer == RUG && distance > -0.011 && distance < FRINGE_REACH {
                 fringe(q.local(point), q.size * 0.5, self.radius, distance)
             } else {
                 distance
@@ -366,6 +354,13 @@ const fn palette(material: Material) -> Vec3 {
 
 pub fn coverage(distance: f32, pixel: f32) -> f32 {
     (0.5 - distance / pixel).clamp(0.0, 1.0)
+}
+
+pub fn wall_top(point: Vec2, pixel: f32, exterior: f32) -> Vec3 {
+    let plaster = vec3(0.49, 0.435, 0.355);
+    let mineral = grain(point, 6.0, pixel) * 0.11 + grain(point, 32.0, pixel) * 0.055;
+    let stone = vec3(0.335, 0.323, 0.296) * (1.0 + mineral);
+    plaster.lerp(stone, exterior)
 }
 
 fn band(x: f32, width: f32, pixel: f32) -> f32 {
@@ -409,13 +404,21 @@ fn inset(point: Vec2, center: Vec2, size: Vec2, radius: f32, pixel: f32) -> f32 
 }
 
 pub fn fixture(mark: Mark, distance: f32, pixel: f32) -> Vec3 {
-    let rim_width = (pixel * 1.18).max(mark.radius * 0.14).min(mark.radius * 0.32);
+    fixture_lens(mark.radius, mark.emission, distance, pixel)
+}
+
+pub fn fixture_lens(radius: f32, emission: Vec3, distance: f32, pixel: f32) -> Vec3 {
+    let rim_width = (pixel * 1.18).max(radius * 0.14).min(radius * 0.32);
     let bevel = coverage(distance + rim_width * 0.70, pixel);
     let opening = coverage(distance + rim_width * 1.42, pixel);
     let trim = vec3(0.068, 0.052, 0.035).lerp(vec3(0.34, 0.24, 0.14), bevel);
-    let power = mark.emission.max_element().clamp(0.0, 1.0);
-    let lens = vec3(0.30, 0.28, 0.24).lerp(vec3(0.95, 0.78, 0.52), power) + mark.emission * 0.20;
+    let lens = vec3(0.30, 0.28, 0.24) + emission;
     trim.lerp(lens, opening)
+}
+
+pub fn radiator_flutes(along: f32, pixel: f32) -> f32 {
+    let joint = ((along / 0.046 + 0.5).fract_gl() - 0.5) * 0.046;
+    band(joint, 0.0025, pixel) * (1.0 - pixel * 31.0).max(0.0)
 }
 
 pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f32) -> (Vec4, Vec4) {
@@ -497,49 +500,31 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             return (color.extend(coverage(silhouette, pixel)), Vec4::ZERO);
         }
         Kind::Rug => {
-            let hem =
-                if distance.abs() < 0.028 { Shape::rounded_rect(q, mark.radius).distance_at(point) } else { distance };
+            let hem = Shape::rounded_rect(q, mark.radius).distance_at(point);
             let binding = coverage(-hem - 0.014, pixel);
             let edge = band(hem + 0.011, 0.0014, pixel);
             let fibres = pile(p, pixel, true);
-            color = mark.color * (fibres * (1.0 - binding) + binding * woven(p, pixel, 0.006) * 0.88 - edge * 0.07);
+            let face = fibres * (1.0 - binding) + binding * woven(p, pixel, 0.006) * 0.88 - edge * 0.07;
+            let yarn = 0.92 + 0.12 * coverage(distance + 0.002, pixel.max(0.006));
+            color = mark.color * face.lerp(yarn, coverage(-hem, 0.008));
         }
-        Kind::Bath => {
-            let well = Shape::rounded_rect(
-                Quad::new(Vec2::ZERO, (q.size - vec2(0.15, 0.22)).max(q.size * 0.55), Vec2::X),
-                0.13,
-            );
-            let d = well.distance_at(p);
-            let basin = coverage(d, pixel);
-            let slope = (-d / 0.17).clamp(0.0, 1.0);
-            color = color.lerp(color * (0.48 + slope * 0.32), basin);
-            let drain = Shape::circle(vec2(0.0, q.size.y * 0.26), 0.025).distance_at(p);
-            color = color.lerp(vec3(0.22, 0.26, 0.27), coverage(drain, pixel));
+        Kind::Bath | Kind::Sink | Kind::PedestalSink | Kind::Toilet => {
+            (color, finish) = fixtures::ceramic(mark, p, distance, lean, pixel);
+        }
+        Kind::AirFryer | Kind::Kettle | Kind::Microwave | Kind::Toaster => {
+            (color, finish) = fixtures::appliance_cap(mark, p, distance, pixel);
         }
         Kind::Shower => {
             let well = inset(p, Vec2::ZERO, (q.size - Vec2::splat(0.078)).max(q.size * 0.5), 0.034, pixel);
             color = color.lerp(vec3(0.50, 0.61, 0.60), well);
         }
-        Kind::Toilet => {
-            let center = q.size * vec2(0.0, 0.05);
-            let well = Shape::pill(Quad::new(center, q.size * vec2(0.81, 0.78), Vec2::X));
-            let d = well.distance_at(p);
-            color = color.lerp(color * 0.58, coverage(d, pixel));
-            let water = inset(p, center + Vec2::Y * 0.015, q.size * vec2(0.52, 0.53), 0.13, pixel);
-            color = color.lerp(vec3(0.25, 0.39, 0.42), water);
-            color += Vec3::splat(0.12) * band(d + 0.015, 0.005, pixel);
-        }
         Kind::ToiletTank => {
             let button = Shape::circle(Vec2::ZERO, 0.018).distance_at(p);
             color = color.lerp(vec3(0.28, 0.36, 0.36), coverage(button, pixel));
         }
-        Kind::Door | Kind::EntryDoor => {
-            let handle = Shape::pill(Quad::new(vec2(q.size.x * 0.39, 0.0), vec2(0.046, 0.025), Vec2::X));
-            let metal = coverage(handle.distance_at(p), pixel);
-            color = color.lerp(vec3(0.39, 0.38, 0.32), metal);
-            if metal > 0.5 {
-                finish = Vec4::ZERO;
-            }
+        Kind::Radiator => {
+            let inset = coverage(distance + 0.014, pixel);
+            color *= 1.0 - inset * radiator_flutes(p.x, pixel) * 0.23;
         }
         Kind::Boiler => {
             color += Vec3::splat(0.09) * band(distance + 0.018, 0.0036, pixel);
@@ -551,12 +536,6 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color = color.lerp(vec3(0.30, 0.34, 0.36), panel);
             color = color.lerp(vec3(0.69, 0.70, 0.69), coverage(dial, pixel));
             color = color.lerp(vec3(0.19, 0.42, 0.32), coverage(indicator, pixel));
-        }
-        Kind::KitchenSink | Kind::Sink => {
-            let width = if mark.kind == Kind::KitchenSink { 0.35 } else { 0.75 };
-            let bowl = inset(p, Vec2::ZERO, q.size * vec2(width, 0.72), 0.10, pixel);
-            let basin = color * 0.50 + vec3(0.025, 0.054, 0.062);
-            color = color.lerp(basin, bowl);
         }
         Kind::Oven => {
             let d = (p.abs() - q.size * 0.22).length();

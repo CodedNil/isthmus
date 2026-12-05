@@ -3,12 +3,12 @@
 use super::{
     Sun,
     granite::specular,
-    illumination::{Map, Source, TILE},
+    illumination::{self, Blocker, Map, Source, TILE, slab},
     projection::Surface,
-    style::{Mark, WALL},
+    style::HEIGHT_SCALE,
 };
 use isthmus::prelude::*;
-use isthmus_2d::{Quad, Rect};
+use isthmus_2d::Rect;
 
 /// A wall can reject an entire tile when every ray from the tile to the source crosses
 /// the wall's middle plane inside its span.
@@ -40,121 +40,179 @@ fn blocks_tile(tile: Rect, source: Rect, wall: Rect) -> bool {
 }
 
 /// Each tile holds a range of source entries. A source entry holds its index and a range of wall indices.
-pub fn paths(map: Map, sources: &[Source], marks: &[(Mark, f32)]) -> Vec<UVec3> {
+pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> Vec<UVec3> {
     let mut paths = vec![UVec3::ZERO; (map.tiles.x * map.tiles.y) as usize];
-    let walls: Vec<_> = marks
+    let emitters: Vec<_> = sources
         .iter()
-        .enumerate()
-        .filter(|(_, (mark, _))| mark.blocks_light())
-        .map(|(i, (mark, reach))| {
-            let bounds = if *reach >= 0.0 {
-                Rect::from_center_size(mark.quad.center, Vec2::splat(mark.quad.size.length() + 2.0 * reach))
-            } else {
-                Rect::from(mark.light_footprint())
-            };
-            (i as u32, bounds)
+        .map(|source| {
+            let radius = if source.half_width > 0.0 { 0.20 } else { source.radius };
+            let half = source.outward.perp().abs() * source.half_width + (radius + 0.08);
+            Rect::from_center_size(source.center, half * 2.0)
         })
         .collect();
     let tile_half = Vec2::splat(TILE * 0.5);
-    for y in 0..map.tiles.y {
-        for x in 0..map.tiles.x {
-            let point = map.origin + (vec2(x as f32, y as f32) + 0.5) * TILE;
-            let tile = Rect::new(point - tile_half, point + tile_half);
-            let begin = paths.len();
-            for (index, source) in sources.iter().enumerate() {
-                let range = if source.half_width > 0.0 { 5.4 } else { 3.2 };
-                let delta = source.center - point;
-                if delta.length() > range + tile_half.length() || delta.dot(source.outward) < -tile_half.length() {
-                    continue;
-                }
-                // Include the whole window aperture, soft emitter, and endpoint bias.
-                let reach = Vec2::splat(source.half_width + 0.30);
-                let emitter = Rect::new(source.center - reach, source.center + reach);
-                if walls.iter().any(|&(index, wall)| {
-                    let (mark, reach) = marks[index as usize];
-                    reach < 0.0 && mark.layer == WALL && blocks_tile(tile, emitter, wall)
-                }) {
-                    continue;
-                }
-                paths.push(UVec3::new(index as u32, 0, 0));
+    let mut candidates = Vec::with_capacity(walls.len());
+    for tile_index in 0..paths.len() {
+        let xy = uvec2(tile_index as u32 % map.tiles.x, tile_index as u32 / map.tiles.x);
+        let point = map.origin + (xy.as_vec2() + 0.5) * TILE;
+        let tile = Rect::from_center_size(point, tile_half * 2.0);
+        let begin = paths.len();
+        for (index, (source, &emitter)) in sources.iter().zip(&emitters).enumerate() {
+            let distance = (source.center - point).length_squared();
+            let range = if source.half_width > 0.0 { 5.4 } else { 3.2 };
+            if distance > (range + tile_half.length()).powi(2)
+                || (source.center - point).dot(source.outward) < -tile_half.length()
+                || walls.iter().any(|&(_, wall, static_wall)| static_wall && blocks_tile(tile, emitter, wall))
+            {
+                continue;
             }
-            let end = paths.len();
-            paths[(y * map.tiles.x + x) as usize] = UVec3::new(begin as u32, end as u32, 0);
-            for slot in begin..end {
-                let source = sources[paths[slot].x as usize];
-                let delta = source.center - point;
-                let direction = delta.normalize_or_zero();
-                let across = direction.perp();
-                let pad = tile_half.length().max(source.half_width + 0.30);
-                let bounds = Rect::new(point.min(source.center), point.max(source.center)).expanded(pad);
-                let wall_start = paths.len() as u32;
-                for &(index, wall) in &walls {
-                    let center = (wall.min + wall.max) * 0.5;
-                    let half = (wall.max - wall.min) * 0.5;
-                    if wall.min.cmple(bounds.max).all()
-                        && wall.max.cmpge(bounds.min).all()
-                        && (center - point).dot(across).abs() <= pad + half.dot(across.abs())
-                    {
-                        paths.push(UVec3::new(index, 0, 0));
-                    }
+            paths.push(uvec3(index as u32, 0, 0));
+        }
+        let end = paths.len();
+        paths[tile_index] = uvec3(begin as u32, end as u32, 0);
+        for slot in begin..end {
+            let emitter = emitters[paths[slot].x as usize];
+            let center = (emitter.min + emitter.max) * 0.5;
+            let half = (emitter.max - emitter.min) * 0.5;
+            let across = (center - point).normalize_or_zero().perp();
+            let width = tile_half.max(half).dot(across.abs());
+            let bounds = Rect::new(tile.min.min(emitter.min), tile.max.max(emitter.max));
+            candidates.clear();
+            for (index, &(_, wall, _)) in walls.iter().enumerate() {
+                let offset = (wall.min + wall.max) * 0.5 - point;
+                let half = (wall.max - wall.min) * 0.5;
+                if wall.min.cmple(bounds.max).all()
+                    && wall.max.cmpge(bounds.min).all()
+                    && offset.dot(across).abs() <= width + half.dot(across.abs())
+                {
+                    candidates.push((offset.length_squared(), index as u32));
                 }
-                paths[slot].y = wall_start;
-                paths[slot].z = paths.len() as u32;
             }
+            candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            paths[slot].y = paths.len() as u32;
+            paths.extend(candidates.iter().map(|&(_, index)| uvec3(index, 0, 0)));
+            paths[slot].z = paths.len() as u32;
         }
     }
     paths
 }
 
-/// Projects a wall edge onto the apparent width of the emitter, clipping at the receiver and source.
-fn edge(a: Vec2, b: Vec2, end: f32) -> Vec2 {
-    let lo = 0.002;
-    if a.x.max(b.x) < lo || a.x.min(b.x) > end {
+/// Apparent width of the clipped rectangle as seen from the receiver.
+fn wall_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, spread: f32) -> Vec2 {
+    let clip = slab(point.z, direction.z, blocker.heights.x, blocker.heights.y);
+    let near = clip.x.max(0.002);
+    let end = end.min(clip.y);
+    if end <= near {
         return vec2(f32::MAX, f32::MIN);
     }
-    let from = if a.x < lo || a.x > end { (a.x.clamp(lo, end) - a.x) / (b.x - a.x) } else { 0.0 };
-    let to = if b.x < lo || b.x > end { (b.x.clamp(lo, end) - a.x) / (b.x - a.x) } else { 1.0 };
-    let first = a.lerp(b, from);
-    let last = a.lerp(b, to);
-    let slopes = vec2(first.y / first.x.max(lo), last.y / last.x.max(lo));
-    vec2(slopes.min_element(), slopes.max_element())
-}
-
-fn wall_interval(quad: Quad, point: Vec2, direction: Vec2, end: f32, spread: f32) -> Vec2 {
+    let quad = blocker.quad;
+    let point = point.truncate();
+    let direction = direction.truncate();
     let across = direction.perp();
-    let half = quad.size * 0.5;
-    let relative = quad.center - point;
     let project = |p: Vec2| vec2(p.dot(direction), p.dot(across));
-    let center = project(relative);
-    let x = project(quad.axis * half.x);
-    let y = project(quad.axis.perp() * half.y);
+    let center = project(quad.center - point);
+    let x = project(quad.axis * (quad.size.x * 0.5));
+    let y = project(quad.axis.perp() * (quad.size.y * 0.5));
     let extent = x.abs() + y.abs();
-    if center.x + extent.x < 0.002
+    if center.x + extent.x < near
         || center.x - extent.x > end
         || center.y.abs() > extent.y + spread * (center.x + extent.x).min(end)
     {
         return vec2(f32::MAX, f32::MIN);
     }
-    let a = center - x - y;
-    let b = center + x - y;
-    let c = center + x + y;
-    let d = center - x + y;
-    if center.x - extent.x >= 0.002 && center.x + extent.x <= end {
-        let angles = vec4(a.y / a.x, b.y / b.x, c.y / c.x, d.y / d.x);
-        return vec2(angles.min_element(), angles.max_element());
+
+    let radius = blocker.radius;
+    if radius <= 0.0 {
+        return rectangle_interval(center, x, y, near, end);
     }
-    let ab = edge(a, b, end);
-    let bc = edge(b, c, end);
-    let cd = edge(c, d, end);
-    let da = edge(d, a, end);
-    vec2(ab.x.min(bc.x).min(cd.x).min(da.x), ab.y.max(bc.y).max(cd.y).max(da.y))
+    let core = quad.size * 0.5 - radius;
+    if core.max_element() <= 0.0001 {
+        return circle_interval(center, radius, near, end);
+    }
+    let axis = project(quad.axis);
+    let side = project(quad.axis.perp());
+    let a = axis * core.x;
+    let b = side * core.y;
+    let horizontal = rectangle_interval(center, x, b, near, end);
+    let vertical = rectangle_interval(center, a, y, near, end);
+    let mut bounds = vec2(horizontal.x.min(vertical.x), horizontal.y.max(vertical.y));
+    for i in 0..4 {
+        let sx = (i & 1) as f32 * 2.0 - 1.0;
+        let sy = (i >> 1) as f32 * 2.0 - 1.0;
+        let corner = circle_interval(center + a * sx + b * sy, radius, near, end);
+        bounds = vec2(bounds.x.min(corner.x), bounds.y.max(corner.y));
+    }
+    bounds
 }
 
-fn visibility(point: Vec2, target: Vec2, radius: f32, path: UVec3, paths: &[UVec3], marks: &[Mark]) -> f32 {
+fn circle_interval(center: Vec2, radius: f32, near: f32, end: f32) -> Vec2 {
+    let low = (center.x - radius).max(near);
+    let high = (center.x + radius).min(end);
+    if low >= high {
+        return vec2(f32::MAX, f32::MIN);
+    }
+    let rim = |x: f32| (radius * radius - (x - center.x).powi(2)).max(0.0).sqrt();
+    let a = vec2(center.y - rim(low), center.y + rim(low)) / low;
+    let b = vec2(center.y - rim(high), center.y + rim(high)) / high;
+    let mut bounds = vec2(a.x.min(b.x), a.y.max(b.y));
+    let distance = center.length_squared();
+    let r2 = radius * radius;
+    if distance > r2 {
+        let base = center * (1.0 - r2 / distance);
+        let offset = center.perp() * (radius * (distance - r2).sqrt() / distance);
+        for i in 0..2 {
+            let tip = base + offset * (i as f32 * 2.0 - 1.0);
+            if tip.x >= low && tip.x <= high {
+                let slope = tip.y / tip.x;
+                bounds = vec2(bounds.x.min(slope), bounds.y.max(slope));
+            }
+        }
+    }
+    bounds
+}
+
+fn rectangle_interval(center: Vec2, x: Vec2, y: Vec2, near: f32, end: f32) -> Vec2 {
+    let extent = x.abs() + y.abs();
+    if center.x + extent.x <= near || center.x - extent.x >= end {
+        return vec2(f32::MAX, f32::MIN);
+    }
+    let along = center.x + vec4(-x.x - y.x, x.x - y.x, x.x + y.x, y.x - x.x);
+    let offset = center.y + vec4(-x.y - y.y, x.y - y.y, x.y + y.y, y.y - x.y);
+    if center.x - extent.x >= near && center.x + extent.x <= end {
+        let slope = offset / along;
+        return vec2(slope.min_element(), slope.max_element());
+    }
+
+    // Clip all four edges longitudinally. A vertical edge keeps its two original endpoints.
+    let next = along.yzwx();
+    let delta = next - along;
+    let nonzero = delta.abs().cmpgt(Vec4::splat(f32::EPSILON));
+    let rise = (offset.yzwx() - offset) / Vec4::select(nonzero, delta, Vec4::ONE);
+    let first = along.clamp(Vec4::splat(near), Vec4::splat(end));
+    let last = next.clamp(Vec4::splat(near), Vec4::splat(end));
+    let a = (offset + rise * (first - along)) / first;
+    let b = (offset.yzwx() + rise * (last - next)) / last;
+    let valid = along.max(next).cmpge(Vec4::splat(near)) & along.min(next).cmple(Vec4::splat(end));
+    vec2(
+        Vec4::select(valid, a.min(b), Vec4::splat(f32::MAX)).min_element(),
+        Vec4::select(valid, a.max(b), Vec4::splat(f32::MIN)).max_element(),
+    )
+}
+
+fn visibility(point: Vec3, target: Vec3, radius: f32, path: UVec3, paths: &[UVec3], blockers: &[Blocker]) -> f32 {
+    if path.y == path.z {
+        return 1.0;
+    }
     let ray = target - point;
-    let length = ray.length();
+    let length = ray.truncate().length();
     let end = length - (radius * 0.5).min(0.10);
     if end <= 0.002 {
+        for slot in path.y..path.z {
+            let block = blockers[paths[slot as usize].x as usize];
+            if illumination::intersect(block, point, ray).0 < 1.0 {
+                return 0.0;
+            }
+        }
         return 1.0;
     }
     let direction = ray / length;
@@ -162,9 +220,9 @@ fn visibility(point: Vec2, target: Vec2, radius: f32, path: UVec3, paths: &[UVec
     let mut covered = vec2(spread, -spread);
     let mut separate = false;
     for slot in path.y..path.z {
-        let quad = marks[paths[slot as usize].x as usize].light_footprint();
+        let blocker = blockers[paths[slot as usize].x as usize];
         let interval =
-            wall_interval(quad, point, direction, end, spread).clamp(Vec2::splat(-spread), Vec2::splat(spread));
+            wall_interval(blocker, point, direction, end, spread).clamp(Vec2::splat(-spread), Vec2::splat(spread));
         if interval.x >= interval.y {
             continue;
         }
@@ -193,8 +251,8 @@ fn visibility(point: Vec2, target: Vec2, radius: f32, path: UVec3, paths: &[UVec
         let mut furthest = cursor;
         let mut next = spread;
         for slot in path.y..path.z {
-            let quad = marks[paths[slot as usize].x as usize].light_footprint();
-            let interval = wall_interval(quad, point, direction, end, spread);
+            let blocker = blockers[paths[slot as usize].x as usize];
+            let interval = wall_interval(blocker, point, direction, end, spread);
             if interval.y <= cursor || interval.x >= spread {
                 continue;
             }
@@ -214,7 +272,62 @@ fn visibility(point: Vec2, target: Vec2, radius: f32, path: UVec3, paths: &[UVec
     (open / (2.0 * spread)).clamp(0.0, 1.0)
 }
 
-fn window(point: Vec2, source: Source, sun: Sun, path: UVec3, paths: &[UVec3], marks: &[Mark]) -> Vec3 {
+/// For nearly vertical rays the horizontal direction is ill-defined. Estimate
+/// the emitter disc's coverage in the blocker footprint at the ray's height.
+fn overhead_visibility(point: Vec3, ray: Vec3, radius: f32, path: UVec3, paths: &[UVec3], blockers: &[Blocker]) -> f32 {
+    let mut covered: f32 = 0.0;
+    let ground = ray.truncate();
+    for slot in path.y..path.z {
+        let block = blockers[paths[slot as usize].x as usize];
+        let span = slab(point.z, ray.z, block.heights.x, block.heights.y).clamp(Vec2::ZERO, Vec2::ONE);
+        if span.x >= span.y {
+            continue;
+        }
+        let closest = ((block.quad.center - point.truncate()).dot(ground) / ground.length_squared().max(0.000_001))
+            .clamp(span.x, span.y);
+        let coverage = |fraction: f32| {
+            let distance = illumination::footprint_distance(block, point.truncate() + ground * fraction);
+            let spread = (radius * fraction).max(0.002);
+            1.0 - distance.smoothstep(-spread, spread)
+        };
+        covered = covered.max(coverage(span.x).max(coverage(closest)).max(coverage(span.y)));
+    }
+    1.0 - covered
+}
+
+fn electric_visibility(
+    receiver: Vec3,
+    ray: Vec3,
+    source: Source,
+    path: UVec3,
+    paths: &[UVec3],
+    blockers: &[Blocker],
+) -> f32 {
+    let reach = ray.truncate().length();
+    let blend = reach.smoothstep(source.radius, source.radius * 2.0);
+    let overhead =
+        if blend < 1.0 { overhead_visibility(receiver, ray, source.radius, path, paths, blockers) } else { 1.0 };
+    if blend <= 0.0 {
+        return overhead;
+    }
+    let target = source.center.extend(source.height);
+    let offset = (ray.truncate().normalize_or_zero() * (source.radius * 0.62)).extend(0.0);
+    let center = visibility(receiver, target, source.radius, path, paths, blockers);
+    let near = visibility(receiver, target - offset, source.radius * 0.78, path, paths, blockers);
+    let far = visibility(receiver, target + offset, source.radius * 0.78, path, paths, blockers);
+    overhead.lerp(center * 0.50 + (near + far) * 0.25, blend)
+}
+
+fn window(
+    receiver: Vec3,
+    normal: Vec3,
+    source: Source,
+    sun: Sun,
+    path: UVec3,
+    paths: &[UVec3],
+    blockers: &[Blocker],
+) -> Vec3 {
+    let point = receiver.truncate();
     let delta = point - source.center;
     let depth = -delta.dot(source.outward);
     if depth <= 0.0 || delta.length_squared() > 29.0 {
@@ -224,10 +337,13 @@ fn window(point: Vec2, source: Source, sun: Sun, path: UVec3, paths: &[UVec3], m
     let across = delta.dot(tangent);
     let portal = source.center + tangent * across.clamp(-source.half_width, source.half_width);
     let sky = sun.sky / (sun.sky.max_element() + 28.0);
+    let incoming = (portal.extend(source.height) - receiver).normalize_or_zero();
+    let facing_sky = (normal.dot(incoming) * 0.72 + 0.28).clamp(0.0, 1.0);
     let diffuse = sky
+        * facing_sky
         * (depth / (depth + 0.12))
         * (0.75 / (0.65 + point.distance_squared(portal)))
-        * visibility(point, portal, 0.20, path, paths, marks);
+        * visibility(receiver, portal.extend(source.height), 0.20, path, paths, blockers);
 
     let horizontal = sun.direction.truncate();
     let facing = horizontal.dot(source.outward);
@@ -237,67 +353,63 @@ fn window(point: Vec2, source: Source, sun: Sun, path: UVec3, paths: &[UVec3], m
     let along = depth / facing;
     let landing = delta + horizontal * along;
     let margin = source.half_width - landing.dot(tangent).abs();
-    let max_depth = (1.85 / sun.direction.z).min(6.0);
-    if margin < -0.08 || along > max_depth {
+    let z = receiver.z + along * sun.direction.z;
+    let headroom = source.half_height - (z - source.height).abs();
+    if margin < -0.08 || headroom < -0.07 {
         return diffuse;
     }
     let aperture = ((margin + 0.06) / 0.12).clamp(0.0, 1.0);
-    let falloff = ((max_depth - along) * 1.6).clamp(0.0, 1.0);
+    let falloff = ((headroom + 0.07) / 0.14).clamp(0.0, 1.0);
     let beam = sun.radiance / (sun.radiance.max_element() + 360.0);
     diffuse
         + beam
-            * (2.4 * aperture * falloff * facing.sqrt())
-            * visibility(point, source.center + landing, 0.065, path, paths, marks)
+            * (2.4 * aperture * falloff * normal.dot(sun.direction).max(0.0))
+            * visibility(receiver, (source.center + landing).extend(z), 0.065, path, paths, blockers)
 }
 
-pub fn direct(map: Map, paths: &[UVec3], marks: &[Mark], sources: &[Source], point: Vec2, sun: Sun) -> Vec3 {
-    let tile = map.tile(point);
-    if tile >= map.tiles.x * map.tiles.y {
-        return Vec3::ZERO;
-    }
-    let bounds = paths[tile as usize];
-    let mut color = Vec3::ZERO;
-    for slot in bounds.x..bounds.y {
-        let path = paths[slot as usize];
-        let source = sources[path.x as usize];
-        if source.half_width > 0.0 {
-            color += window(point, source, sun, path, paths, marks);
-        } else if source.color.max_element() > 0.0 {
-            let distance = point.distance_squared(source.center);
-            let fade = (1.0 - distance / 10.24).clamp(0.0, 1.0);
-            if fade > 0.0 {
-                let attenuation = fade * fade / (distance + 0.42);
-                color +=
-                    source.color * attenuation * visibility(point, source.center, source.radius, path, paths, marks);
-            }
-        }
-    }
-    color
-}
-
-pub fn reflection(
+pub fn incident(
     map: Map,
     paths: &[UVec3],
-    marks: &[Mark],
+    blockers: &[Blocker],
+    sources: &[Source],
+    point: Vec3,
+    normal: Vec3,
+    sun: Sun,
+) -> Vec3 {
+    let surface = Surface { receiver: point.truncate(), height: point.z * HEIGHT_SCALE, normal, ..Surface::EMPTY };
+    evaluate(map, paths, blockers, sources, surface, Vec3::Z, sun).0
+}
+
+pub fn evaluate(
+    map: Map,
+    paths: &[UVec3],
+    blockers: &[Blocker],
     sources: &[Source],
     surface: Surface,
     view: Vec3,
     sun: Sun,
-) -> Vec3 {
+) -> (Vec3, Vec3) {
     let point = surface.receiver;
     let tile = map.tile(point);
-    if tile >= map.tiles.x * map.tiles.y {
-        return Vec3::ZERO;
+    if tile == u32::MAX {
+        return (Vec3::ZERO, Vec3::ZERO);
     }
     let bounds = paths[tile as usize];
     let normal = surface.finish.truncate();
     let reflected = normal * (2.0 * normal.dot(view)) - view;
-    let height = surface.height / 0.19;
-    let mut color = Vec3::ZERO;
+    let height = surface.height / HEIGHT_SCALE;
+    let receiver = point.extend(height + surface.normal.z * 0.004);
+    let glossy = surface.finish.w > 0.0;
+    let mut diffuse = Vec3::ZERO;
+    let mut reflection = Vec3::ZERO;
     for slot in bounds.x..bounds.y {
         let path = paths[slot as usize];
         let source = sources[path.x as usize];
         if source.half_width > 0.0 {
+            diffuse += window(receiver, surface.normal, source, sun, path, paths, blockers);
+            if !glossy {
+                continue;
+            }
             let delta = source.center - point;
             let depth = delta.dot(source.outward);
             if depth <= 0.0 || sun.sky.max_element() <= 0.0 {
@@ -318,18 +430,28 @@ pub fn reflection(
             if strength > 0.001 {
                 let sky = sun.sky / (sun.sky.max_element() + 28.0);
                 let area = (source.half_width * source.half_height / (0.14 + ray.length_squared())).min(0.88);
-                color += sky * (strength * area * 1.6) * visibility(point, aperture, 0.14, path, paths, marks);
+                reflection += sky
+                    * (strength * area * 1.6)
+                    * visibility(receiver, aperture.extend(z), 0.14, path, paths, blockers);
             }
-        } else if source.color.max_element() > 0.0 && source.height > height {
-            let delta = (source.center - point).extend(source.height - height);
-            let strength = specular(surface.finish, view, delta.normalize_or_zero());
-            if strength > 0.001 {
-                let irradiance = source.color * (0.68 / (delta.length_squared() + 0.38));
-                color += irradiance * strength * visibility(point, source.center, source.radius, path, paths, marks);
+        } else if source.color.max_element() > 0.0 {
+            let target = source.center.extend(source.height);
+            let ray = target - receiver;
+            let distance = ray.length_squared();
+            let direction = ray.normalize_or_zero();
+            let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
+            let beam = if source.beam_exponent > 0.0 { direction.z.max(0.0).powf(source.beam_exponent) } else { 1.0 };
+            let diffuse_weight = surface.normal.dot(direction).max(0.0);
+            let highlight = if glossy { specular(surface.finish, view, direction) } else { 0.0 };
+            if beam * fade > 0.0001 && (diffuse_weight > 0.0 || highlight > 0.001) {
+                let visible = electric_visibility(receiver, ray, source, path, paths, blockers);
+                let irradiance = source.color * (visible * fade * beam / (distance + 0.42));
+                diffuse += irradiance * diffuse_weight;
+                reflection += irradiance * (0.179 * highlight);
             }
         }
     }
-    color
+    (diffuse, reflection)
 }
 
 #[cfg(test)]
@@ -337,8 +459,26 @@ mod tests {
     use super::*;
     use crate::{
         home::{Kind, Material, Object},
-        render::style::{FURNITURE, WALL},
+        render::style::{FURNITURE, Mark, WALL},
     };
+
+    fn blocker(mark: Mark) -> Blocker {
+        Blocker { quad: mark.light_footprint(), radius: mark.radius, heights: vec2(0.0, 2.4), albedo: mark.color }
+    }
+
+    #[test]
+    fn an_overhead_bulb_softens_the_shadow_at_a_furniture_edge() {
+        let mark =
+            Mark::new(Object::new(Kind::Bed, vec3(0.0, 0.0, 0.35), vec3(1.0, 1.0, 0.7), Material::Wood), FURNITURE);
+        let block = Blocker { heights: vec2(0.0, 0.7), ..blocker(mark) };
+        let visibility = |x| {
+            overhead_visibility(vec3(x, 0.0, 0.0), vec3(0.0, 0.0, 2.4), 0.22, uvec3(0, 0, 1), &[UVec3::ZERO], &[block])
+        };
+        assert!(visibility(0.40) < 0.001);
+        assert!((visibility(0.50) - 0.5).abs() < 0.001);
+        assert!((0.5..1.0).contains(&visibility(0.53)));
+        assert!(visibility(0.60) > 0.999);
+    }
 
     #[test]
     fn a_tile_is_hidden_only_if_the_whole_source_is_behind_the_wall() {
@@ -353,7 +493,9 @@ mod tests {
     fn an_area_source_has_a_continuous_penumbra_and_ignores_walls_behind_it() {
         let wall = Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.08, 1.0, 2.4), Material::Paint), WALL);
         let path = UVec3::new(0, 0, 1);
-        let at = |y: f32, target: f32| visibility(vec2(0.0, y), vec2(target, 0.0), 0.2, path, &[UVec3::ZERO], &[wall]);
+        let at = |y: f32, target: f32| {
+            visibility(vec3(0.0, y, 0.0), vec3(target, 0.0, 0.0), 0.2, path, &[UVec3::ZERO], &[blocker(wall)])
+        };
         assert!(at(0.0, 2.0) < 0.001);
         let penumbra = at(1.0, 2.0);
         assert!(penumbra > 0.20 && penumbra < 0.80);
@@ -372,10 +514,30 @@ mod tests {
             },
             FURNITURE,
         );
-        let marks = [jamb(0.55), jamb(-0.55), door];
+        let blockers = [jamb(0.55), jamb(-0.55), door].map(blocker);
         let indices = [UVec3::ZERO, UVec3::new(1, 0, 0), UVec3::new(2, 0, 0)];
-        let visible = |count| visibility(Vec2::ZERO, vec2(2.0, 0.0), 0.2, UVec3::new(0, 0, count), &indices, &marks);
+        let visible =
+            |count| visibility(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, UVec3::new(0, 0, count), &indices, &blockers);
         assert!(visible(2) > 0.4);
         assert!(visible(3) < 0.001);
+    }
+
+    #[test]
+    fn a_low_obstacle_shadows_a_low_source_but_not_a_ceiling_source() {
+        let mark =
+            Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.20, 1.0, 0.24), Material::Wood), FURNITURE);
+        let block = Blocker { heights: vec2(0.0, 0.24), ..blocker(mark) };
+        let path = uvec3(0, 0, 1);
+        let visibility_at =
+            |height| visibility(Vec3::ZERO, vec3(2.0, 0.0, height), 0.2, path, &[UVec3::ZERO], &[block]);
+        assert!(visibility_at(0.10) < 0.001);
+        assert!(visibility_at(2.40) > 0.999);
+    }
+
+    #[test]
+    fn circular_shadow_uses_the_tangent_instead_of_the_box_corner() {
+        let span = circle_interval(Vec2::X, 0.50, 0.002, 2.0);
+        let tangent = 0.5 / 0.75f32.sqrt();
+        assert!(span.distance(vec2(-tangent, tangent)) < 0.0001);
     }
 }

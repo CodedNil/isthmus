@@ -1,7 +1,7 @@
 //! Floors and walls cut directly in the plan plane.
 use crate::{
     home::{Kind, Material, Object, Room, Walls},
-    render::{DOOR_HEIGHT, EXTERIOR_WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
+    render::{EXTERIOR_WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
 };
 use isthmus::glam::{Vec2, Vec3, Vec4, vec2};
 use isthmus_2d::Rect;
@@ -22,12 +22,11 @@ pub fn place(room: &Room, item: Object, origin: Vec2) -> Object {
 }
 
 /// Distances from a plant to the nearby faces in -X, -Y, +X and +Y.
-pub fn plant_clearance(center: Vec2, radius: f32, walls: &[Object]) -> Vec4 {
+pub fn plant_clearance(center: Vec2, radius: f32, obstacles: impl IntoIterator<Item = Rect>) -> Vec4 {
     let mut clearance = Vec4::splat(f32::MAX);
-    for wall in walls {
-        let half = wall.size.truncate() * 0.5;
-        let near = wall.pos.truncate() - center - half;
-        let far = wall.pos.truncate() - center + half;
+    for obstacle in obstacles {
+        let near = obstacle.min - center;
+        let far = obstacle.max - center;
         for axis in 0..2 {
             let tangent = 1 - axis;
             if near[tangent] >= radius || far[tangent] <= -radius {
@@ -47,10 +46,17 @@ const fn solid(center: Vec3, size: Vec3, material: Material) -> Object {
     Object::new(Kind::Box, center, size, material)
 }
 
-/// Partition the wall and cut edges into cells, then merge occupied cells into wall runs.
-fn wall_runs(walls: &[Rect], cuts: &[Rect]) -> Vec<Object> {
+/// Resolve the footprint once. Rectangles cover its area, while only its boundary gets side faces.
+fn wall_runs(interior: &[Rect], exterior: &[Rect], cuts: &[Rect]) -> (Vec<Object>, Vec<Object>) {
+    let regions = || {
+        interior
+            .iter()
+            .map(|rect| (rect, Some(Kind::Box)))
+            .chain(exterior.iter().map(|rect| (rect, Some(Kind::ExteriorWall))))
+            .chain(cuts.iter().map(|rect| (rect, None)))
+    };
     let edges = |axis: usize| {
-        let mut edges: Vec<_> = walls.iter().chain(cuts).flat_map(|rect| [rect.min[axis], rect.max[axis]]).collect();
+        let mut edges: Vec<_> = regions().flat_map(|(rect, _)| [rect.min[axis], rect.max[axis]]).collect();
         edges.sort_by(f32::total_cmp);
         // Different rooms can author the same edge with slightly different float arithmetic.
         edges.dedup_by(|a, b| (*a - *b).abs() < 0.000_1);
@@ -58,60 +64,105 @@ fn wall_runs(walls: &[Rect], cuts: &[Rect]) -> Vec<Object> {
     };
     let xs = edges(0);
     let ys = edges(1);
-    let width = xs.len().saturating_sub(1);
-    let contains = |rect: &Rect, point: Vec2| point.cmpgt(rect.min).all() && point.cmplt(rect.max).all();
-    let mut occupied = Vec::with_capacity(width * ys.len().saturating_sub(1));
-    for y in ys.windows(2) {
-        for x in xs.windows(2) {
-            let center = vec2(f32::midpoint(x[0], x[1]), f32::midpoint(y[0], y[1]));
-            occupied
-                .push(walls.iter().any(|wall| contains(wall, center)) && !cuts.iter().any(|cut| contains(cut, center)));
+    let centers = |edges: &[f32]| edges.windows(2).map(|edge| f32::midpoint(edge[0], edge[1])).collect::<Vec<_>>();
+    let (cx, cy) = (centers(&xs), centers(&ys));
+    let width = cx.len();
+    let mut occupied = vec![None; width * cy.len()];
+    for (rect, kind) in regions() {
+        let start = cx.partition_point(|&x| x <= rect.min.x);
+        let end = cx.partition_point(|&x| x < rect.max.x);
+        if start >= end {
+            continue;
+        }
+        let first_row = cy.partition_point(|&y| y <= rect.min.y);
+        let last_row = cy.partition_point(|&y| y < rect.max.y);
+        for row in first_row..last_row {
+            occupied[row * width + start..row * width + end].fill(kind);
         }
     }
 
+    let faces = wall_faces([&xs, &ys], &occupied);
     let mut runs = Vec::new();
     for row in 0..ys.len().saturating_sub(1) {
         let mut col = 0;
         while col < width {
-            if !occupied[row * width + col] {
+            let cell = occupied[row * width + col];
+            let Some(kind) = cell else {
                 col += 1;
                 continue;
-            }
+            };
             let mut right = col + 1;
-            while right < width && occupied[row * width + right] {
+            while right < width && occupied[row * width + right] == Some(kind) {
                 right += 1;
             }
             let mut next_row = row;
             while next_row + 1 < ys.len() {
                 let span = &mut occupied[next_row * width + col..next_row * width + right];
-                if span.iter().any(|inside| !inside) {
+                if span.iter().any(|&cell| cell != Some(kind)) {
                     break;
                 }
-                span.fill(false);
+                span.fill(None);
                 next_row += 1;
             }
             let min = vec2(xs[col], ys[row]);
             let max = vec2(xs[right], ys[next_row]);
-            runs.push(solid(((min + max) * 0.5).extend(0.0), (max - min).extend(WALL_HEIGHT), Material::Paint));
+            runs.push(Object::new(
+                kind,
+                ((min + max) * 0.5).extend(0.0),
+                (max - min).extend(WALL_HEIGHT),
+                Material::Paint,
+            ));
             col = right;
         }
     }
-    runs
+    (runs, faces)
 }
 
-pub fn doors(room: &Room, origin: Vec2) -> impl Iterator<Item = Object> + '_ {
-    room.doors.iter().map(move |door| {
-        let center = world(room.position + door.position, origin);
-        Object {
-            rotation: vec2(door.axis.y, door.axis.x),
-            ..Object::new(
-                Kind::Door,
-                center.extend(DOOR_HEIGHT * 0.5),
-                vec2(door.width, 0.044).extend(DOOR_HEIGHT),
-                Material::Wood,
-            )
+fn wall_faces(edges: [&[f32]; 2], occupied: &[Option<Kind>]) -> Vec<Object> {
+    let width = edges[0].len().saturating_sub(1);
+    let mut faces = Vec::new();
+    for axis in 0..2 {
+        let (planes, along) = (edges[axis], edges[1 - axis]);
+        for (plane, &coordinate) in planes.iter().enumerate() {
+            let filled = |fixed: usize, run: usize| {
+                let index = if axis == 0 { run * width + fixed } else { fixed * width + run };
+                occupied[index].is_some()
+            };
+            let mut start = 0;
+            let mut direction = 0;
+            for run in 0..along.len() {
+                let next = if run + 1 < along.len() {
+                    let before = plane > 0 && filled(plane - 1, run);
+                    let after = plane + 1 < planes.len() && filled(plane, run);
+                    i32::from(before) - i32::from(after)
+                } else {
+                    0
+                };
+                if next == direction {
+                    continue;
+                }
+                if direction != 0 {
+                    let mut center = Vec2::ZERO;
+                    center[axis] = coordinate;
+                    center[1 - axis] = f32::midpoint(along[start], along[run]);
+                    let mut normal = Vec2::ZERO;
+                    normal[axis] = direction as f32;
+                    faces.push(Object {
+                        rotation: vec2(normal.y, normal.x),
+                        ..Object::new(
+                            Kind::WallFace,
+                            center.extend(0.0),
+                            Vec3::new(0.0, along[run] - along[start], WALL_HEIGHT),
+                            Material::Paint,
+                        )
+                    });
+                }
+                start = run;
+                direction = next;
+            }
         }
-    })
+    }
+    faces
 }
 
 pub fn inward_turn(room: &Room, door: Object, origin: Vec2) -> f32 {
@@ -120,22 +171,14 @@ pub fn inward_turn(room: &Room, door: Object, origin: Vec2) -> f32 {
     if contains(room, probe) { 1.0 } else { -1.0 }
 }
 
-pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>) {
+pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>, Vec<Object>) {
     let cuts: Vec<_> = rooms
         .iter()
         .flat_map(|room| {
-            room.openings.iter().filter_map(move |opening| {
-                let half = opening.size.z * 0.5;
-                (opening.pos.z - half < 1.4 && opening.pos.z + half > 1.4).then(|| {
-                    Rect::from_center_size(
-                        world(room.position + opening.pos.truncate(), origin),
-                        opening.size.truncate(),
-                    )
-                })
-            })
+            room.cuts.iter().map(|&cut| Rect::from_center_size(world(room.position + cut.center(), origin), cut.size()))
         })
         .collect();
-    let (mut floors, mut walls) = (Vec::new(), Vec::new());
+    let (mut floors, mut interior_walls, mut exterior_walls) = (Vec::new(), Vec::new(), Vec::new());
     for room in rooms {
         footprint(room, |min, max, side| {
             let authored_center = room.position + (min + max) * 0.5;
@@ -153,14 +196,17 @@ pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>) {
             let exterior = !rooms.iter().any(|other| contains(other, outside));
             let extra = if exterior { EXTERIOR_WALL_THICKNESS - WALL_THICKNESS } else { 0.0 };
             let size = size + Vec2::splat(WALL_THICKNESS) + inward.abs() * extra;
-            walls.push(Rect::from_center_size(center - inward * extra * 0.5, size));
+            let rect = Rect::from_center_size(center - inward * extra * 0.5, size);
+            let walls = if exterior { &mut exterior_walls } else { &mut interior_walls };
+            walls.push(rect);
         });
-        walls.extend(corner_blocks(room, rooms, origin));
     }
-    (floors, wall_runs(&walls, &cuts))
+    exterior_walls.extend(rooms.iter().flat_map(|room| corner_blocks(room, rooms, origin)));
+    let (walls, faces) = wall_runs(&interior_walls, &exterior_walls, &cuts);
+    (floors, walls, faces)
 }
 
-/// Exterior walls grow outward only, which leaves a square missing at each outside corner; this fills it.
+/// The full square where two exterior wall runs meet, including their outside notch.
 fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Rect> {
     let outline = &room.outline;
     let count = outline.len();
@@ -189,23 +235,21 @@ fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Rect> {
         {
             continue;
         }
-        let extra = EXTERIOR_WALL_THICKNESS - WALL_THICKNESS;
-        let center = corner + (first + second) * (EXTERIOR_WALL_THICKNESS * 0.5);
-        blocks.push(Rect::from_center_size(world(room.position + center, origin), Vec2::splat(extra)));
+        let offset = (EXTERIOR_WALL_THICKNESS - WALL_THICKNESS) * 0.5;
+        let center = corner + (first + second) * offset;
+        blocks
+            .push(Rect::from_center_size(world(room.position + center, origin), Vec2::splat(EXTERIOR_WALL_THICKNESS)));
     }
     blocks
 }
 
-/// Point-in-polygon classification in authored coordinates, including notches.
+fn crossings(room: &Room, y: f32) -> impl Iterator<Item = f32> + '_ {
+    edges(room).filter(move |(a, b)| (a.y > y) != (b.y > y)).map(|(a, _)| a.x)
+}
+
 fn contains(room: &Room, point: Vec2) -> bool {
-    let point = point - room.position;
-    let mut inside = false;
-    for (a, b) in room.outline.iter().zip(room.outline.iter().cycle().skip(1)) {
-        if (a.y > point.y) != (b.y > point.y) && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-    }
-    inside
+    let local = point - room.position;
+    crossings(room, local.y).filter(|&x| x > local.x).count() % 2 != 0
 }
 
 /// Which side of its room an axis-aligned edge walls, numbered as in `Walls`.
@@ -220,11 +264,15 @@ fn edge_side(a: Vec2, b: Vec2) -> u32 {
     }
 }
 
+fn edges(room: &Room) -> impl Iterator<Item = (Vec2, Vec2)> + Clone + '_ {
+    let vertices = room.outline.iter().copied();
+    vertices.clone().zip(vertices.cycle().skip(1))
+}
+
 /// Floors are horizontal strips of the polygon and walls follow its edges; outlines must be orthogonal.
 #[expect(clippy::float_cmp, reason = "Axis alignment is an exact authoring invariant")]
 fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
-    let edges: Vec<_> = room.outline.iter().copied().zip(room.outline.iter().copied().cycle().skip(1)).collect();
-    for &(a, b) in &edges {
+    for (a, b) in edges(room) {
         assert!((a.x == b.x) != (a.y == b.y), "room edges must be horizontal or vertical and nonzero");
         let side = edge_side(a, b);
         emit(a, b, Some(side));
@@ -234,11 +282,7 @@ fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
     ys.dedup();
     for band in ys.windows(2) {
         let y = f32::midpoint(band[0], band[1]);
-        let mut xs: Vec<_> = edges
-            .iter()
-            .filter(|(a, b)| a.x == b.x && a.y.min(b.y) < y && a.y.max(b.y) > y)
-            .map(|(a, _)| a.x)
-            .collect();
+        let mut xs: Vec<_> = crossings(room, y).collect();
         xs.sort_by(f32::total_cmp);
         for span in xs.as_chunks::<2>().0 {
             emit(vec2(span[0], band[0]), vec2(span[1], band[1]), None);
@@ -251,10 +295,23 @@ mod tests {
     use super::*;
     use crate::{
         home,
-        render::style::{FURNITURE, Mark},
+        render::{
+            WINDOW_HEAD,
+            style::{FURNITURE, HEIGHT_SCALE, Mark, WALL_TOP},
+        },
     };
     use isthmus_2d::{Quad, Rect, Sdf as _, Shape};
     use std::slice::from_ref;
+
+    #[test]
+    fn shared_wall_edges_do_not_generate_internal_faces() {
+        let interior = Rect::new(vec2(-1.0, 0.0), vec2(0.0, 0.2));
+        let exterior = Rect::new(vec2(0.0, 0.0), vec2(1.0, 0.2));
+        let (walls, faces) = wall_runs(&[interior], &[exterior], &[]);
+        assert_eq!(walls.len(), 2);
+        assert_eq!(faces.len(), 4);
+        assert_eq!(faces.iter().filter(|face| (face.size.y - 2.0).abs() < 0.0001).count(), 2);
+    }
 
     #[test]
     fn plant_clearance_keeps_both_faces_of_a_corner() {
@@ -262,7 +319,11 @@ mod tests {
             solid(vec2(-0.25, 0.0).extend(0.0), vec2(0.10, 1.0).extend(WALL_HEIGHT), Material::Paint),
             solid(vec2(0.0, 0.43).extend(0.0), vec2(1.0, 0.10).extend(WALL_HEIGHT), Material::Paint),
         ];
-        let clearance = plant_clearance(Vec2::ZERO, 0.35, &walls);
+        let clearance = plant_clearance(
+            Vec2::ZERO,
+            0.35,
+            walls.map(|wall| Rect::from_center_size(wall.pos.truncate(), wall.size.truncate())),
+        );
         assert!((clearance.x - 0.20).abs() < 0.0001);
         assert!((clearance.w - 0.38).abs() < 0.0001);
         assert_eq!([clearance.y, clearance.z], [f32::MAX; 2]);
@@ -273,7 +334,7 @@ mod tests {
         let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards)
             .window(vec2(0.0, -2.0), 0.0)
             .door(vec2(-2.0, 0.0), 90.0);
-        let (_, walls) = compile(&[room], Vec2::ZERO);
+        let (_, walls, _) = compile(&[room], Vec2::ZERO);
         let blocked = |point| {
             walls.iter().any(|wall| {
                 Shape::rectangle(Quad::new(wall.pos.truncate(), wall.size.truncate(), Vec2::X)).contains(point)
@@ -283,12 +344,15 @@ mod tests {
         assert!(!blocked(vec2(-2.13, 0.0)));
         assert!(blocked(vec2(1.0, 2.13)));
         assert!(blocked(vec2(-2.13, 2.13)));
+        assert!(blocked(vec2(1.0, 1.96)));
+        assert!(!blocked(vec2(1.0, 1.92)));
+        assert!(!blocked(vec2(1.0, 2.18)));
     }
 
     #[test]
     fn the_window_sill_matches_the_wall_and_the_pane_sits_on_it() {
         let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Paint).window(vec2(0.0, -2.0), 0.0);
-        let (_, walls) = compile(from_ref(&room), Vec2::ZERO);
+        let (_, walls, _) = compile(from_ref(&room), Vec2::ZERO);
         let [sill, pane] = Mark::new(place(&room, room.furniture[0], Vec2::ZERO), FURNITURE).window();
         let wall = walls.iter().find(|wall| wall.pos.x > 0.7 && wall.pos.y > 2.0 && wall.size.x > 1.0).unwrap();
         let bounds = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
@@ -299,7 +363,25 @@ mod tests {
         assert!((sill_bounds.max.y - bounds.max.y).abs() < 0.001);
         assert!(pane_bounds.min.y > sill_bounds.min.y && pane_bounds.max.y < sill_bounds.max.y);
         assert!((pane.base - sill.top).abs() < f32::EPSILON && pane.top > pane.base);
+        assert!((pane.top - WINDOW_HEAD * HEIGHT_SCALE).abs() < 0.001);
         assert!(!sill.blocks_light() && !pane.blocks_light());
+    }
+
+    #[test]
+    fn built_in_storage_aligns_with_the_ceiling() {
+        let rooms = home::rooms();
+        let origin = origin(&rooms);
+        for room in &rooms {
+            for &item in &room.furniture {
+                let clearance = match item.kind {
+                    Kind::Wardrobe | Kind::Cupboard => 0.0,
+                    Kind::Fridge | Kind::KitchenUpper => 0.08,
+                    _ => continue,
+                };
+                let mark = Mark::new(place(room, item, origin), FURNITURE);
+                assert!((WALL_TOP - mark.top - clearance * HEIGHT_SCALE).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
@@ -318,10 +400,35 @@ mod tests {
             vec2(fridge.rotation.y, fridge.rotation.x),
         ))
         .expanded(-0.01);
-        let (_, walls) = compile(&rooms, origin);
+        let (_, walls, _) = compile(&rooms, origin);
         assert!(walls.iter().all(|wall| {
             let bounds = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
             !footprint.min.max(bounds.min).cmplt(footprint.max.min(bounds.max)).all()
         }));
+    }
+
+    #[test]
+    fn kitchen_uppers_meet_without_intersecting_walls_or_each_other() {
+        let rooms = home::rooms();
+        let origin = origin(&rooms);
+        let (_, walls, _) = compile(&rooms, origin);
+        let uppers: Vec<_> = rooms
+            .iter()
+            .flat_map(|room| {
+                room.furniture
+                    .iter()
+                    .filter(|item| item.kind == Kind::KitchenUpper)
+                    .map(move |&item| Rect::from(Mark::new(place(room, item, origin), FURNITURE).quad))
+            })
+            .collect();
+        let [left, back, right] = uppers.as_slice() else { panic!("three kitchen upper runs") };
+        for side in [left, right] {
+            let join = side.intersection(*back).size();
+            assert!(join.x > 0.29 && join.y.abs() < 0.001);
+        }
+        assert!(uppers.iter().all(|upper| walls.iter().all(|wall| {
+            let footprint = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
+            upper.intersection(footprint).size().min_element() < 0.001
+        })));
     }
 }

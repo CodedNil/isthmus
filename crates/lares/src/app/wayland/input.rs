@@ -21,7 +21,8 @@ pub(super) struct Input {
     pointer: Option<WlPointer>,
     touch: Option<WlTouch>,
     touch_id: Option<i32>,
-    inside: bool,
+    pointer_enter: Option<u32>,
+    cursor_shape: Option<Shape>,
 }
 
 impl Input {
@@ -31,6 +32,17 @@ impl Input {
 }
 
 impl Wayland {
+    pub(super) fn update_cursor(&mut self) {
+        let (Some(serial), Some(cursor)) = (self.input.pointer_enter, &self.input.cursor) else { return };
+        let over_light =
+            self.input.touch_id.is_none() && self.runtime.as_ref().is_some_and(|runtime| runtime.app.hovering_light());
+        let shape = if over_light { Shape::Pointer } else { Shape::Default };
+        if self.input.cursor_shape != Some(shape) {
+            cursor.set_shape(serial, shape);
+            self.input.cursor_shape = Some(shape);
+        }
+    }
+
     fn move_pointer(&mut self, x: f64, y: f64, hover: bool) {
         let size = Vec2::from_array(self.pixel_size().map(|pixels| pixels as f32));
         let logical = Vec2::from_array(self.logical.map(|points| points as f32));
@@ -41,6 +53,7 @@ impl Wayland {
             }
             self.request_redraw();
         }
+        self.update_cursor();
     }
 
     fn press_pointer(&mut self, pressed: bool) {
@@ -49,17 +62,21 @@ impl Wayland {
                 runtime.app.pointer_pressed();
             } else {
                 runtime.app.pointer_released();
+                runtime.send_light_commands();
             }
             self.request_redraw();
         }
+        self.update_cursor();
     }
 
     pub(super) fn release_input(&mut self) {
         self.input.touch_id = None;
         if let Some(runtime) = &mut self.runtime {
             runtime.app.pointer_left();
+            runtime.app.pointer_cancelled();
+            self.request_redraw();
         }
-        self.press_pointer(false);
+        self.update_cursor();
     }
 }
 
@@ -79,7 +96,8 @@ dispatch!(WlSeat, |state, proxy, event, queue| {
             if pointer.version() >= 3 {
                 pointer.release();
             }
-            state.input.inside = false;
+            state.input.pointer_enter = None;
+            state.input.cursor_shape = None;
             if state.input.touch_id.is_none() {
                 state.release_input();
             }
@@ -102,21 +120,22 @@ dispatch!(WlSeat, |state, proxy, event, queue| {
 dispatch!(WlPointer, |state, _proxy, event, _queue| {
     match event {
         wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } if surface == state.window.native.wl => {
-            state.input.inside = true;
-            if let Some(cursor) = &state.input.cursor {
-                cursor.set_shape(serial, Shape::Default);
-            }
+            state.input.pointer_enter = Some(serial);
+            state.input.cursor_shape = None;
             if state.input.touch_id.is_none() {
                 state.move_pointer(surface_x, surface_y, true);
+            } else {
+                state.update_cursor();
             }
         }
         wl_pointer::Event::Leave { .. } => {
-            state.input.inside = false;
+            state.input.pointer_enter = None;
+            state.input.cursor_shape = None;
             if state.input.touch_id.is_none() {
                 state.release_input();
             }
         }
-        event if state.input.inside && state.input.touch_id.is_none() => match event {
+        event if state.input.pointer_enter.is_some() && state.input.touch_id.is_none() => match event {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.move_pointer(surface_x, surface_y, true),
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(button), .. } => {
                 state.press_pointer(button == wl_pointer::ButtonState::Pressed);
@@ -147,7 +166,10 @@ dispatch!(WlTouch, |state, _proxy, event, _queue| {
             state.press_pointer(true);
         }
         wl_touch::Event::Motion { id, x, y, .. } if state.input.touch_id == Some(id) => state.move_pointer(x, y, false),
-        wl_touch::Event::Up { id, .. } if state.input.touch_id == Some(id) => state.release_input(),
+        wl_touch::Event::Up { id, .. } if state.input.touch_id == Some(id) => {
+            state.input.touch_id = None;
+            state.press_pointer(false);
+        }
         wl_touch::Event::Cancel if state.input.touch_id.is_some() => state.release_input(),
         _ => {}
     }

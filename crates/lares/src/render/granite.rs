@@ -1,9 +1,11 @@
 //! Screen-resolution mineral detail and dielectric specular for polished worktops.
-use super::style::{Mark, coverage, grain, hash};
+use super::{
+    fixtures,
+    style::{Mark, coverage, grain, hash},
+};
 use crate::home::Kind;
 use core::f32::consts::PI;
 use isthmus::prelude::*;
-use isthmus_2d::{Quad, Sdf as _, Shape};
 
 // Jittered, faceted grains in physical units. Fade out unresolved grains as the view zooms out.
 fn grains(point: Vec2, period: f32, size: f32, pixel: f32) -> Vec4 {
@@ -62,19 +64,13 @@ pub fn sample(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f32) ->
     let sheen = vec3(0.36, 0.35, 0.32) * sparkle;
     let slope = mineral.zw() * (mineral.x * 0.34) + dust.zw() * (dust.x * 0.16);
     let normal = slope.extend(1.0).normalize();
-    let mut roughness = 0.34 + veins * 0.095 + mineral.x * (0.065 - mica * 0.13) + (pixel * 9.0).min(0.07);
-    let mut exposed = 1.0;
+    let roughness = 0.34 + veins * 0.095 + mineral.x * (0.065 - mica * 0.13) + (pixel * 9.0).min(0.07);
+    let finish = normal.extend(roughness);
     if mark.kind == Kind::KitchenSink {
-        let q = mark.quad;
-        let p = q.local(point);
-        let basin = Shape::rounded_rect(Quad::new(Vec2::ZERO, q.size * vec2(0.35, 0.72), Vec2::X), 0.10);
-        let bowl = coverage(basin.distance_at(p), pixel);
-        let brushed = grain(p * vec2(1.0, 6.0), 32.0, pixel * 6.0);
-        albedo = albedo.lerp(vec3(0.24, 0.25, 0.25) * (0.95 + p.y / q.size.y * 0.58 + brushed * 0.26), bowl);
-        exposed = 1.0 - bowl;
-        roughness *= exposed;
+        let (steel, steel_finish, sink) = fixtures::stainless(mark, point, lean, pixel);
+        return (albedo.lerp(steel, sink), finish.lerp(steel_finish, sink), sheen * (1.0 - sink));
     }
-    (albedo, normal.extend(roughness), sheen * exposed)
+    (albedo, finish, sheen)
 }
 
 /// Honed charcoal stone with larger, subdued inclusions and thin pale grout.
