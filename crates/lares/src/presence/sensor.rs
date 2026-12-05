@@ -1,37 +1,30 @@
 //! The local Shelly live tracking stream.
-use crate::presence::{Snapshot, Track};
+use super::{Track, fuse};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Deserialize as _;
-use serde_json::{Value, json};
-use std::{
-    error::Error,
-    time::{Duration, Instant},
-};
+use serde_json::Value;
+use std::time::{Duration, Instant};
 use tokio::{
     sync::watch,
     time::{interval, sleep, timeout},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use tracing::debug;
 
-const FIRST: &str = "ws://192.168.0.133/rpc";
 const STALE: Duration = Duration::from_secs(5);
+const LIVE_TRACK: &str = r#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
 
-/// Keeps one sensor connection alive, publishing every update to `latest`.
-#[expect(clippy::infinite_loop, reason = "the sensor is reconnected for as long as the app runs")]
-async fn run(url: &'static str, latest: watch::Sender<Snapshot>) {
-    loop {
-        if let Err(error) = stream(url, &latest).await {
-            debug!(url, %error, "presence sensor stream ended");
-        }
-        latest.send_replace(Snapshot::empty(false));
+async fn run(url: &'static str, latest: watch::Sender<Vec<Track>>) {
+    while !latest.is_closed() {
+        tokio::select! {
+            () = latest.closed() => break,
+            () = stream(url, &latest) => latest.send_replace(Vec::new()),
+        };
         sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn stream(url: &str, latest: &watch::Sender<Snapshot>) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (mut sensor, _) = timeout(Duration::from_secs(4), connect_async(url)).await??;
-    latest.send_replace(Snapshot::empty(true));
+async fn stream(url: &str, latest: &watch::Sender<Vec<Track>>) {
+    let Ok(Ok((mut sensor, _))) = timeout(Duration::from_secs(4), connect_async(url)).await else { return };
     let mut renew = interval(Duration::from_secs(40));
     let mut watchdog = interval(Duration::from_secs(1));
     let mut received = Instant::now();
@@ -39,26 +32,31 @@ async fn stream(url: &str, latest: &watch::Sender<Snapshot>) -> Result<(), Box<d
         tokio::select! {
             _ = renew.tick() => {
                 // LiveTrack is a temporary subscription, so it is renewed.
-                sensor.send(Message::Text(json!({"id":1,"src":"lares","method":"Presence.LiveTrack"}).to_string().into())).await?;
+                if sensor.send(Message::Text(LIVE_TRACK.into())).await.is_err() {
+                    return;
+                }
             }
             _ = watchdog.tick() => {
                 if received.elapsed() >= Duration::from_secs(15) {
-                    return Err("Shelly tracking stream timed out".into());
+                    return;
                 }
-                if received.elapsed() >= STALE && !latest.borrow().stale {
-                    latest.send_replace(Snapshot::empty(true));
+                if received.elapsed() >= STALE && !latest.borrow().is_empty() {
+                    latest.send_replace(Vec::new());
                 }
             }
             message = sensor.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(tracks) = parse_tracks(text.as_ref()) {
                         received = Instant::now();
-                        latest.send_replace(Snapshot { connected: true, stale: false, tracks });
+                        latest.send_replace(tracks);
                     }
                 }
-                Some(Ok(Message::Ping(bytes))) => sensor.send(Message::Pong(bytes)).await?,
-                Some(Ok(Message::Close(_))) | None => return Err("Shelly connection closed".into()),
-                Some(Err(error)) => return Err(error.into()),
+                Some(Ok(Message::Ping(bytes))) => {
+                    if sensor.send(Message::Pong(bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
                 _ => {}
             }
         }
@@ -91,28 +89,29 @@ fn parse_tracks(text: &str) -> Option<Vec<Track>> {
     )
 }
 
-fn receiver(url: &'static str) -> watch::Receiver<Snapshot> {
-    let (latest, updates) = watch::channel(Snapshot::empty(false));
+fn receiver(url: &'static str) -> watch::Receiver<Vec<Track>> {
+    let (latest, updates) = watch::channel(Vec::new());
     tokio::spawn(run(url, latest));
     updates
 }
 
-pub fn subscribe() -> watch::Receiver<Snapshot> {
-    let mut first = receiver(FIRST);
+pub fn subscribe() -> watch::Receiver<Vec<Track>> {
+    let mut first = receiver("ws://192.168.0.133/rpc");
     let mut lounge = receiver("ws://192.168.0.145/rpc");
-    let (latest, updates) = watch::channel(Snapshot::empty(false));
+    let (latest, updates) = watch::channel(Vec::new());
     tokio::spawn(async move {
         loop {
             let changed = tokio::select! {
                 result = first.changed() => result,
                 result = lounge.changed() => result,
+                () = latest.closed() => break,
             };
-            if changed.is_err() || latest.is_closed() {
+            if changed.is_err() {
                 break;
             }
             // Coalesce near-simultaneous radar frames into one animation update.
             sleep(Duration::from_millis(50)).await;
-            latest.send_replace(super::fuse(&first.borrow_and_update(), &lounge.borrow_and_update()));
+            latest.send_replace(fuse(&first.borrow_and_update(), &lounge.borrow_and_update()));
         }
     });
     updates

@@ -13,10 +13,8 @@ crate-type = ["rlib", "cdylib"]
 isthmus.workspace = true
 isthmus_2d.workspace = true
 
-# Scene data and baked lighting
+# Room data
 bitflags = "2.13.2"
-half = "2.7.1"
-bytemuck.workspace = true
 
 # Async runtime and networking
 futures-util.workspace = true
@@ -48,14 +46,6 @@ raw-window-handle = "0.6"
 [build-dependencies]
 # Shader compilation
 isthmus_build.workspace = true
-
-[dev-dependencies]
-# Image export and comparisons
-image = { workspace = true, features = ["png", "webp"] }
-
-# Material enumeration
-strum.workspace = true
-strum_macros.workspace = true
 
 [lints]
 workspace = true

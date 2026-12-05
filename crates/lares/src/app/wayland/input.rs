@@ -31,14 +31,15 @@ impl Input {
 }
 
 impl Wayland {
-    fn move_pointer(&mut self, x: f64, y: f64) {
+    fn move_pointer(&mut self, x: f64, y: f64, hover: bool) {
         let size = Vec2::from_array(self.pixel_size().map(|pixels| pixels as f32));
         let logical = Vec2::from_array(self.logical.map(|points| points as f32));
         if let Some(runtime) = &mut self.runtime {
             runtime.app.pointer_moved(vec2(x as f32, y as f32) * (size / logical), size);
-            if runtime.app.is_dragging() {
-                self.request_redraw();
+            if !hover {
+                runtime.app.pointer_left();
             }
+            self.request_redraw();
         }
     }
 
@@ -55,6 +56,9 @@ impl Wayland {
 
     pub(super) fn release_input(&mut self) {
         self.input.touch_id = None;
+        if let Some(runtime) = &mut self.runtime {
+            runtime.app.pointer_left();
+        }
         self.press_pointer(false);
     }
 }
@@ -77,7 +81,7 @@ dispatch!(WlSeat, |state, proxy, event, queue| {
             }
             state.input.inside = false;
             if state.input.touch_id.is_none() {
-                state.press_pointer(false);
+                state.release_input();
             }
         }
         if capabilities.contains(wl_seat::Capability::Touch) {
@@ -103,17 +107,17 @@ dispatch!(WlPointer, |state, _proxy, event, _queue| {
                 cursor.set_shape(serial, Shape::Default);
             }
             if state.input.touch_id.is_none() {
-                state.move_pointer(surface_x, surface_y);
+                state.move_pointer(surface_x, surface_y, true);
             }
         }
         wl_pointer::Event::Leave { .. } => {
             state.input.inside = false;
             if state.input.touch_id.is_none() {
-                state.press_pointer(false);
+                state.release_input();
             }
         }
         event if state.input.inside && state.input.touch_id.is_none() => match event {
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.move_pointer(surface_x, surface_y),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.move_pointer(surface_x, surface_y, true),
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(button), .. } => {
                 state.press_pointer(button == wl_pointer::ButtonState::Pressed);
             }
@@ -139,10 +143,10 @@ dispatch!(WlTouch, |state, _proxy, event, _queue| {
                 && state.runtime.as_ref().is_some_and(|runtime| !runtime.app.is_dragging()) =>
         {
             state.input.touch_id = Some(id);
-            state.move_pointer(x, y);
+            state.move_pointer(x, y, false);
             state.press_pointer(true);
         }
-        wl_touch::Event::Motion { id, x, y, .. } if state.input.touch_id == Some(id) => state.move_pointer(x, y),
+        wl_touch::Event::Motion { id, x, y, .. } if state.input.touch_id == Some(id) => state.move_pointer(x, y, false),
         wl_touch::Event::Up { id, .. } if state.input.touch_id == Some(id) => state.release_input(),
         wl_touch::Event::Cancel if state.input.touch_id.is_some() => state.release_input(),
         _ => {}

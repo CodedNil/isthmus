@@ -1,196 +1,167 @@
-//! Compile orthogonal room outlines into exact floor and wall boxes.
+//! Floors and walls cut directly in the plan plane.
 use crate::{
-    home::{Kind, Material, Object, Opening, Room, Walls},
-    render::{CEILING_THICKNESS, EXTERIOR_WALL_THICKNESS, FLOOR_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
+    home::{Kind, Material, Object, Room, Walls},
+    render::{DOOR_HEIGHT, EXTERIOR_WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
 };
-use isthmus::glam::{Vec2, Vec3, vec2, vec3};
+use isthmus::glam::{Vec2, Vec3, Vec4, vec2};
+use isthmus_2d::Rect;
 
-fn point(room: &Room, local: Vec3, origin: Vec2) -> Vec3 {
-    let p = room.position.extend(0.0) + local - origin.extend(0.0);
-    vec3(p.x, -p.y, p.z)
+pub fn origin(rooms: &[Room]) -> Vec2 {
+    let vertices = rooms.iter().flat_map(|r| r.outline.iter().map(|p| r.position + *p));
+    let min = vertices.clone().fold(Vec2::splat(f32::MAX), Vec2::min);
+    let max = vertices.fold(Vec2::splat(f32::MIN), Vec2::max);
+    if min.x <= max.x { (min + max) * 0.5 } else { Vec2::ZERO }
+}
+
+pub fn world(point: Vec2, origin: Vec2) -> Vec2 {
+    (point - origin) * vec2(1.0, -1.0)
+}
+
+pub fn place(room: &Room, item: Object, origin: Vec2) -> Object {
+    Object { pos: world(room.position + item.pos.truncate(), origin).extend(item.pos.z + item.size.z * 0.5), ..item }
+}
+
+/// Distances from a plant to the nearby faces in -X, -Y, +X and +Y.
+pub fn plant_clearance(center: Vec2, radius: f32, walls: &[Object]) -> Vec4 {
+    let mut clearance = Vec4::splat(f32::MAX);
+    for wall in walls {
+        let half = wall.size.truncate() * 0.5;
+        let near = wall.pos.truncate() - center - half;
+        let far = wall.pos.truncate() - center + half;
+        for axis in 0..2 {
+            let tangent = 1 - axis;
+            if near[tangent] >= radius || far[tangent] <= -radius {
+                continue;
+            }
+            if near[axis] >= 0.0 {
+                clearance[axis + 2] = clearance[axis + 2].min(near[axis]);
+            } else if far[axis] <= 0.0 {
+                clearance[axis] = clearance[axis].min(-far[axis]);
+            }
+        }
+    }
+    clearance
 }
 
 const fn solid(center: Vec3, size: Vec3, material: Material) -> Object {
     Object::new(Kind::Box, center, size, material)
 }
 
-/// Cut a box into at most six disjoint slabs; no GPU CSG or opening lists.
-fn subtract(wall: Object, cut: &Opening) -> Vec<Object> {
-    let (mut min, mut max) = (wall.pos - wall.size * 0.5, wall.pos + wall.size * 0.5);
-    let lo = min.max(cut.pos - cut.size * 0.5);
-    let hi = max.min(cut.pos + cut.size * 0.5);
-    if !lo.cmplt(hi).all() {
-        return vec![wall];
-    }
-    let slab = |min: Vec3, max: Vec3| solid((min + max) * 0.5, max - min, wall.material);
-    let mut pieces = Vec::new();
-    for axis in 0..3 {
-        if min[axis] < lo[axis] {
-            let mut end = max;
-            end[axis] = lo[axis];
-            pieces.push(Object { exterior: wall.exterior, ..slab(min, end) });
-            min[axis] = lo[axis];
-        }
-        if max[axis] > hi[axis] {
-            let mut start = min;
-            start[axis] = hi[axis];
-            pieces.push(Object { exterior: wall.exterior, ..slab(start, max) });
-            max[axis] = hi[axis];
+/// Partition the wall and cut edges into cells, then merge occupied cells into wall runs.
+fn wall_runs(walls: &[Rect], cuts: &[Rect]) -> Vec<Object> {
+    let edges = |axis: usize| {
+        let mut edges: Vec<_> = walls.iter().chain(cuts).flat_map(|rect| [rect.min[axis], rect.max[axis]]).collect();
+        edges.sort_by(f32::total_cmp);
+        // Different rooms can author the same edge with slightly different float arithmetic.
+        edges.dedup_by(|a, b| (*a - *b).abs() < 0.000_1);
+        edges
+    };
+    let xs = edges(0);
+    let ys = edges(1);
+    let width = xs.len().saturating_sub(1);
+    let contains = |rect: &Rect, point: Vec2| point.cmpgt(rect.min).all() && point.cmplt(rect.max).all();
+    let mut occupied = Vec::with_capacity(width * ys.len().saturating_sub(1));
+    for y in ys.windows(2) {
+        for x in xs.windows(2) {
+            let center = vec2(f32::midpoint(x[0], x[1]), f32::midpoint(y[0], y[1]));
+            occupied
+                .push(walls.iter().any(|wall| contains(wall, center)) && !cuts.iter().any(|cut| contains(cut, center)));
         }
     }
-    pieces
+
+    let mut runs = Vec::new();
+    for row in 0..ys.len().saturating_sub(1) {
+        let mut col = 0;
+        while col < width {
+            if !occupied[row * width + col] {
+                col += 1;
+                continue;
+            }
+            let mut right = col + 1;
+            while right < width && occupied[row * width + right] {
+                right += 1;
+            }
+            let mut next_row = row;
+            while next_row + 1 < ys.len() {
+                let span = &mut occupied[next_row * width + col..next_row * width + right];
+                if span.iter().any(|inside| !inside) {
+                    break;
+                }
+                span.fill(false);
+                next_row += 1;
+            }
+            let min = vec2(xs[col], ys[row]);
+            let max = vec2(xs[right], ys[next_row]);
+            runs.push(solid(((min + max) * 0.5).extend(0.0), (max - min).extend(WALL_HEIGHT), Material::Paint));
+            col = right;
+        }
+    }
+    runs
 }
 
-/// An opening is cut through its own wall, so it must not bite the skirting of a wall that meets it.
-/// Doorways sit near corners, and their cut reaches half a metre into the room.
-fn skirting_clear_of(trim: &Object, cut: &Opening) -> bool {
-    let along = usize::from(trim.size.y > trim.size.x);
-    trim.size.z < 0.2 && cut.size[along] < cut.size[1 - along]
+pub fn doors(room: &Room, origin: Vec2) -> impl Iterator<Item = Object> + '_ {
+    room.doors.iter().map(move |door| {
+        let center = world(room.position + door.position, origin);
+        Object {
+            rotation: vec2(door.axis.y, door.axis.x),
+            ..Object::new(
+                Kind::Door,
+                center.extend(DOOR_HEIGHT * 0.5),
+                vec2(door.width, 0.044).extend(DOOR_HEIGHT),
+                Material::Wood,
+            )
+        }
+    })
 }
 
-pub fn compile(rooms: &[Room]) -> Vec<Object> {
-    let vertices = rooms.iter().flat_map(|r| r.outline.iter().map(|p| r.position + *p));
-    let min = vertices.clone().fold(Vec2::splat(f32::MAX), Vec2::min);
-    let max = vertices.fold(Vec2::splat(f32::MIN), Vec2::max);
-    let origin = if rooms.is_empty() { Vec2::ZERO } else { (min + max) * 0.5 };
+pub fn inward_turn(room: &Room, door: Object, origin: Vec2) -> f32 {
+    let inward = vec2(-door.rotation.x, door.rotation.y);
+    let probe = world(door.pos.truncate() + inward * 0.18, Vec2::ZERO) + origin;
+    if contains(room, probe) { 1.0 } else { -1.0 }
+}
+
+pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>) {
     let cuts: Vec<_> = rooms
         .iter()
         .flat_map(|room| {
-            room.openings.iter().map(move |opening| Opening { pos: point(room, opening.pos, origin), ..*opening })
+            room.openings.iter().filter_map(move |opening| {
+                let half = opening.size.z * 0.5;
+                (opening.pos.z - half < 1.4 && opening.pos.z + half > 1.4).then(|| {
+                    Rect::from_center_size(
+                        world(room.position + opening.pos.truncate(), origin),
+                        opening.size.truncate(),
+                    )
+                })
+            })
         })
         .collect();
-    let mut objects = Vec::new();
+    let (mut floors, mut walls) = (Vec::new(), Vec::new());
     for room in rooms {
-        let mut walls = Vec::new();
         footprint(room, |min, max, side| {
-            let center = point(room, ((min + max) * 0.5).extend(0.0), origin);
+            let authored_center = room.position + (min + max) * 0.5;
+            let center = world(authored_center, origin);
             let size = (max - min).abs();
-            if let Some(side) = side {
-                if room.walls.contains(Walls::from_bits_retain(1 << side)) {
-                    let size = (size + Vec2::splat(WALL_THICKNESS)).extend(WALL_HEIGHT);
-                    // Interior trim follows each authored wall, sharing its opening cuts.
-                    let normal = match side {
-                        0 => Vec3::X,
-                        1 => Vec3::Y,
-                        2 => -Vec3::X,
-                        _ => -Vec3::Y,
-                    };
-                    let authored_center = vec2(center.x + origin.x, origin.y - center.y);
-                    let authored_inward = vec2(normal.x, -normal.y);
-                    let outside = authored_center - authored_inward * (WALL_THICKNESS + 0.01);
-                    let exterior = !rooms.iter().any(|other| contains(other, outside));
-                    let thickness = if exterior { EXTERIOR_WALL_THICKNESS } else { WALL_THICKNESS };
-                    let extra = thickness - WALL_THICKNESS;
-                    let mut wall_size = size;
-                    if normal.x == 0.0 {
-                        wall_size.y += extra;
-                    } else {
-                        wall_size.x += extra;
-                    }
-                    // Grow outward only: preserve authored room clearances and trim.
-                    walls.push(Object {
-                        exterior: if exterior { -normal } else { Vec3::ZERO },
-                        ..solid(center - normal * extra * 0.5 + Vec3::Z * WALL_HEIGHT * 0.5, wall_size, Material::Paint)
-                    });
-                    for inward in [normal, -normal].into_iter().take(if exterior { 1 } else { 2 }) {
-                        for (height, depth, base, material) in
-                            [(0.10, 0.016, 0.022, Material::Paint), (0.022, 0.022, 0.0, Material::Wood)]
-                        {
-                            let mut trim_size = size;
-                            trim_size.z = height;
-                            // Wraps exposed corners too, so outward runs meet without a gap.
-                            if normal.x == 0.0 {
-                                trim_size.x += depth * 2.0;
-                                trim_size.y = depth;
-                            } else {
-                                trim_size.y += depth * 2.0;
-                                trim_size.x = depth;
-                            }
-                            let pos = center
-                                + inward * (WALL_THICKNESS * 0.5 + depth * 0.5)
-                                + Vec3::Z * (base + height * 0.5);
-                            walls.push(solid(pos, trim_size, material));
-                        }
-                    }
-                }
-            } else {
-                objects.push(solid(center - Vec3::Z * FLOOR_THICKNESS * 0.5, size.extend(FLOOR_THICKNESS), room.floor));
-                // Hidden from overhead camera rays only; daylight and GI still see the closed room.
-                objects.push(Object::new(
-                    Kind::Ceiling,
-                    center + Vec3::Z * (WALL_HEIGHT + CEILING_THICKNESS * 0.5),
-                    size.extend(CEILING_THICKNESS),
-                    Material::Paint,
-                ));
+            let Some(side) = side else {
+                floors.push(solid(center.extend(0.0), size.extend(0.0), room.floor));
+                return;
+            };
+            if !room.walls.contains(Walls::from_bits_retain(1 << side)) {
+                return;
             }
+            let inward = [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y][side as usize];
+            let outside = authored_center - inward * vec2(1.0, -1.0) * (WALL_THICKNESS + 0.01);
+            let exterior = !rooms.iter().any(|other| contains(other, outside));
+            let extra = if exterior { EXTERIOR_WALL_THICKNESS - WALL_THICKNESS } else { 0.0 };
+            let size = size + Vec2::splat(WALL_THICKNESS) + inward.abs() * extra;
+            walls.push(Rect::from_center_size(center - inward * extra * 0.5, size));
         });
         walls.extend(corner_blocks(room, rooms, origin));
-        for cut in &cuts {
-            walls = walls
-                .into_iter()
-                .flat_map(|wall| if skirting_clear_of(&wall, cut) { vec![wall] } else { subtract(wall, cut) })
-                .collect();
-        }
-        // Low trim stays only where a surviving wall supports it, so openings leave no stray posts.
-        let supported: Vec<_> = walls.iter().copied().filter(|wall| wall.size.z > 0.5).collect();
-        walls.retain(|trim| {
-            if trim.pos.z + trim.size.z * 0.5 > 0.123 {
-                return true;
-            }
-            let min = trim.pos.truncate() - trim.size.truncate() * 0.5;
-            let max = trim.pos.truncate() + trim.size.truncate() * 0.5;
-            supported.iter().any(|wall| {
-                let lo = wall.pos.truncate() - wall.size.truncate() * 0.5 - Vec2::splat(0.023);
-                let hi = wall.pos.truncate() + wall.size.truncate() * 0.5 + Vec2::splat(0.023);
-                min.cmplt(hi).all() && max.cmpgt(lo).all()
-            })
-        });
-        objects.extend(walls);
-        objects.extend(room.furniture.iter().chain(room.lights.iter().map(|light| &light.fixture)).map(|item| {
-            Object {
-                pos: point(room, item.pos + Vec3::Z * item.size.z * 0.5, origin),
-                exterior: if item.kind == Kind::Window {
-                    vec3(-item.rotation.x, item.rotation.y, 0.0)
-                } else {
-                    item.exterior
-                },
-                ..*item
-            }
-        }));
     }
-    drop_duplicate_trim(&mut objects);
-    objects
-}
-
-/// Skirting has a lining on both sides of every wall, so rooms that share a wall each add the same boards.
-/// Overlapping coplanar boards shade differently from each other and flicker, so each is kept once.
-fn drop_duplicate_trim(objects: &mut Vec<Object>) {
-    let is_trim =
-        |object: &Object| object.kind == Kind::Box && object.pos.z > 0.0 && object.pos.z + object.size.z * 0.5 < 0.123;
-    let covers = |outer: &Object, inner: &Object| {
-        let (lo, hi) = (outer.pos - outer.size * 0.5, outer.pos + outer.size * 0.5);
-        let (inner_lo, inner_hi) = (inner.pos - inner.size * 0.5, inner.pos + inner.size * 0.5);
-        outer.material == inner.material
-            && inner_lo.cmpge(lo - Vec3::splat(1.0e-4)).all()
-            && inner_hi.cmple(hi + Vec3::splat(1.0e-4)).all()
-    };
-    let trim: Vec<usize> = (0..objects.len()).filter(|&index| is_trim(&objects[index])).collect();
-    let mut dropped = vec![false; objects.len()];
-    for &a in &trim {
-        // A board goes if another contains it; equal boards go in favour of the earlier one.
-        dropped[a] = trim.iter().any(|&b| {
-            b != a && !dropped[b] && covers(&objects[b], &objects[a]) && (!covers(&objects[a], &objects[b]) || b < a)
-        });
-    }
-    let mut index = 0;
-    objects.retain(|_| {
-        index += 1;
-        !dropped[index - 1]
-    });
+    (floors, wall_runs(&walls, &cuts))
 }
 
 /// Exterior walls grow outward only, which leaves a square missing at each outside corner; this fills it.
-fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Object> {
+fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Rect> {
     let outline = &room.outline;
     let count = outline.len();
     let area: f32 = (0..count).map(|i| outline[i].perp_dot(outline[(i + 1) % count])).sum();
@@ -220,15 +191,7 @@ fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Object> {
         }
         let extra = EXTERIOR_WALL_THICKNESS - WALL_THICKNESS;
         let center = corner + (first + second) * (EXTERIOR_WALL_THICKNESS * 0.5);
-        let diagonal = first + second;
-        blocks.push(Object {
-            exterior: vec3(diagonal.x, -diagonal.y, 0.0).normalize(),
-            ..solid(
-                point(room, center.extend(0.0), origin) + Vec3::Z * WALL_HEIGHT * 0.5,
-                vec3(extra, extra, WALL_HEIGHT),
-                Material::Paint,
-            )
-        });
+        blocks.push(Rect::from_center_size(world(room.position + center, origin), Vec2::splat(extra)));
     }
     blocks
 }
@@ -285,57 +248,80 @@ fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
 
 #[cfg(test)]
 mod tests {
-    use crate::render::geometry::layout::*;
+    use super::*;
+    use crate::{
+        home,
+        render::style::{FURNITURE, Mark},
+    };
+    use isthmus_2d::{Quad, Rect, Sdf as _, Shape};
+    use std::slice::from_ref;
 
     #[test]
-    fn outside_corners_are_filled_but_shared_walls_and_inside_corners_are_not() {
-        // The blocks are the only objects that are exactly a wall's extra thickness square.
-        let blocks = |rooms: &[Room]| {
-            let extra = EXTERIOR_WALL_THICKNESS - WALL_THICKNESS;
-            compile(rooms)
-                .iter()
-                .filter(|object| (object.size - vec3(extra, extra, WALL_HEIGHT)).abs().max_element() < 1.0e-5)
-                .count()
-        };
-        let square = |x: f32| Room::new(vec2(x, 0.0), Vec2::splat(4.0), Material::Floorboards);
-        assert_eq!(blocks(&[square(0.0)]), 4);
-        // An L has five outside corners and one inside corner, which has nothing outside it to fill.
-        let mut l_shape = square(0.0);
-        l_shape.outline =
-            [(-2.0, -2.0), (2.0, -2.0), (2.0, 0.0), (0.0, 0.0), (0.0, 2.0), (-2.0, 2.0)].map(Vec2::from).to_vec();
-        assert_eq!(blocks(&[l_shape]), 5);
-        // Rooms side by side share a wall, so only their four outer corners are exposed.
-        assert_eq!(blocks(&[square(-2.0), square(2.0)]), 4);
+    fn plant_clearance_keeps_both_faces_of_a_corner() {
+        let walls = [
+            solid(vec2(-0.25, 0.0).extend(0.0), vec2(0.10, 1.0).extend(WALL_HEIGHT), Material::Paint),
+            solid(vec2(0.0, 0.43).extend(0.0), vec2(1.0, 0.10).extend(WALL_HEIGHT), Material::Paint),
+        ];
+        let clearance = plant_clearance(Vec2::ZERO, 0.35, &walls);
+        assert!((clearance.x - 0.20).abs() < 0.0001);
+        assert!((clearance.w - 0.38).abs() < 0.0001);
+        assert_eq!([clearance.y, clearance.z], [f32::MAX; 2]);
     }
 
     #[test]
-    fn trim_covers_return_corners_in_every_orientation() {
-        for turn in 0..4 {
-            let rotate = |mut point: Vec2| {
-                for _ in 0..turn {
-                    point = vec2(-point.y, point.x);
-                }
-                point
-            };
-            let outline: Vec<_> = [(-2.0, -2.0), (2.0, -2.0), (2.0, 0.0), (0.0, 0.0), (0.0, 2.0), (-2.0, 2.0)]
-                .map(|point| rotate(Vec2::from(point)))
-                .into_iter()
-                .collect();
-            let mut room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards);
-            room.outline = outline;
-            let objects = compile(&[room]);
-            for (material, depth, height, z) in
-                [(Material::Paint, 0.016, 0.10, 0.072), (Material::Wood, 0.022, 0.022, 0.011)]
-            {
-                let corner = rotate(Vec2::splat(-WALL_THICKNESS * 0.5 - depth * 0.5));
-                let point = vec3(corner.x, -corner.y, z);
-                assert!(
-                    objects.iter().any(|object| object.material == material
-                        && (object.size.z - height).abs() < 1e-6
-                        && (point - object.pos).abs().cmple(object.size * 0.5).all()),
-                    "trim leaves a gap at return corner, rotation {turn}"
-                );
-            }
-        }
+    fn walls_have_open_doorways_and_windows_and_filled_exterior_corners() {
+        let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards)
+            .window(vec2(0.0, -2.0), 0.0)
+            .door(vec2(-2.0, 0.0), 90.0);
+        let (_, walls) = compile(&[room], Vec2::ZERO);
+        let blocked = |point| {
+            walls.iter().any(|wall| {
+                Shape::rectangle(Quad::new(wall.pos.truncate(), wall.size.truncate(), Vec2::X)).contains(point)
+            })
+        };
+        assert!(!blocked(vec2(0.0, 2.13)));
+        assert!(!blocked(vec2(-2.13, 0.0)));
+        assert!(blocked(vec2(1.0, 2.13)));
+        assert!(blocked(vec2(-2.13, 2.13)));
+    }
+
+    #[test]
+    fn the_window_sill_matches_the_wall_and_the_pane_sits_on_it() {
+        let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Paint).window(vec2(0.0, -2.0), 0.0);
+        let (_, walls) = compile(from_ref(&room), Vec2::ZERO);
+        let [sill, pane] = Mark::new(place(&room, room.furniture[0], Vec2::ZERO), FURNITURE).window();
+        let wall = walls.iter().find(|wall| wall.pos.x > 0.7 && wall.pos.y > 2.0 && wall.size.x > 1.0).unwrap();
+        let bounds = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
+        let sill_bounds = Rect::from(sill.quad);
+        let pane_bounds = Rect::from(pane.quad);
+
+        assert!((sill_bounds.min.y - bounds.min.y).abs() < 0.001);
+        assert!((sill_bounds.max.y - bounds.max.y).abs() < 0.001);
+        assert!(pane_bounds.min.y > sill_bounds.min.y && pane_bounds.max.y < sill_bounds.max.y);
+        assert!((pane.base - sill.top).abs() < f32::EPSILON && pane.top > pane.base);
+        assert!(!sill.blocks_light() && !pane.blocks_light());
+    }
+
+    #[test]
+    fn kitchen_walls_clear_the_fridge_footprint() {
+        let rooms = home::rooms();
+        let origin = origin(&rooms);
+        let fridge = rooms
+            .iter()
+            .find_map(|room| {
+                room.furniture.iter().find(|item| item.kind == Kind::Fridge).map(|&item| place(room, item, origin))
+            })
+            .expect("kitchen fridge");
+        let footprint = Rect::from(Quad::new(
+            fridge.pos.truncate(),
+            fridge.size.truncate(),
+            vec2(fridge.rotation.y, fridge.rotation.x),
+        ))
+        .expanded(-0.01);
+        let (_, walls) = compile(&rooms, origin);
+        assert!(walls.iter().all(|wall| {
+            let bounds = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
+            !footprint.min.max(bounds.min).cmplt(footprint.max.min(bounds.max)).all()
+        }));
     }
 }

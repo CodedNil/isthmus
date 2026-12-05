@@ -1,14 +1,12 @@
-//! Furniture that slides between its authored pose and a second one, such as a chair pulled up to a desk.
+//! Sliding furniture and doors that swing around their hinges.
 use crate::{
     home::{Motion, Object, Trigger},
     presence::Presence,
+    render::style::{FURNITURE, Mark},
 };
 use core::f32::consts::{PI, TAU};
 use isthmus::glam::{Vec2, Vec3, vec2, vec3};
 use std::sync::Arc;
-
-/// The most objects that can move at once, since the shaders find them through a fixed set of slots.
-pub const MOVERS: usize = 4;
 
 /// What a moving object's trigger can look at.
 pub struct Inputs<'presence> {
@@ -33,6 +31,13 @@ pub struct Mover {
     trigger: Trigger,
     delay: f32,
     duration: f32,
+    hinge: Option<Hinge>,
+}
+
+struct Hinge {
+    pivot: Vec2,
+    half_width: f32,
+    height: f32,
 }
 
 impl Mover {
@@ -47,14 +52,55 @@ impl Mover {
             trigger: Arc::clone(&motion.trigger),
             delay: motion.delay,
             duration: motion.duration,
+            hinge: None,
         }
     }
 
-    pub const fn index(&self) -> u32 {
-        self.index as u32
+    pub fn door(index: usize, object: Object, direction: f32) -> Self {
+        let axis = vec2(object.rotation.y, object.rotation.x);
+        let half_width = object.size.x * 0.5;
+        let pivot = object.pos.truncate() - axis * half_width;
+        let angle = axis.to_angle();
+        let open = angle + direction * 23.0f32.to_radians();
+        let position = (pivot + Vec2::from_angle(open) * half_width).extend(object.pos.z);
+        Self {
+            entity_id: "door",
+            index,
+            rest: (object.pos, angle),
+            moved: (position, open),
+            trigger: Arc::new(|_| false),
+            delay: 0.0,
+            duration: 0.29,
+            hinge: Some(Hinge { pivot, half_width, height: Mark::new(object, FURNITURE).top }),
+        }
+    }
+
+    pub const fn hinged(&self) -> bool {
+        self.hinge.is_some()
+    }
+
+    pub fn pointer_distance(&self, object: &Object, ground: Vec2, sweep: Vec2) -> Option<f32> {
+        let hinge = self.hinge.as_ref()?;
+        let point = ground - sweep * hinge.height;
+        let distance = |center: Vec2, axis: Vec2| {
+            let offset = point - center;
+            let along = offset.dot(axis).clamp(-hinge.half_width, hinge.half_width);
+            (offset - axis * along).length()
+        };
+        let closed = distance(self.rest.0.truncate(), Vec2::from_angle(self.rest.1));
+        let current = distance(object.pos.truncate(), vec2(object.rotation.y, object.rotation.x));
+        Some(closed.min(current))
+    }
+
+    pub const fn index(&self) -> usize {
+        self.index
     }
 
     /// Where the object ends up, on the floor plan.
+    pub fn reach(&self) -> f32 {
+        self.rest.0.truncate().distance(self.moved.0.truncate())
+    }
+
     pub fn destination(&self) -> Vec2 {
         self.moved.0.truncate()
     }
@@ -82,7 +128,11 @@ impl Mover {
         // The shortest way round, so nothing spins the long way.
         let turn = (self.moved.1 - self.rest.1 + PI).rem_euclid(TAU) - PI;
         let (sin, cos) = (self.rest.1 + turn * eased).sin_cos();
-        let (pos, rotation) = (self.rest.0.lerp(self.moved.0, eased), vec2(sin, cos));
+        let pos = self.hinge.as_ref().map_or_else(
+            || self.rest.0.lerp(self.moved.0, eased),
+            |hinge| (hinge.pivot + vec2(cos, sin) * hinge.half_width).extend(self.rest.0.z),
+        );
+        let rotation = vec2(sin, cos);
         let object = &mut objects[self.index];
         let changed = object.pos != pos || object.rotation != rotation;
         (object.pos, object.rotation) = (pos, rotation);
@@ -94,9 +144,9 @@ impl Mover {
 mod tests {
     use crate::{
         home::{Kind, Material, Room},
-        render::{geometry::acceleration::Scene, light::sun::SunSettings},
+        render::{Scene, light::sun::SunSettings},
     };
-    use isthmus::glam::{Vec2, Vec3, vec2, vec3};
+    use isthmus::glam::{Vec2, vec2, vec3};
 
     fn scene() -> Scene {
         let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Paint)
@@ -108,7 +158,7 @@ mod tests {
     #[test]
     fn objects_slide_to_their_moved_pose_by_name_and_back() {
         let mut scene = scene();
-        let chair = scene.movers()[0].index() as usize;
+        let chair = scene.movers()[0].index();
         let rest = scene.objects[chair];
         assert!(!scene.set_motion("missing", 1.0));
         assert!(scene.set_motion("chair", 1.0));
@@ -125,17 +175,12 @@ mod tests {
     }
 
     #[test]
-    fn turns_take_the_short_way_and_moving_objects_are_found_by_the_shaders() {
+    fn turns_take_the_short_way() {
         let mut scene = scene();
-        let chair = scene.movers()[0].index() as usize;
+        let chair = scene.movers()[0].index();
         // 170° to -170° is a 20° turn through 180°, not 340° back through zero.
         scene.set_motion("chair", 0.5);
         let angle = scene.objects[chair].rotation.x.atan2(scene.objects[chair].rotation.y).to_degrees();
         assert!(angle.abs() > 175.0, "halfway is {angle}°");
-        assert!(scene.objects[chair].is_dynamic());
-        assert_eq!(scene.dynamic_objects().x, chair as u32);
-        assert_eq!(scene.dynamic_objects().y, u32::MAX);
-        assert!(scene.objects[chair].extent().cmpgt(scene.objects[chair].local_extent()).all());
-        let _ = Vec3::ZERO;
     }
 }

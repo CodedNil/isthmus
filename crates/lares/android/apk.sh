@@ -7,12 +7,9 @@ cd "$root"
 tools=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
 build=$ANDROID_HOME/build-tools/35.0.0
 
-# The APK ships the baked lighting, so phones never bake; bake it here if it is missing or stale.
-cargo run --release -p lares -- --bake
-
 staging=target/apk
 rm -rf "$staging"
-mkdir -p "$staging/assets"
+mkdir -p "$staging"
 for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     target=${pair%%:*}
     abi=${pair##*:}
@@ -24,11 +21,10 @@ for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     mkdir -p "$staging/lib/$abi"
     cp "target/$target/release/liblares.so" "$staging/lib/$abi/"
 done
-cp crates/lares/assets/baked/lighting.bin "$staging/assets/"
 "$build/aapt2" link -o "$staging/base.apk" --manifest crates/lares/android/AndroidManifest.xml \
     -I "$ANDROID_HOME/platforms/android-35/android.jar"
-# Native code is stored uncompressed and page aligned so it loads in place; the lighting is compressed.
-(cd "$staging" && zip -q -0 base.apk lib/*/liblares.so && zip -q -9 base.apk assets/lighting.bin)
+# Native code is stored uncompressed and page aligned so it loads in place.
+(cd "$staging" && zip -q -0 base.apk lib/*/liblares.so)
 "$build/zipalign" -f -P 16 4 "$staging/base.apk" "$staging/aligned.apk"
 
 keystore=${LARES_KEYSTORE:-$HOME/.android/lares-debug.keystore}

@@ -9,12 +9,10 @@ use ndk::native_window::NativeWindow;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use std::{
     ffi::CString,
-    fs,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Write},
     time::{Duration, Instant},
 };
-use tracing::{error, info};
+use tracing::error;
 
 /// The activity's window, with the display handle Vulkan's Android surface expects.
 #[derive(Clone)]
@@ -65,29 +63,10 @@ impl Drop for Logcat {
     }
 }
 
-/// Copies the baked lighting out of the APK into app storage, where it can be read in one go, unless it is there.
-fn unpack_lighting(app: &AndroidApp, directory: &Path) -> io::Result<()> {
-    let target = directory.join("lighting.bin");
-    let Some(mut asset) = app.asset_manager().open(c"lighting.bin") else {
-        info!("no baked lighting in the APK; it will be baked on the phone");
-        return Ok(());
-    };
-    if fs::metadata(&target).is_ok_and(|metadata| metadata.len() == asset.length() as u64) {
-        return Ok(());
-    }
-    let started = Instant::now();
-    let mut bytes = Vec::with_capacity(asset.length());
-    asset.read_to_end(&mut bytes)?;
-    fs::create_dir_all(directory)?;
-    fs::write(&target, &bytes)?;
-    info!("unpacked {} MB of baked lighting in {:?}", bytes.len() / 1_000_000, started.elapsed());
-    Ok(())
-}
-
 /// Touch state: one finger pans, two pinch to zoom.
 #[derive(Default)]
 struct Touch {
-    /// The distance between two fingers when pinching.
+    /// The distance between two fingers during a pinch.
     spread: Option<f32>,
 }
 
@@ -107,14 +86,15 @@ impl Touch {
             MotionAction::PointerDown => {
                 app.pointer_released();
                 if motion.pointer_count() >= 2 {
-                    self.spread = Some(point(0).distance(point(1)));
+                    self.spread = Some(point(1).distance(point(0)));
                 }
             }
             MotionAction::Move => {
                 if motion.pointer_count() >= 2 {
-                    let spread = point(0).distance(point(1));
+                    let spread = point(1).distance(point(0));
                     if let Some(previous) = self.spread.replace(spread)
                         && spread > 1.0
+                        && previous > 1.0
                     {
                         // Spreading the fingers brings the camera closer, in proportion.
                         app.scrolled((previous / spread).ln() / 0.12);
@@ -139,20 +119,22 @@ impl Touch {
             }
             _ => {}
         }
+        app.pointer_left();
     }
 }
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     // The process outlives its activity, so a recreated activity finds logging already set up.
-    let _ = tracing_subscriber::fmt().with_target(false).with_ansi(false).with_writer(Logcat::default).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_target(false)
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(Logcat::default)
+        .try_init();
     if let Some(directory) = app.internal_data_path() {
-        if let Err(error) = unpack_lighting(&app, &directory) {
-            error!(%error, "could not unpack baked lighting");
-        }
         // SAFETY: no other thread is running yet to read the environment concurrently.
         unsafe {
-            std::env::set_var("LARES_BAKED", &directory);
             std::env::set_var("ISTHMUS_PIPELINE_CACHE", directory.join("pipelines.bin"));
         }
     }

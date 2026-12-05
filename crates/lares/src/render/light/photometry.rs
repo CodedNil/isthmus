@@ -4,17 +4,6 @@ use core::f32::consts::TAU;
 use isthmus::glam::{Vec3, vec3};
 
 pub const UNITS: f32 = 100.0;
-/// IKEA TRÅDFRI GU10 colour/white spectrum: 345 lm, 40° FWHM, 2700 K.
-/// <https://www.ikea.com/kw/en/p/tradfri-led-bulb-gu10-345-lumen-wireless-dimmable-colour-and-white-spectrum-70547474/>
-pub const GU10_LUMENS: f32 = 345.0;
-/// A cos^11 and cos^12 mix at half intensity at 20°, as a polynomial to avoid a GPU exp.
-pub const GU10_BEAM_MIX: f32 = 0.147_253_86;
-pub const GU10_PEAK_CANDELA: f32 = GU10_LUMENS / (TAU * ((1.0 - GU10_BEAM_MIX) / 12.0 + GU10_BEAM_MIX / 13.0));
-/// Light range: no extra attenuation inside 7 m, fading over the last metre.
-pub const LIGHT_RANGE: f32 = 8.0;
-/// Fixed indoor camera exposure; exposure is separate from source brightness.
-pub const EXPOSURE: f32 = UNITS / (1.2 * 64.0); // EV100 = 6
-
 /// Linear sRGB from CIE xy, normalized to luminance Y=1 so lumens survive a white-point change.
 pub fn xy_rgb(x: f32, y: f32) -> Vec3 {
     let xyz = vec3(x / y, 1.0, (1.0 - x - y) / y);

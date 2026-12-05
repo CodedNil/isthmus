@@ -2,24 +2,12 @@
 
 Write GPU graphics in Rust, alongside the application that drives them.
 
-The renderer requires Vulkan 1.4 with `VK_EXT_descriptor_heap` and non-uniform sampled-image indexing. Cantus, Lares, and Paries run on Linux Wayland.
-
 Project code is licensed under the [GNU GPL v3 or later](LICENSE).
 
 - **Inline shaders.** A shader is one method chain where you draw: say which variables it needs, give it a shape, and paint it. The closures capture ordinary local variables, and the ones you list are sent to the GPU.
 - **Composable 2D graphics.** `isthmus_2d` provides shapes, smooth unions, cutouts, outlines and scalable text. Custom distance functions work with the same antialiasing and painting tools.
 - **Shared Rust.** Reuse types and helpers across CPU and GPU code, with checked data interfaces.
 - **Rendering beyond a window.** Draw to images, combine multiple passes, and share a renderer across surfaces.
-
-## GPU pass timings
-
-Launch with `ISTHMUS_GPU_TIMINGS=1 lares` or `ISTHMUS_GPU_TIMINGS=1 cantus`. The log shows median and p95 GPU time per named pass every 120 timed frames, with a sample count for each pass. Skipped passes contribute no samples. Timings cover the pass and its image transitions. CPU recording and presentation are outside those intervals.
-
-Use `render.surface("pass name", …)` to label each pass. The pass targets either a window or an offscreen image and can contain several named shader draws. Isthmus reads timestamps after its existing frame fences signal.
-
-Launch Cantus with `ISTHMUS_GPU_TIMINGS=shaders cantus` to include individual shader timings. If a shader runs in several draw groups in one pass, its sample is the sum of those groups for that frame. Fine-grained timestamps can affect GPU scheduling.
-
-Set `ISTHMUS_GPU_LABELS=1` to use the same pass and shader names in GPU captures when Vulkan debug labels are available.
 
 ## An image with a moving, wavy border
 
