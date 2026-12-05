@@ -2,6 +2,7 @@
   lib,
   pkgs,
   rust,
+  wildLinkerFlags,
 }:
 let
   rustPlatform = pkgs.makeRustPlatform {
@@ -41,6 +42,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = with pkgs; [
     makeWrapper
     pkg-config
+    spirv-tools
   ];
   buildInputs = with pkgs; [
     aws-lc
@@ -50,7 +52,7 @@ rustPlatform.buildRustPackage {
   nativeCheckInputs = [ pkgs.cacert ];
 
   # Keep compiler source paths from pulling the toolchain into the runtime closure.
-  RUSTFLAGS = [ "--remap-path-prefix=${rust}=/rustc" ];
+  RUSTFLAGS = wildLinkerFlags ++ [ "--remap-path-prefix=${rust}=/rustc" ];
 
   postFixup = ''
     patchelf --add-rpath "${lib.makeLibraryPath [ pkgs.vulkan-loader ]}" "$out/bin/$pname"

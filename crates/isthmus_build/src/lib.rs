@@ -66,6 +66,8 @@ fn compile(shader_crate: &Path, cache: &Path) -> Result<BTreeMap<String, PathBuf
     let mut builder = SpirvBuilder::new(shader_crate, "spirv-unknown-vulkan1.4")
         .deny_warnings(true)
         .multimodule(true)
+        // Rust-GPU can emit temporary logical pointers that spirv-opt removes.
+        .relax_logical_pointer(true)
         .capability(Capability::ShaderNonUniform)
         .capability(Capability::SampledImageArrayNonUniformIndexing)
         .capability(Capability::RuntimeDescriptorArray)

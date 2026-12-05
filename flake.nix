@@ -30,7 +30,11 @@ rec {
           "llvm-tools"
         ];
       };
-      cantus = pkgs.callPackage ./crates/cantus/package.nix { inherit rust; };
+      wildLinkerFlags = [
+        "-Clinker-features=-lld"
+        "-Clink-arg=-B${pkgs.wild}/bin"
+      ];
+      cantus = pkgs.callPackage ./crates/cantus/package.nix { inherit rust wildLinkerFlags; };
       # Lares for Android: the same nightly with the Android standard library, and an SDK with the NDK.
       androidRust = rust.override {
         targets = [
@@ -67,12 +71,12 @@ rec {
         default = pkgs.mkShell {
           name = "isthmus";
           inputsFrom = [ cantus ];
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = builtins.concatStringsSep " " wildLinkerFlags;
           packages = with pkgs; [
             rust
             just
             nixfmt
             pipewire
-            spirv-tools
             wireplumber
           ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
@@ -87,7 +91,6 @@ rec {
             pkgs.just
             pkgs.jdk17_headless
             pkgs.zip
-            pkgs.spirv-tools
           ];
           ANDROID_HOME = "${android.androidsdk}/libexec/android-sdk";
           ANDROID_NDK_HOME = "${android.androidsdk}/libexec/android-sdk/ndk/27.2.12479018";
