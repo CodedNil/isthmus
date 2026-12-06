@@ -2,9 +2,9 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{BinDays, EnergyReadings, Heater, Particulates, Purifier, Snapshot, outdoor::Forecast},
+    net::{BinDays, EnergyReadings, Heater, Particulates, Purifier, SensorReading, Snapshot, outdoor::Forecast},
     render::{
-        Perspective, Sun, SunSettings,
+        Perspective, Sun, SunSettings, history,
         light::photometry,
         style::{FURNITURE, Mark},
     },
@@ -38,6 +38,9 @@ pub struct Scene {
     purifier_levels: [Option<f32>; 2],
     purifier_auto: [bool; 2],
     pub(crate) particulates: [Particulates; 2],
+    pub(crate) air_monitor: Option<usize>,
+    pub(crate) bedroom_air: [SensorReading; 4],
+    pub(crate) bedroom_air_curves: [Vec<Vec2>; 4],
     pub(crate) bin_days: BinDays,
     pub(crate) power_meter: Option<(Vec2, usize)>,
     pub energy: EnergyReadings,
@@ -146,6 +149,7 @@ impl Scene {
             });
         let entrance = objects.iter().find(|item| item.kind == Kind::EntryDoor).map(|item| item.pos.truncate());
         let heater = objects.iter().position(|item| item.kind == Kind::DeskHeater);
+        let air_monitor = objects.iter().position(|item| item.kind == Kind::AirMonitor);
         let purifiers =
             [Kind::PurifierTable, Kind::StandingPurifier].map(|kind| objects.iter().position(|item| item.kind == kind));
         let power_meter = rooms.iter().find(|room| room.power_meter).and_then(|room| {
@@ -163,6 +167,9 @@ impl Scene {
             purifier_levels: [None; 2],
             purifier_auto: [false; 2],
             particulates: Default::default(),
+            air_monitor,
+            bedroom_air: Default::default(),
+            bedroom_air_curves: Default::default(),
             bin_days: BinDays::default(),
             floors,
             walls,
@@ -298,6 +305,15 @@ impl Scene {
             reading.replace_filter = next.replace_filter;
             if reading.history != next.history {
                 reading.history.clone_from(&next.history);
+            }
+        }
+        for ((reading, curve), next) in
+            self.bedroom_air.iter_mut().zip(&mut self.bedroom_air_curves).zip(&snapshot.bedroom_air)
+        {
+            reading.current = next.current;
+            if reading.history != next.history {
+                reading.history.clone_from(&next.history);
+                *curve = history::curve(next.history.as_deref().unwrap_or_default());
             }
         }
         self.bin_days = snapshot.bin_days;

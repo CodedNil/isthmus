@@ -71,6 +71,7 @@ impl Mark {
             Kind::PurifierTable => (vec3(0.40, 0.33, 0.27), round, true),
             Kind::StandingPurifier => (vec3(0.96, 0.96, 0.93), 0.034, true),
             Kind::TowerFan => (vec3(0.91, 0.91, 0.87), round, true),
+            Kind::AirMonitor => (vec3(0.96, 0.95, 0.90), 0.010, true),
             Kind::PresenceSensor => (vec3(0.96, 0.96, 0.94), 0.025, true),
             Kind::Dresser | Kind::Nightstand => (vec3(0.22, 0.19, 0.17), edge, kind == Kind::Dresser),
             Kind::ShoeStorage => (vec3(0.27, 0.31, 0.35), edge, false),
@@ -466,6 +467,14 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let bevel = 1.0 - coverage(distance + 0.014, pixel);
             let edge_light = p.normalize_or_zero().dot(vec2(-0.49, -0.87));
             color *= 1.0 + bevel * (edge_light * 0.25 - 0.13);
+        }
+        Kind::AirMonitor => {
+            let rim = inset(p, Vec2::ZERO, q.size * 0.84, 0.008, pixel);
+            let grille = inset(p, vec2(0.0, -0.008), q.size * vec2(0.68, 0.40), 0.004, pixel);
+            let slots = band(((p.x / 0.006 + 0.5).fract_gl() - 0.5) * 0.006, 0.0008, pixel);
+            let window = inset(p, Vec2::Y * 0.017, q.size * vec2(0.52, 0.17), 0.003, pixel);
+            color = color.lerp(mark.color * 1.12, rim).lerp(vec3(0.26, 0.28, 0.26), grille * slots);
+            color = color.lerp(vec3(0.17, 0.22, 0.21), window);
         }
         Kind::Bed => color *= woven(p, pixel, 0.0072),
         Kind::BedPillow => {

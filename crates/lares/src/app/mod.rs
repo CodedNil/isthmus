@@ -2,7 +2,7 @@ use crate::{
     app::camera::Camera,
     net::{Command, LevelAction, LevelCommand, Purifier},
     presence::Presence,
-    render::{Globals, LightDimmer, PowerGraph, Scene, air_quality, heater, weather::WeatherCondition},
+    render::{Globals, LightDimmer, PowerGraph, Scene, air_quality, heater, monitor, weather::WeatherCondition},
 };
 use isthmus::glam::Vec2;
 use std::{
@@ -83,6 +83,7 @@ pub struct App {
     power_probe: f32,
     power_pinned: bool,
     air_quality: air_quality::Hover,
+    monitor: monitor::Overlay,
     room_glow_revision: u64,
     light_press: Option<LightPress>,
     closing_dimmer: Option<LightSlider>,
@@ -108,6 +109,7 @@ impl App {
             power_probe: -1.0,
             power_pinned: false,
             air_quality: air_quality::Hover::default(),
+            monitor: monitor::Overlay::default(),
             room_glow_revision: 0,
             light_press: None,
             closing_dimmer: None,
@@ -163,6 +165,10 @@ impl App {
     pub(crate) fn advance_hover(&mut self, dt: f32, viewport: Vec2) {
         let active = self.hovering && !self.is_dragging();
         let camera = self.camera.perspective(viewport);
+        let dt = dt.clamp(0.0, 0.1);
+        let pointer = (active && !self.power_pinned).then_some(self.pointer);
+        let over_monitor = self.monitor.advance(&self.scene, camera, viewport, pointer, dt);
+        let active = active && !over_monitor;
         let graph = if active { self.power_graph(viewport) } else { None };
         let inside_panel = graph.as_ref().is_some_and(|graph| graph.panel.expanded(5.0).contains(self.pointer));
         let power_room = self.scene.power_meter.map(|(_, room)| room);
@@ -173,7 +179,6 @@ impl App {
         } else {
             None
         };
-        let dt = dt.clamp(0.0, 0.1);
         let mut glow_changed = false;
         for (index, room) in self.scene.room_regions.iter_mut().enumerate() {
             let step = if hovered == Some(index) { dt / 0.43 } else { -dt / 0.52 };
@@ -261,11 +266,24 @@ impl App {
 
     #[cfg(not(target_os = "android"))]
     pub(crate) fn hovering_control(&self) -> bool {
-        self.hovering && self.dragging.is_none() && (self.over_heater_button() || self.control_at_pointer().is_some())
+        self.hovering
+            && self.dragging.is_none()
+            && (self.over_heater_button()
+                || self.control_at_pointer().is_some()
+                || self.monitor.interactive(
+                    &self.scene,
+                    self.camera.perspective(self.viewport),
+                    self.viewport,
+                    self.pointer,
+                ))
     }
 
     fn begin_press(&mut self, now: Instant) {
         if self.is_dragging() {
+            return;
+        }
+        if self.monitor.press(&self.scene, self.camera.perspective(self.viewport), self.viewport, self.pointer) {
+            self.power_pinned = false;
             return;
         }
         self.heater_press = self.over_heater_button();
@@ -439,6 +457,7 @@ impl App {
             power_hover: self.power_hover,
             power_probe: self.power_probe,
             air_quality: self.air_quality,
+            monitor: self.monitor,
             weather: WeatherCondition::default(),
             weather_time: 0.0,
             airflow: self.scene.airflow(),

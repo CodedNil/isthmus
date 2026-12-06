@@ -1,7 +1,7 @@
 //! Publish Home Assistant snapshots and relay client commands.
 use super::{
-    Command, LevelAction, LevelCommand, Light, POWER_BUCKETS, ParticleSample, Purifier, Snapshot, Update, access_token,
-    radar, secret,
+    AirMetric, Command, HistorySample, LevelAction, LevelCommand, Light, POWER_BUCKETS, Purifier, Snapshot, Update,
+    access_token, radar, secret,
     tracks::Track,
     websocket::{Message, Socket, Writer, invalid},
 };
@@ -22,8 +22,16 @@ const POWER_ENTITY: &str = "sensor.smart_meter_electricity_power";
 const HEATER_SWITCH: &str = "switch.desk_heater_switch_2";
 const HEATER_METER: &str = "sensor.desk_heater_power_2";
 const HEATER_CYCLE: Duration = Duration::from_millis(500);
-const POWER_WINDOW: i64 = 24 * 60 * 60;
-const HISTORY_ENTITIES: [&str; 3] = [POWER_ENTITY, Purifier::Lounge.pm_entity(), Purifier::Bedroom.pm_entity()];
+const HISTORY_WINDOW: i64 = 24 * 60 * 60;
+const HISTORY_ENTITIES: [&str; 7] = [
+    POWER_ENTITY,
+    Purifier::Lounge.pm_entity(),
+    Purifier::Bedroom.pm_entity(),
+    AirMetric::Particles.entity(),
+    AirMetric::Temperature.entity(),
+    AirMetric::Humidity.entity(),
+    AirMetric::Voc.entity(),
+];
 
 struct Config {
     url: String,
@@ -307,10 +315,17 @@ async fn follow(
                 if message["type"] == "result" && message["id"] == history.0 {
                     let rows = &message["result"];
                     let samples = power_buckets(&rows[POWER_ENTITY], history.1);
-                    let particles = Purifier::ALL.map(|fan| particle_samples(&rows[fan.pm_entity()], history.1));
+                    let particles =
+                        Purifier::ALL.map(|fan| history_samples(&rows[fan.pm_entity()], history.1, pm_reading));
+                    let bedroom = AirMetric::ALL.map(|metric| {
+                        history_samples(&rows[metric.entity()], history.1, |value| air_reading(metric, value))
+                    });
                     latest.send_modify(|state| {
                         state.power_history = Some(samples);
                         for (reading, history) in state.particulates.iter_mut().zip(particles) {
+                            reading.history = Some(history);
+                        }
+                        for (reading, history) in state.bedroom_air.iter_mut().zip(bedroom) {
                             reading.history = Some(history);
                         }
                     });
@@ -333,7 +348,7 @@ async fn follow(
 
 async fn request_history(writer: &mut Writer, id: u64) -> io::Result<i64> {
     let end = Timestamp::now().as_second();
-    let start = end - POWER_WINDOW;
+    let start = end - HISTORY_WINDOW;
     let timestamp = Timestamp::from_second(start).map_err(io::Error::other)?;
     let end = Timestamp::from_second(end).map_err(io::Error::other)?;
     let request = json!({
@@ -345,16 +360,16 @@ async fn request_history(writer: &mut Writer, id: u64) -> io::Result<i64> {
     Ok(start)
 }
 
-fn particle_samples(rows: &Value, start: i64) -> Vec<ParticleSample> {
+fn history_samples(rows: &Value, start: i64, parse: impl Fn(Option<&str>) -> Option<f32>) -> Vec<HistorySample> {
     let mut samples: Vec<_> = rows
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
             let timestamp = row["lu"].as_f64().or_else(|| row["lc"].as_f64())?;
-            Some(ParticleSample {
-                time: ((timestamp - start as f64) / POWER_WINDOW as f64).clamp(0.0, 1.0) as f32,
-                value: pm_reading(row["s"].as_str()),
+            Some(HistorySample {
+                time: ((timestamp - start as f64) / HISTORY_WINDOW as f64).clamp(0.0, 1.0) as f32,
+                value: parse(row["s"].as_str()),
             })
         })
         .collect();
@@ -366,9 +381,22 @@ fn pm_reading(value: Option<&str>) -> Option<f32> {
     value.and_then(|value| value.parse().ok()).filter(|value| (0.0..5500.0).contains(value))
 }
 
+fn air_reading(metric: AirMetric, value: Option<&str>) -> Option<f32> {
+    if matches!(metric, AirMetric::Particles) {
+        return pm_reading(value);
+    }
+    let value: f32 = value?.parse().ok()?;
+    let valid = match metric {
+        AirMetric::Humidity => (0.0..=100.0).contains(&value),
+        AirMetric::Voc => value.is_finite() && value >= 0.0,
+        AirMetric::Temperature | AirMetric::Particles => value.is_finite(),
+    };
+    valid.then_some(value)
+}
+
 fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
     let Some(rows) = rows.as_array() else { return Vec::new() };
-    let step = POWER_WINDOW as f64 / POWER_BUCKETS as f64;
+    let step = HISTORY_WINDOW as f64 / POWER_BUCKETS as f64;
     let start = start as f64;
     let mut bins = [(0.0, 0.0); POWER_BUCKETS];
     let mut rows = rows
@@ -376,12 +404,12 @@ fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
         .filter_map(|row| {
             let timestamp = row["lu"].as_f64().or_else(|| row["lc"].as_f64())?;
             let watts = row["s"].as_str()?.parse::<f64>().ok().filter(|watts| watts.is_finite());
-            Some(((timestamp - start).clamp(0.0, POWER_WINDOW as f64), watts))
+            Some(((timestamp - start).clamp(0.0, HISTORY_WINDOW as f64), watts))
         })
         .peekable();
     while let Some((from, watts)) = rows.next() {
         let Some(watts) = watts else { continue };
-        let to = rows.peek().map_or(POWER_WINDOW as f64, |next| next.0);
+        let to = rows.peek().map_or(HISTORY_WINDOW as f64, |next| next.0);
         let first = (from / step) as usize;
         let last = ((to / step).ceil() as usize).min(POWER_BUCKETS);
         for (index, (sum, covered)) in bins.iter_mut().enumerate().take(last).skip(first) {
@@ -528,6 +556,10 @@ fn apply_state(snapshot: &mut Snapshot, entity: &str, state: &Value, heater_sinc
             return mem::replace(&mut reading.replace_filter, next) != next;
         }
     }
+    if let Some(metric) = AirMetric::ALL.into_iter().find(|metric| metric.entity() == entity) {
+        let next = air_reading(metric, value);
+        return mem::replace(&mut snapshot.bedroom_air[metric as usize].current, next) != next;
+    }
     let bin = match entity {
         "sensor.recycling_bin_days" => Some(&mut snapshot.bin_days.blue),
         "sensor.black_bin_days" => Some(&mut snapshot.bin_days.black),
@@ -634,6 +666,8 @@ mod tests {
                         {"entity_id": "light.kitchen", "state": "off", "attributes": {"friendly_name": "Kitchen"}},
                         {"entity_id": Purifier::Lounge.entity(), "state": "on", "attributes": {"percentage": 60, "preset_mode": "auto"}},
                         {"entity_id": Purifier::Lounge.pm_entity(), "state": "0"},
+                        {"entity_id": AirMetric::Temperature.entity(), "state": "20"},
+                        {"entity_id": AirMetric::Voc.entity(), "state": "82"},
                         {"entity_id": Purifier::Lounge.filter_entity(), "state": "on"},
                         {"entity_id": Purifier::Bedroom.entity(), "state": "off", "attributes": {"percentage": 20}},
                         {"entity_id": "sensor.smart_meter_electricity_power", "state": "389"},
@@ -658,7 +692,9 @@ mod tests {
                         {"s": "120", "lu": start}, {"s": "300", "lu": start + 300},
                         {"s": "unavailable", "lu": start + 600}
                     ], (Purifier::Lounge.pm_entity()): [
-                        {"s": "0", "lu": start}, {"s": "unavailable", "lu": start + POWER_WINDOW / 2}
+                        {"s": "0", "lu": start}, {"s": "unavailable", "lu": start + HISTORY_WINDOW / 2}
+                    ], (AirMetric::Temperature.entity()): [
+                        {"s": "20", "lu": start}, {"s": "21", "lu": start + HISTORY_WINDOW / 2}
                     ]}),
                 )
                 .await;
@@ -772,9 +808,13 @@ mod tests {
             assert!(initial.purifier_auto[0]);
             assert_eq!(initial.particulates[0].current, Some(0.0));
             assert!(initial.particulates[0].replace_filter);
+            let temperature = &initial.bedroom_air[AirMetric::Temperature as usize];
+            assert_eq!(temperature.current, Some(20.0));
+            assert_eq!(temperature.history.as_ref().unwrap()[1].value, Some(21.0));
+            assert_eq!(initial.bedroom_air[AirMetric::Voc as usize].current, Some(82.0));
             assert_eq!(initial.particulates[0].history.as_deref(), Some([
-                ParticleSample { time: 0.0, value: Some(0.0) },
-                ParticleSample { time: 0.5, value: None },
+                HistorySample { time: 0.0, value: Some(0.0) },
+                HistorySample { time: 0.5, value: None },
             ].as_slice()));
             let history = initial.power_history.unwrap();
             assert_eq!(history.len(), POWER_BUCKETS);

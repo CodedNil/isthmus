@@ -6,7 +6,8 @@ use crate::{
     home,
     net::{client, outdoor},
     render::{
-        LightDimmer, Renderer, Scene, SunSettings, View, air_quality, airflow, sun::utc_now, weather::WeatherCondition,
+        LightDimmer, Renderer, Scene, SunSettings, View, air_quality, airflow, monitor, sun::utc_now,
+        weather::WeatherCondition,
     },
 };
 use isthmus::{
@@ -30,6 +31,7 @@ struct FrameStamp {
     dimmer: LightDimmer,
     power_hover: (f32, f32),
     air_quality: air_quality::Hover,
+    monitor: monitor::Overlay,
     room_glow_revision: u64,
     weather: WeatherCondition,
     airflow: Vec3,
@@ -166,6 +168,7 @@ impl Runtime {
             dimmer: globals.dimmer,
             power_hover: (globals.power_hover, globals.power_probe),
             air_quality: globals.air_quality,
+            monitor: globals.monitor,
             room_glow_revision: self.app.room_glow_revision,
             weather: globals.weather,
             airflow: globals.airflow,

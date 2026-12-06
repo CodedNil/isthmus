@@ -111,6 +111,7 @@ pub enum Kind {
     PresenceSensor,
     ExteriorWall,
     WallFace,
+    AirMonitor,
 }
 
 /// 2700 K Planckian white, linear sRGB normalized to photometric Y=1.
@@ -558,8 +559,9 @@ fn bedroom() -> Room {
         .furniture_material(Kind::Wardrobe, (1.225, 1.45, 0.0), (1.35, 0.6, WALL_HEIGHT), 0.0, Material::Maple)
         .furniture(Kind::Dresser, (-1.69, 0.08, 0.0), (1.54, 0.48, 0.8), -90.0)
         .furniture(Kind::Radiator, (0.0, -1.7, 0.0), (1.4, 0.1, 0.6), 0.0)
-        .furniture(Kind::DresserPlant, (-1.64, 0.42, 0.80), (0.30, 0.30, 0.36), 0.0)
+        .furniture(Kind::DresserPlant, (-1.64, 0.60, 0.80), (0.30, 0.30, 0.36), 0.0)
         .furniture(Kind::DresserSucculent, (-1.64, -0.35, 0.80), (0.23, 0.23, 0.29), 0.0)
+        .furniture_material(Kind::AirMonitor, (-1.55, 0.36, 0.80), (0.075, 0.056, 0.080), 90.0, Material::Paint)
         .furniture_material(Kind::StandingPurifier, (-1.67, 0.035, 0.80), (0.19, 0.46, 0.53), 0.0, Material::Paint)
         .furniture_material(Kind::Blossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0, Material::Ceramic)
         .furniture(Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)

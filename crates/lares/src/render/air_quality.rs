@@ -1,5 +1,5 @@
 //! Hover history for the STARKVIND particle sensors.
-use super::{Frame, Globals, Perspective, PowerGraph, Scene, draw_text, fit_line, style};
+use super::{Frame, Globals, Perspective, PowerGraph, Scene, draw_text, fit_line, history};
 use crate::net::Purifier;
 use isthmus::prelude::*;
 use isthmus_2d::Rect;
@@ -57,54 +57,6 @@ impl Hover {
     }
 }
 
-fn sample_end(samples: &[Vec2], time: f32) -> usize {
-    let (mut start, mut end) = (0, samples.len());
-    while start < end {
-        let middle = start + (end - start) / 2;
-        if samples[middle].x <= time {
-            start = middle + 1;
-        } else {
-            end = middle;
-        }
-    }
-    start
-}
-
-fn smooth_samples(samples: &[Vec2]) -> Vec<Vec2> {
-    const HALF_WINDOW: f32 = 20.0 / 1440.0;
-    const INTERVAL: f32 = 5.0 / 1440.0;
-    let mut curve = Vec::new();
-    let mut samples = samples;
-    while !samples.is_empty() {
-        let count = samples.iter().position(|sample| sample.y < 0.0).unwrap_or(samples.len());
-        let (run, rest) = samples.split_at(count);
-        if let Some(first) = run.first() {
-            let end = rest.first().map_or(1.0, |gap| gap.x);
-            let steps = ((end - first.x) / INTERVAL).ceil() as u32;
-            for step in 0..=steps {
-                let time = if step == steps { end } else { first.x + step as f32 * INTERVAL };
-                let from = (time - HALF_WINDOW).max(first.x);
-                let to = (time + HALF_WINDOW).min(end);
-                let start = sample_end(run, from).saturating_sub(1);
-                let mut area = 0.0;
-                for (index, sample) in run.iter().enumerate().skip(start) {
-                    if sample.x >= to {
-                        break;
-                    }
-                    let next = run.get(index + 1).map_or(end, |next| next.x);
-                    area += sample.y * (next.min(to) - sample.x.max(from));
-                }
-                let value = if to > from { area / (to - from) } else { run[start].y };
-                curve.push(vec2(time, value));
-            }
-        }
-        let Some((gap, remaining)) = rest.split_first() else { break };
-        curve.push(*gap);
-        samples = remaining;
-    }
-    curve
-}
-
 fn reading_text(value: f32) -> String {
     format!("{value:.0} µg/m³")
 }
@@ -151,44 +103,12 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
         .fold(15.0f32, f32::max);
     let ceiling: f32 = (common_max / 5.0).ceil() * 5.0;
     let history = reading.history.as_deref().unwrap_or_default();
-    let samples: Vec<_> = history.iter().map(|sample| vec2(sample.time, sample.value.unwrap_or(-1.0))).collect();
-    let curve = smooth_samples(&samples);
-    let curve: &[Vec2] = &curve;
-    let chart: Rect = graph.plot;
-    let probe: f32 = hover.probe;
-    frame.shader("particle history curve").with((curve, chart, ceiling, opacity, probe)).bounds(chart).paint(
-        |_, surface| {
-            let uv = chart.uv(surface.pixel);
-            let size = chart.size();
-            let time = uv.x;
-            let split = sample_end(curve, time);
-            let value = if split > 0 { curve[split - 1].y } else { -1.0 };
-            let (value, slope) = if value >= 0.0 && split < curve.len() && curve[split].y >= 0.0 {
-                let next = curve[split];
-                let from = curve[split - 1].x;
-                let change = (next.y - value) / (next.x - from);
-                (value + (time - from) * change, change * 0.92 * size.y / (ceiling * size.x))
-            } else {
-                (value, 0.0)
-            };
-            let grid_y = ((uv.y - 0.04) * 2.17).round().clamp(0.0, 2.0) / 2.17 + 0.04;
-            let grid = style::coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.22;
-            let cursor =
-                if probe >= 0.0 { style::coverage((time - probe).abs() * size.x - 0.55, 1.0) * 0.60 } else { 0.0 };
-            let y = 0.96 - value / ceiling * 0.92;
-            let distance = (uv.y - y).abs() * size.y / (1.0 + slope * slope).sqrt();
-            let line = if value >= 0.0 { style::coverage(distance - 0.75, 1.0) } else { 0.0 };
-            let fill = if value >= 0.0 { style::coverage((y - uv.y) * size.y, 1.0) * (1.0 - uv.y) * 0.40 } else { 0.0 };
-            vec3(0.48, 0.87, 0.94).extend(grid.max(cursor).max(line).max(fill) * opacity)
-        },
-    );
+    let curve = history::curve(history);
+    history::draw(frame, &curve, graph.plot, vec2(0.0, ceiling), vec3(0.48, 0.87, 0.94), opacity, hover.probe);
 
-    let inspected = (probe >= 0.0).then(|| {
-        let last = sample_end(&samples, probe);
-        let value = if last > 0 { samples[last - 1].y } else { -1.0 };
-        let minutes = ((1.0 - probe) * 1440.0).round() as u32;
-        let value = if value < 0.0 { "No reading".into() } else { reading_text(value) };
-        format!("{value} · {}h {:02}m ago", minutes / 60, minutes % 60)
+    let inspected = (hover.probe >= 0.0).then(|| {
+        let value = history::reading_at(history, hover.probe).map_or_else(|| "No reading".into(), reading_text);
+        format!("{value} · {}", history::time_label(hover.probe))
     });
     let count = history.iter().filter(|sample| sample.value.is_some()).count();
     let caption = inspected.as_deref().unwrap_or_else(|| match count {
@@ -224,16 +144,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
 mod tests {
     use super::*;
     use crate::{home, render::SunSettings};
-
-    #[test]
-    fn smooth_trace() {
-        let samples = [vec2(0.0, 4.0), vec2(0.25, 14.0), vec2(0.255, 4.0), vec2(0.5, -1.0), vec2(0.75, 12.0)];
-        let curve = smooth_samples(&samples);
-        let peak = curve[sample_end(&curve, 0.25) - 1].y;
-        assert!((4.0..8.0).contains(&peak));
-        assert!(curve[sample_end(&curve, 0.6) - 1].y < 0.0);
-        assert!((curve[sample_end(&curve, 0.75) - 1].y - 12.0).abs() < 0.001);
-    }
 
     #[test]
     fn chart_hover() {

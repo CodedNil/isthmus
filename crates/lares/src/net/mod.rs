@@ -36,6 +36,7 @@ pub struct Snapshot {
     pub purifiers: [Option<f32>; 2],
     pub purifier_auto: [bool; 2],
     pub particulates: [Particulates; 2],
+    pub bedroom_air: [SensorReading; 4],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_history: Option<Vec<Option<f32>>>,
 }
@@ -44,13 +45,41 @@ pub struct Snapshot {
 pub struct Particulates {
     pub current: Option<f32>,
     pub replace_filter: bool,
-    pub history: Option<Vec<ParticleSample>>,
+    pub history: Option<Vec<HistorySample>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ParticleSample {
+pub struct HistorySample {
     pub time: f32,
     pub value: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct SensorReading {
+    pub current: Option<f32>,
+    pub history: Option<Vec<HistorySample>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AirMetric {
+    Particles,
+    Temperature,
+    Humidity,
+    Voc,
+}
+
+impl AirMetric {
+    pub(crate) const ALL: [Self; 4] = [Self::Particles, Self::Temperature, Self::Humidity, Self::Voc];
+
+    #[cfg(feature = "server")]
+    pub(crate) const fn entity(self) -> &'static str {
+        match self {
+            Self::Particles => "sensor.vindstyrka_air_sensor_bedroom_pm2_5",
+            Self::Temperature => "sensor.vindstyrka_air_sensor_bedroom_temperature",
+            Self::Humidity => "sensor.vindstyrka_air_sensor_bedroom_humidity",
+            Self::Voc => "sensor.vindstyrka_air_sensor_bedroom_voc_index",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

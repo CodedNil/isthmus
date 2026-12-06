@@ -1,7 +1,7 @@
-use super::{Frame, Globals, Perspective, Scene, draw_text, fit_line, style};
+use super::{Frame, Globals, Perspective, Scene, draw_text, fit_line, history, style};
 use crate::net::{EnergyReadings, POWER_BUCKETS};
 use isthmus::prelude::*;
-use isthmus_2d::{Line, Quad, Rect, Shape, Text};
+use isthmus_2d::{Line, Rect, Text};
 use std::array;
 
 pub(super) const POWER_MISSING: f32 = f32::MIN;
@@ -35,17 +35,7 @@ impl PowerGraph {
     }
 
     pub(super) fn draw_panel(&self, frame: &mut Frame<'_>, opacity: f32) {
-        let panel_size = self.panel.size();
-        let panel: Quad = Quad::new(self.panel.center(), panel_size, Vec2::X);
-        let corner: f32 = (panel_size.y * 0.045).clamp(2.5, 17.0);
-        frame
-            .shader("power graph panel")
-            .with((panel, opacity, corner))
-            .shape(|_| Shape::rounded_rect(panel, corner))
-            .paint(|_, surface| {
-                let local = panel.local(surface.pixel) / panel.size;
-                vec3(0.067, 0.092, 0.098).lerp(vec3(0.112, 0.148, 0.143), 0.5 - local.y).extend(opacity * 0.97)
-            });
+        history::panel(frame, self.panel, opacity);
     }
 
     pub fn time_at(&self, point: Vec2) -> f32 {

@@ -5,6 +5,7 @@ use super::{
     heater,
     illumination::{self, Blocker, Floor, Map, Source},
     light::photometry,
+    monitor,
     plants::is_plant,
     power::{self, POWER_MISSING, PowerTrace},
     projection::{self, Surface},
@@ -636,6 +637,7 @@ impl View {
                 power::draw(&mut frame, scene, globals, size, &self.power_samples, self.power_range);
                 forecast::draw(&mut frame, globals, scene, size);
                 air_quality::draw(&mut frame, scene, globals, size);
+                monitor::draw(&mut frame, scene, globals, size);
                 if dimmer.active() {
                     let margin = dimmer.radius * 3.2 + 32.0;
                     let bounds = Rect::new(

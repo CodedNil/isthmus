@@ -27,7 +27,9 @@ mod fixtures;
 mod forecast;
 mod granite;
 pub(crate) mod heater;
+mod history;
 mod illumination;
+pub(crate) mod monitor;
 mod perspective;
 mod plan;
 mod plants;
@@ -79,6 +81,7 @@ pub struct Globals {
     pub(crate) power_hover: f32,
     pub(crate) power_probe: f32,
     pub(crate) air_quality: air_quality::Hover,
+    pub(crate) monitor: monitor::Overlay,
     pub(crate) weather: WeatherCondition,
     pub(crate) weather_time: f32,
     pub(crate) airflow: Vec3,
