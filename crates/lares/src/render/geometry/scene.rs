@@ -2,7 +2,7 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{EnergyReadings, Snapshot},
+    net::{EnergyReadings, Snapshot, outdoor::Forecast},
     render::{
         Perspective, Sun, SunSettings,
         light::photometry,
@@ -10,6 +10,8 @@ use crate::{
     },
 };
 use isthmus::glam::{FloatExt as _, Vec2, Vec3};
+use isthmus_2d::Rect;
+use std::sync::Arc;
 
 struct ControlledLight {
     entity: &'static str,
@@ -21,14 +23,19 @@ struct ControlledLight {
 }
 
 pub struct Scene {
+    pub(crate) room_regions: Vec<RoomRegion>,
+    pub(crate) room_glows: Vec<f32>,
     pub(crate) floors: Vec<Object>,
     pub(crate) walls: Vec<Object>,
     pub(crate) wall_faces: Vec<Object>,
     pub(crate) opening_walls: Vec<Object>,
     pub(crate) objects: Vec<Object>,
     pub(crate) bounds: (Vec2, Vec2),
+    pub(crate) entrance: Option<Vec2>,
+    pub(crate) forecast: Option<Arc<Forecast>>,
     pub(crate) power_meter: Option<Vec2>,
     pub energy: EnergyReadings,
+    pub(crate) power_history: Option<Vec<Option<f32>>>,
     light_entities: Vec<ControlledLight>,
     movers: Vec<Mover>,
     pub(crate) lighting_revision: u64,
@@ -38,9 +45,46 @@ pub struct Scene {
     clock: f64,
 }
 
+pub struct RoomRegion {
+    pub outline: Vec<Vec2>,
+    pub bounds: Rect,
+}
+
+impl RoomRegion {
+    pub fn rounded_outline(&self) -> impl Iterator<Item = Vec2> + '_ {
+        let count = self.outline.len();
+        self.outline.iter().enumerate().flat_map(move |(index, &corner)| {
+            let before = self.outline[(index + count - 1) % count] - corner;
+            let after = self.outline[(index + 1) % count] - corner;
+            let trim = 0.195f32.min(before.length().min(after.length()) * 0.35);
+            let start = corner + before.normalize_or_zero() * trim;
+            let end = corner + after.normalize_or_zero() * trim;
+            (0..=5).map(move |step| {
+                let t = step as f32 / 5.0;
+                start.lerp(corner, t).lerp(corner.lerp(end, t), t)
+            })
+        })
+    }
+}
+
 impl Scene {
     pub fn new_at(rooms: &[Room], unix_seconds: f64, sun_settings: SunSettings) -> Self {
         let origin = layout::origin(rooms);
+        let room_regions: Vec<_> = rooms
+            .iter()
+            .filter(|room| !room.outline.is_empty())
+            .map(|room| {
+                let outline: Vec<_> =
+                    room.outline.iter().map(|&point| layout::world(room.position + point, origin)).collect();
+                let bounds = outline
+                    .iter()
+                    .copied()
+                    .fold(Rect::new(Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |bounds, point| {
+                        Rect::new(bounds.min.min(point), bounds.max.max(point))
+                    });
+                RoomRegion { outline, bounds }
+            })
+            .collect();
         let (floors, walls, wall_faces) = layout::compile(rooms, origin);
         let opening_walls = rooms
             .iter()
@@ -88,8 +132,13 @@ impl Scene {
                 let (p, r) = (item.pos.truncate(), item.size.truncate() * 0.5);
                 (a.min(p - r), b.max(p + r))
             });
+        let entrance = objects.iter().find(|item| item.kind == Kind::EntryDoor).map(|item| item.pos.truncate());
         Self {
+            room_glows: vec![0.0; room_regions.len()],
+            room_regions,
             bounds: if floors.is_empty() { (-Vec2::ONE, Vec2::ONE) } else { bounds },
+            entrance,
+            forecast: None,
             floors,
             walls,
             wall_faces,
@@ -97,6 +146,7 @@ impl Scene {
             objects,
             power_meter: rooms.iter().find(|room| room.power_meter).map(|room| layout::world(room.position, origin)),
             energy: EnergyReadings::default(),
+            power_history: None,
             movers,
             light_entities,
             lighting_revision: 0,
@@ -105,6 +155,10 @@ impl Scene {
             sun_settings,
             clock: unix_seconds,
         }
+    }
+
+    pub(crate) fn room_at(&self, point: Vec2) -> Option<usize> {
+        self.room_regions.iter().position(|room| layout::contains_outline(&room.outline, point))
     }
 
     pub fn movers(&self) -> &[Mover] {
@@ -177,6 +231,7 @@ impl Scene {
 
     pub(crate) fn sync_home(&mut self, snapshot: &Snapshot) {
         self.energy = snapshot.energy;
+        self.power_history.clone_from(&snapshot.power_history);
         let mut changed = false;
         for control in &mut self.light_entities {
             let light = snapshot.light(control.entity);

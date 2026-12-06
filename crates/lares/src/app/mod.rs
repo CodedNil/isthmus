@@ -2,7 +2,7 @@ use crate::{
     app::camera::Camera,
     net::{LightAction, LightCommand},
     presence::Presence,
-    render::{Globals, LightDimmer, Scene},
+    render::{Globals, LightDimmer, PowerGraph, Scene, weather::WeatherCondition},
 };
 use isthmus::glam::Vec2;
 use std::time::{Duration, Instant};
@@ -68,6 +68,10 @@ pub struct App {
     pointer: Vec2,
     viewport: Vec2,
     hovering: bool,
+    power_hover: f32,
+    power_probe: f32,
+    power_pinned: bool,
+    room_glow_revision: u64,
     light_press: Option<LightPress>,
     closing_dimmer: Option<ClosingDimmer>,
     commands: Vec<LightCommand>,
@@ -87,6 +91,10 @@ impl App {
             pointer: Vec2::ZERO,
             viewport: Vec2::ZERO,
             hovering: false,
+            power_hover: 0.0,
+            power_probe: -1.0,
+            power_pinned: false,
+            room_glow_revision: 0,
             light_press: None,
             closing_dimmer: None,
             commands: Vec::new(),
@@ -128,6 +136,57 @@ impl App {
 
     pub(crate) const fn pointer_left(&mut self) {
         self.hovering = false;
+    }
+
+    pub(crate) fn advance_hover(&mut self, dt: f32, viewport: Vec2) {
+        let active = self.hovering && !self.is_dragging();
+        let camera = self.camera.perspective(viewport);
+        let (ground, ..) = camera.sightline(self.pointer - viewport * 0.5);
+        let graph = self.power_graph(viewport);
+        let inside_panel = graph.as_ref().is_some_and(|graph| graph.panel.expanded(5.0).contains(self.pointer));
+        let hovered = active
+            .then(|| {
+                let point = if inside_panel { self.scene.power_meter.unwrap_or(ground) } else { ground };
+                self.scene.room_at(point)
+            })
+            .flatten();
+        let dt = dt.clamp(0.0, 0.1);
+        let mut glow_changed = false;
+        for (room, glow) in self.scene.room_glows.iter_mut().enumerate() {
+            let next = if hovered == Some(room) { (*glow + dt / 0.43).min(1.0) } else { (*glow - dt / 0.52).max(0.0) };
+            glow_changed |= glow.to_bits() != next.to_bits();
+            *glow = next;
+        }
+        self.room_glow_revision = self.room_glow_revision.wrapping_add(u64::from(glow_changed));
+
+        let power_room = self.scene.power_meter.and_then(|anchor| self.scene.room_at(anchor));
+        let over_meter = self.scene.energy.watts.is_some() && hovered.is_some() && hovered == power_room;
+        let over_readout = self.power_pinned || active && (inside_panel || over_meter);
+        if active && let Some(graph) = graph.filter(|graph| graph.plot.expanded(5.0).contains(self.pointer)) {
+            self.power_probe = graph.time_at(self.pointer);
+        } else if !self.power_pinned {
+            self.power_probe = -1.0;
+        }
+        let target = f32::from(u8::from(over_readout));
+        let step = dt / 0.24;
+        self.power_hover += (target - self.power_hover).clamp(-step, step);
+    }
+
+    fn over_power_room(&self) -> bool {
+        self.scene.energy.watts.is_some()
+            && self.scene.power_meter.is_some_and(|anchor| {
+                let camera = self.camera.perspective(self.viewport);
+                let (point, ..) = camera.sightline(self.pointer - self.viewport * 0.5);
+                let room = self.scene.room_at(point);
+                room.is_some() && room == self.scene.room_at(anchor)
+            })
+    }
+
+    fn power_graph(&self, viewport: Vec2) -> Option<PowerGraph> {
+        let t = self.power_hover;
+        (t > 0.0)
+            .then(|| PowerGraph::new(&self.scene, self.camera.perspective(viewport), viewport, t * t * (3.0 - 2.0 * t)))
+            .flatten()
     }
 
     /// Moves each moving object to its destination while its trigger holds, and back when it stops.
@@ -181,6 +240,17 @@ impl App {
         if self.is_dragging() {
             return;
         }
+        if let Some(graph) = self.power_graph(self.viewport).filter(|graph| graph.panel.contains(self.pointer)) {
+            self.power_pinned = true;
+            self.power_probe = graph.time_at(self.pointer);
+            return;
+        }
+        if self.over_power_room() {
+            self.power_pinned = true;
+            self.power_probe = -1.0;
+            return;
+        }
+        self.power_pinned = false;
         self.light_press = self.light_at_pointer().map(|(fixture, group, dimmable)| LightPress {
             fixture,
             group,
@@ -313,7 +383,15 @@ impl App {
                 momentum: slider.momentum(now),
             }
         });
-        Globals { camera, sun: self.scene.sun, dimmer }
+        Globals {
+            camera,
+            sun: self.scene.sun,
+            dimmer,
+            power_hover: self.power_hover,
+            power_probe: self.power_probe,
+            weather: WeatherCondition::default(),
+            weather_time: 0.0,
+        }
     }
 }
 
@@ -321,10 +399,78 @@ impl App {
 mod tests {
     use crate::{
         app::*,
-        home::{Material, Object, Room},
+        home::{self, Material, Object, Room},
         net::{Light, Snapshot},
         render::SunSettings,
     };
+
+    #[test]
+    fn hovering_the_cupboard_floor_opens_the_power_overlay() {
+        let mut app = App::from_scene(Scene::new_at(&home::rooms(), 0.0, SunSettings::default()));
+        let size = Vec2::new(1100.0, 700.0);
+        let (projected, scale) = app.camera.perspective(size).project(app.scene.power_meter.unwrap());
+        app.scene.energy.watts = Some(389.0);
+        app.pointer_moved(projected + size * 0.5 + Vec2::new(0.52, 0.34) * scale, size);
+        app.advance_hover(0.06, size);
+        let opening = app.globals(size).power_hover;
+        assert!((0.0..1.0).contains(&opening));
+        let meter = app.scene.room_at(app.scene.power_meter.unwrap()).unwrap();
+        assert!(app.scene.room_glows[meter] > 0.0);
+        let plot = app.power_graph(size).unwrap().plot;
+        app.pointer_moved(plot.center(), size);
+        app.advance_hover(0.02, size);
+        assert!((app.globals(size).power_probe - 0.5).abs() < 0.01);
+        app.pointer_moved(projected + size * 0.5 + Vec2::Y * (0.35 * scale), size);
+        app.advance_hover(0.06, size);
+        assert!(app.globals(size).power_hover > opening);
+        app.pointer_left();
+        app.advance_hover(0.1, size);
+        app.advance_hover(0.1, size);
+        assert!(app.globals(size).power_hover <= f32::EPSILON);
+        assert!(app.scene.room_glows[meter] <= f32::EPSILON);
+    }
+
+    #[test]
+    fn the_old_room_keeps_fading_after_the_pointer_enters_another() {
+        let rooms = [
+            Room::new(Vec2::new(-2.0, 0.0), Vec2::splat(2.0), Material::Paint),
+            Room::new(Vec2::new(2.0, 0.0), Vec2::splat(2.0), Material::Paint),
+        ];
+        let mut app = App::from_scene(Scene::new_at(&rooms, 0.0, SunSettings::default()));
+        let size = Vec2::new(1000.0, 600.0);
+        let camera = app.camera.perspective(size);
+        app.pointer_moved(size * 0.5 + camera.project(rooms[0].position).0, size);
+        app.advance_hover(0.1, size);
+        let old_glow = app.scene.room_glows[0];
+        app.pointer_moved(size * 0.5 + camera.project(rooms[1].position).0, size);
+        app.advance_hover(0.05, size);
+        assert!((0.0..old_glow).contains(&app.scene.room_glows[0]));
+        assert!(app.scene.room_glows[1] > 0.0);
+    }
+
+    #[test]
+    fn tapping_the_power_graph_selects_a_time_without_panning() {
+        let mut app = App::from_scene(Scene::new_at(&home::rooms(), 0.0, SunSettings::default()));
+        let size = Vec2::new(1000.0, 600.0);
+        let (offset, scale) = app.camera.perspective(size).project(app.scene.power_meter.unwrap());
+        app.scene.energy.watts = Some(510.0);
+        let readout = size * 0.5 + offset - Vec2::Y * (0.18 * scale);
+        app.pointer_moved(readout, size);
+        app.pointer_left();
+        app.pointer_pressed();
+        app.pointer_released();
+        for _ in 0..3 {
+            app.advance_hover(0.1, size);
+        }
+        let plot = app.power_graph(size).unwrap().plot;
+        app.pointer_moved(plot.min + plot.size() * Vec2::new(0.75, 0.5), size);
+        app.pointer_left();
+        app.pointer_pressed();
+        app.pointer_released();
+        app.advance_hover(0.1, size);
+        assert!(!app.is_dragging());
+        assert!((app.globals(size).power_probe - 0.75).abs() < 0.01);
+    }
 
     fn point_at_bulb(app: &mut App) -> (usize, Vec2) {
         let viewport = Vec2::new(1200.0, 800.0);

@@ -1,6 +1,6 @@
 //! Screen-resolution direct lighting with a world-space cache for diffuse bounce light.
 use super::{
-    Frame, Globals, LightDimmer, Renderer, Scene, Sun, WALL_HEIGHT, dimmer,
+    Frame, Globals, LightDimmer, PowerGraph, Renderer, Scene, Sun, WALL_HEIGHT, dimmer, forecast,
     geometry::{layout, motion::Mover},
     illumination::{self, Blocker, Map, Source},
     light::photometry,
@@ -8,15 +8,25 @@ use super::{
     projection::{self, Surface},
     shadows,
     style::{self, FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, WALL_TOP},
+    weather::{self, WeatherCondition},
 };
 use crate::{
     home::{Kind, Object},
-    net::EnergyReadings,
+    net::{EnergyReadings, POWER_BUCKETS},
     presence::Ghost,
 };
 use isthmus::{RenderError, Resident, SurfaceHandle, prelude::*};
 use isthmus_2d::{Line, Quad, Rect, Sdf as _, Shape, Text, install_fonts};
-use std::{ops::Range, sync::OnceLock};
+use std::{array, ops::Range, sync::OnceLock};
+
+const POWER_MISSING: f32 = f32::MIN;
+
+fn smooth_power(history: &[Option<f32>], index: usize) -> f32 {
+    let Some(center) = history.get(index).copied().flatten() else { return POWER_MISSING };
+    let before = index.checked_sub(1).and_then(|index| history[index]).unwrap_or(center);
+    let after = history.get(index + 1).copied().flatten().unwrap_or(center);
+    center * 0.5 + (before + after) * 0.25
+}
 
 fn object_marks(scene: &Scene, index: usize) -> impl Iterator<Item = Mark> {
     let item = scene.objects[index];
@@ -132,10 +142,17 @@ pub struct View {
     indirect: (SurfaceHandle, Image),
     objects: Vec<(Object, Range<usize>)>,
     rendered_revisions: Option<(u64, u64)>,
+    power_samples: Resident<f32>,
+    room_vertices: Resident<Vec2>,
+    room_ranges: Vec<UVec2>,
 }
 
 impl View {
     pub fn new(gpu: &mut Renderer, scene: &Scene) -> Self {
+        static PLAN_FONT: OnceLock<()> = OnceLock::new();
+        PLAN_FONT.get_or_init(|| {
+            install_fonts([include_bytes!("../../../cantus/assets/NotoSans-Variable.ttf").as_slice()]);
+        });
         let (min, max) = scene.bounds;
         let extent = max - min + 1.8;
         let pixels = (extent / illumination::TEXEL).ceil().as_uvec2();
@@ -188,6 +205,17 @@ impl View {
         let paths = shadows::paths(map, &sources, &walls);
         let transport = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
         let indirect = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
+        let mut room_vertices = Vec::new();
+        let room_ranges = scene
+            .room_regions
+            .iter()
+            .map(|room| {
+                let start = room_vertices.len() as u32;
+                room_vertices.extend(room.rounded_outline());
+                room_vertices.push(room_vertices[start as usize]);
+                UVec2::new(start, room_vertices.len() as u32 - 1)
+            })
+            .collect();
         Self {
             map,
             transport,
@@ -203,6 +231,9 @@ impl View {
             blocker_slots,
             objects,
             rendered_revisions: None,
+            power_samples: gpu.resident(vec![POWER_MISSING; POWER_BUCKETS]),
+            room_vertices: gpu.resident(room_vertices),
+            room_ranges,
         }
     }
 
@@ -244,6 +275,7 @@ impl View {
             self.sources.update(0..sources.len(), |target| target.copy_from_slice(&sources));
         }
         let map: Map = self.map;
+        let house_bounds: Rect = Rect::new(scene.bounds.0, scene.bounds.1);
         let marks: &[Mark] = &self.marks;
         let bins: &[UVec2] = &self.bins;
         let indices: &[u32] = &self.indices;
@@ -253,6 +285,24 @@ impl View {
         let blocker_bins: &[UVec2] = &self.blocker_bins;
         let blocker_indices: &[u32] = &self.blocker_indices;
         let dimmer = globals.dimmer;
+        let power_range = if globals.power_hover > 0.0
+            && let Some(history) = &scene.power_history
+            && history.iter().flatten().next().is_some()
+        {
+            let samples: [f32; POWER_BUCKETS] = array::from_fn(|index| smooth_power(history, index));
+            if self.power_samples.iter().zip(samples).any(|(old, next)| old.to_bits() != next.to_bits()) {
+                self.power_samples.update(0..POWER_BUCKETS, |target| target.copy_from_slice(&samples));
+            }
+            let (low, high) = history
+                .iter()
+                .flatten()
+                .fold((0.0f32, 100.0f32), |(low, high), &watts| (low.min(watts), high.max(watts)));
+            Some(vec2((low / 100.0).floor(), (high / 100.0).ceil()) * 100.0)
+        } else {
+            None
+        };
+        let power_samples: &[f32] = &self.power_samples;
+        let room_vertices: &[Vec2] = &self.room_vertices;
         let result = gpu.render(|render| {
             if dirty {
                 render.surface("Diffuse transport", self.transport.0, map.size, globals, |mut frame: Frame<'_>| {
@@ -303,7 +353,19 @@ impl View {
                 frame
                     .shader("plan color")
                     .blend(Blend::Replace)
-                    .with((map, marks, bins, indices, paths, blockers, sources, light, blocker_bins, blocker_indices))
+                    .with((
+                        map,
+                        marks,
+                        bins,
+                        indices,
+                        paths,
+                        blockers,
+                        sources,
+                        light,
+                        blocker_bins,
+                        blocker_indices,
+                        house_bounds,
+                    ))
                     .bounds(Rect::new(Vec2::ZERO, size))
                     .paint(|frame, surface| {
                         let (point, sweep, pixel) =
@@ -324,24 +386,68 @@ impl View {
                             pixel,
                             frame.globals.sun,
                             frame.globals.dimmer,
+                            frame.globals.weather,
+                            frame.globals.weather_time,
+                            house_bounds,
                         )
                         .extend(1.0)
                     });
+                for (index, (room, &glow)) in scene.room_regions.iter().zip(&scene.room_glows).enumerate() {
+                    if glow <= 0.0 {
+                        continue;
+                    }
+                    let room_range: UVec2 = self.room_ranges[index];
+                    let strength: f32 = glow * glow * (3.0 - 2.0 * glow);
+                    let min = size * 0.5 + globals.camera.project(room.bounds.min).0;
+                    let max = size * 0.5 + globals.camera.project(room.bounds.max).0;
+                    frame
+                        .shader("room hover wash")
+                        .with((room_vertices, room_range, strength))
+                        .bounds(Rect::new(min, max).expanded(7.0))
+                        .paint(|frame, surface| {
+                            let (point, _, pixel) =
+                                frame.globals.camera.sightline(surface.pixel - frame.screen_size * 0.5);
+                            let mut nearest = f32::MAX;
+                            let mut inside = false;
+                            for index in room_range.x..room_range.y {
+                                let start = room_vertices[index as usize];
+                                let end = room_vertices[index as usize + 1];
+                                let edge = Shape::segment(start, end, 0.0).distance_at(point);
+                                nearest = nearest.min(edge);
+                                if (start.y > point.y) != (end.y > point.y) {
+                                    let x = start.x + (point.y - start.y) * (end.x - start.x) / (end.y - start.y);
+                                    inside = inside != (x > point.x);
+                                }
+                            }
+                            let distance = nearest / pixel;
+                            let halo = (1.0 - distance / (3.0 + strength * 6.0)).clamp(0.0, 1.0);
+                            let line = style::coverage(distance - 0.45, 1.0) * 0.10;
+                            let wash = if inside {
+                                let inner = (1.0 - distance / (8.0 + strength * 28.0)).clamp(0.0, 1.0);
+                                0.042 + inner * inner * 0.038
+                            } else {
+                                0.0
+                            };
+                            vec3(0.79, 0.96, 0.90).extend((wash + line + halo * halo * 0.075) * strength)
+                        });
+                }
                 for person in people {
                     let (projected, scale) = globals.camera.project(person.position);
                     if !scale.is_finite() || scale <= 0.0 || !projected.is_finite() {
                         continue;
                     }
                     let center: Vec2 = size * 0.5 + projected;
-                    let radius: f32 = 0.27 * scale;
+                    let footprint: Vec2 = person.profile * (0.54 * scale);
                     let opacity: f32 = person.opacity;
                     let dot_strength: f32 = if person.height_bounds.is_some() { 0.20 } else { 0.94 };
                     frame
                         .shader("plan presence")
-                        .with((center, radius, opacity, dot_strength))
-                        .bounds(Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 4.0)))
+                        .with((center, footprint, opacity, dot_strength))
+                        .bounds(Rect::from_center_size(center, footprint + 4.0))
                         .paint(|_frame, surface| {
-                            let d = Shape::circle(center, radius).distance_at(surface.pixel);
+                            let radius = footprint.min_element() * 0.5;
+                            let d = Shape::rounded_rect(Quad::new(center, footprint, Vec2::X), radius)
+                                .distance_at(surface.pixel);
                             let ring = style::coverage(d.abs() - 1.10, 1.0);
                             let dot = style::coverage(d + radius * 0.67, 1.0);
                             vec3(0.57, 0.96, 0.84).extend(opacity * (ring * 0.79 + dot * dot_strength))
@@ -353,11 +459,12 @@ impl View {
                         let start: Vec2 = size * 0.5 + low;
                         let tip: Vec2 = size * 0.5 + high;
                         let width: f32 = (0.105 * scale).max(2.0);
-                        let bounds =
-                            Rect::new(center.min(start).min(tip), center.max(start).max(tip)).expanded(width + 2.0);
+                        let cap_size: Vec2 = person.profile * (width * 2.0);
+                        let bounds = Rect::new(center.min(start).min(tip), center.max(start).max(tip))
+                            .expanded(cap_size.max_element() * 0.5 + 2.0);
                         frame
                             .shader("presence height")
-                            .with((center, start, tip, width, opacity))
+                            .with((center, start, tip, width, cap_size, opacity))
                             .bounds(bounds)
                             .paint(|_, surface| {
                                 let distance = |a: Vec2, b: Vec2| {
@@ -368,54 +475,170 @@ impl View {
                                 };
                                 let guide = style::coverage(distance(center, start) - width * 0.16, 1.0) * 0.32;
                                 let body = style::coverage(distance(start, tip) - width * 0.44, 1.0) * 0.51;
-                                let cap = style::coverage((surface.pixel - tip).length() - width, 1.0) * 0.86;
+                                let marker = Shape::rounded_rect(
+                                    Quad::new(tip, cap_size, Vec2::X),
+                                    cap_size.min_element() * 0.5,
+                                );
+                                let cap = style::coverage(marker.distance_at(surface.pixel), 1.0) * 0.86;
                                 vec3(0.57, 0.96, 0.84).extend(guide.max(body).max(cap) * opacity)
                             });
                     }
                 }
-                if let Some(anchor) = scene.power_meter
+                if let Some(floor) = PowerGraph::floor_bounds(scene, globals.camera, size)
                     && scene.energy != EnergyReadings::default()
+                    && (!floor.intersection(Rect::new(Vec2::ZERO, size)).is_empty() || globals.power_hover > 0.0)
                 {
-                    let (offset, scale) = globals.camera.project(anchor);
-                    let scale: f32 = scale;
-                    let center: Vec2 = size * 0.5 + offset;
-                    let extent: Vec2 = vec2(0.91, 0.72) * scale;
-                    if extent.x >= 34.0
-                        && !Rect::from_center_size(center, extent).intersection(Rect::new(Vec2::ZERO, size)).is_empty()
-                    {
-                        static POWER_METER_FONT: OnceLock<()> = OnceLock::new();
-                        POWER_METER_FONT.get_or_init(|| {
-                            install_fonts([include_bytes!("../../../cantus/assets/NotoSans-Variable.ttf").as_slice()]);
-                        });
-                        let readings = [
-                            (
-                                scene.energy.watts.map_or_else(|| "— W".into(), |v| format!("{v:.0} W")),
-                                -0.18,
-                                0.23,
-                                700.0,
-                            ),
-                            (
-                                scene.energy.today_kwh.map_or_else(|| "— kWh".into(), |v| format!("{v:.1} kWh")),
-                                0.045,
-                                0.17,
-                                550.0,
-                            ),
-                            (
-                                scene.energy.today_gbp.map_or_else(|| "£—".into(), |v| format!("£{v:.2}")),
-                                0.23,
-                                0.17,
-                                550.0,
-                            ),
-                        ];
-                        for (index, (label, y, font_size, weight)) in readings.into_iter().enumerate() {
-                            let line = Line::new(&label, font_size * scale, weight);
-                            let text: Text = line.at(Vec2::ZERO).centered(center + vec2(0.0, y * scale));
-                            let color: Vec4 =
-                                if index == 0 { vec4(1.0, 0.88, 0.71, 1.0) } else { vec4(0.90, 0.86, 0.80, 1.0) };
+                    let progress = globals.power_hover;
+                    let opacity: f32 = progress * progress * (3.0 - 2.0 * progress);
+                    if opacity < 1.0 && !floor.is_empty() {
+                        let watts = scene.energy.watts.map_or_else(|| "— W".into(), |v| format!("{v:.0} W"));
+                        let usage = scene.energy.today_kwh.map_or_else(|| "— kWh".into(), |v| format!("{v:.1} kWh"));
+                        let cost = scene.energy.today_gbp.map_or_else(|| "£—".into(), |v| format!("£{v:.2}"));
+                        let mut readings = vec![watts];
+                        let available = floor.size() * vec2(0.91, 0.91);
+                        if available.y >= 54.0 {
+                            readings.extend([usage, cost]);
+                        } else if available.y >= 29.0 {
+                            let summary = format!("{usage} · {cost}");
+                            if Line::new(&summary, 9.0, 550.0).text.width <= available.x {
+                                readings.push(summary);
+                            } else {
+                                readings.push(usage);
+                            }
+                        }
+                        let slot = available.y / readings.len() as f32;
+                        let top = floor.center().y - available.y * 0.5;
+                        for (index, label) in readings.into_iter().enumerate() {
+                            let (font_size, weight) =
+                                if index == 0 { (slot * 0.86, 700.0) } else { (slot * 0.73, 550.0) };
+                            let line = Line::new(&label, font_size, weight);
+                            let line = if line.text.width > available.x {
+                                Line::new(&label, font_size * available.x / line.text.width, weight)
+                            } else {
+                                line
+                            };
+                            let center = vec2(floor.center().x, top + (index as f32 + 0.5) * slot);
+                            let text: Text = line.at(Vec2::ZERO).centered(center);
+                            let color: Vec4 = if index == 0 { vec3(1.0, 0.88, 0.71) } else { vec3(0.90, 0.86, 0.80) }
+                                .extend(1.0 - opacity);
                             frame.shader("power meter text").with((text, color)).shape(|_| text).paint(|_, _| color);
                         }
                     }
+                    if opacity > 0.0
+                        && let Some(graph) = PowerGraph::new(scene, globals.camera, size, opacity)
+                    {
+                        let panel_size = graph.panel.size();
+                        let panel: Quad = Quad::new(graph.panel.center(), panel_size, Vec2::X);
+                        let corner: f32 = (panel_size.y * 0.045).clamp(2.5, 17.0);
+                        frame
+                            .shader("power graph panel")
+                            .with((panel, opacity, corner))
+                            .shape(|_| Shape::rounded_rect(panel, corner))
+                            .paint(|_, surface| {
+                                let local = panel.local(surface.pixel) / panel.size;
+                                vec3(0.067, 0.092, 0.098)
+                                    .lerp(vec3(0.112, 0.148, 0.143), 0.5 - local.y)
+                                    .extend(opacity * 0.97)
+                            });
+                        let origin = graph.panel.min;
+                        let pad = panel_size.x * 0.065;
+                        let chart_min: Vec2 = graph.plot.min;
+                        let chart_size: Vec2 = graph.plot.size();
+                        let probe: f32 = globals.power_probe;
+                        if let Some(range) = power_range {
+                            let vertical_range: Vec2 = range;
+                            frame
+                                .shader("power graph trace")
+                                .with((power_samples, chart_min, chart_size, vertical_range, opacity, probe))
+                                .bounds(graph.plot)
+                                .paint(|_, surface| {
+                                    let uv = ((surface.pixel - chart_min) / chart_size).clamp(Vec2::ZERO, Vec2::ONE);
+                                    let grid = ((uv.y * 3.0 + 0.5).fract_gl() - 0.5).abs() * chart_size.y / 3.0;
+                                    let axis = if probe >= 0.0 {
+                                        style::coverage((uv.x - probe).abs() * chart_size.x - 0.55, 1.0) * 0.70
+                                    } else {
+                                        0.0
+                                    };
+                                    let grid = (style::coverage(grid - 0.42, 1.0) * 0.25).max(axis);
+                                    let x = uv.x * (POWER_BUCKETS - 1) as f32;
+                                    let index = (x as usize).min(POWER_BUCKETS - 2);
+                                    let a = power_samples[index];
+                                    let b = power_samples[index + 1];
+                                    if a <= POWER_MISSING || b <= POWER_MISSING {
+                                        return vec4(0.50, 0.65, 0.64, grid * opacity);
+                                    }
+                                    let t = x - index as f32;
+                                    let span = vertical_range.y - vertical_range.x;
+                                    let y = 1.0 - (a.lerp(b, t) - vertical_range.x) / span;
+                                    let distance = (uv.y - y) * chart_size.y;
+                                    let slope =
+                                        (b - a) * chart_size.y * (POWER_BUCKETS - 1) as f32 / (span * chart_size.x);
+                                    let line_distance = distance.abs() / (1.0 + slope * slope).sqrt();
+                                    let reveal = ((opacity - uv.x) * chart_size.x + 0.5).clamp(0.0, 1.0);
+                                    let stroke = style::coverage(line_distance - 1.2, 1.0) * reveal;
+                                    let fill = style::coverage(-distance, 1.0) * (1.0 - uv.y) * 0.52 * reveal;
+                                    vec4(0.49, 0.91, 0.77, grid.max(stroke).max(fill) * opacity)
+                                });
+                        }
+                        let label = match (&scene.power_history, power_range) {
+                            (_, Some(_)) => "24-hour power",
+                            (None, None) => "Loading power history…",
+                            _ => "Power history unavailable",
+                        };
+                        let ceiling = power_range.map_or_else(String::new, |range| format!("{:.0} W", range.y));
+                        let inspected = (probe >= 0.0 && power_range.is_some()).then(|| {
+                            let x = probe * (POWER_BUCKETS - 1) as f32;
+                            let index = (x as usize).min(POWER_BUCKETS - 2);
+                            let (a, b) = (power_samples[index], power_samples[index + 1]);
+                            let watts = (a > POWER_MISSING && b > POWER_MISSING).then(|| a.lerp(b, x - index as f32));
+                            let minutes = ((1.0 - probe) * 24.0 * 60.0).round() as u32;
+                            let time = format!("{} h {:02} m ago", minutes / 60, minutes % 60);
+                            (watts.map_or_else(|| "No reading".into(), |watts| format!("{watts:.0} W")), time)
+                        });
+                        let current = inspected.as_ref().map_or_else(
+                            || scene.energy.watts.map_or_else(String::new, |watts| format!("{watts:.0} W")),
+                            |(watts, _)| watts.clone(),
+                        );
+                        let title_size = (panel_size.y * 0.089).clamp(9.0, 30.0);
+                        let tick_size = (panel_size.y * 0.066).clamp(8.0, 24.0);
+                        let right = panel_size.x - pad;
+                        let title_y = panel_size.y * 0.115;
+                        let footer_y = panel_size.y * 0.927;
+                        let labels = [
+                            (label, origin + vec2(pad, title_y), title_size, 650.0, false),
+                            (current.as_str(), origin + vec2(right, title_y), title_size, 700.0, true),
+                            (ceiling.as_str(), origin + vec2(pad, panel_size.y * 0.225), tick_size, 550.0, false),
+                            (
+                                if inspected.is_some() { "" } else { "−24 h" },
+                                origin + vec2(pad, footer_y),
+                                tick_size,
+                                550.0,
+                                false,
+                            ),
+                            (
+                                inspected.as_ref().map_or("Now", |(_, time)| time),
+                                origin + vec2(right, footer_y),
+                                tick_size,
+                                550.0,
+                                true,
+                            ),
+                        ];
+                        for (label, position, size, weight, right) in labels {
+                            if label.is_empty() {
+                                continue;
+                            }
+                            let line = Line::new(label, size, weight);
+                            if line.text.width > panel_size.x * if size > tick_size { 0.60 } else { 0.85 } {
+                                continue;
+                            }
+                            let text: Text =
+                                if right { line.at(Vec2::ZERO).right(position) } else { line.at(position) };
+                            let color: Vec4 = vec4(0.82, 0.91, 0.87, opacity);
+                            frame.shader("power graph label").with((text, color)).shape(|_| text).paint(|_, _| color);
+                        }
+                    }
                 }
+                forecast::draw(&mut frame, globals, scene, size);
                 if dimmer.active() {
                     let margin = dimmer.marker_radius.max(dimmer.radius * 3.2) + 32.0;
                     let bounds = Rect::new(
@@ -450,13 +673,14 @@ fn shade(
     pixel: f32,
     sun: Sun,
     dimmer: LightDimmer,
+    outside_weather: WeatherCondition,
+    weather_time: f32,
+    house_bounds: Rect,
 ) -> Vec3 {
     let range = map.indices(bins, point);
     let uv = map.uv(point);
     let falloff = ((uv - 0.5) * vec2(1.3, 0.9)).length_squared();
     let grid = ((point + 0.5).fract_gl() - 0.5).abs().min_element();
-    let paper = vec3(0.015, 0.026, 0.031) * (0.55 + 0.45 / (1.0 + falloff))
-        + vec3(0.011, 0.015, 0.014) * style::coverage(grid - 0.0028, pixel) * (1.0 - pixel * 32.0).clamp(0.0, 1.0);
 
     let mut floor = Vec3::ZERO;
     let mut floor_finish = Vec4::ZERO;
@@ -550,8 +774,24 @@ fn shade(
         glass.alpha = 0.0;
     }
 
+    let mut color = if floor.alpha < 1.0 && behind.alpha < 1.0 && foreground.alpha < 1.0 {
+        let shade = 0.55 + 0.45 / (1.0 + falloff);
+        let grid = style::coverage(grid - 0.0028, pixel) * (1.0 - pixel * 32.0).clamp(0.0, 1.0);
+        let distance = (house_bounds.min - point).max(point - house_bounds.max).max(Vec2::ZERO).length();
+        let fade = distance.smoothstep(0.0, 2.0);
+        let sky = weather::scene(
+            weather_time,
+            point - house_bounds.center(),
+            pixel,
+            weather::sky_phase(sun.direction.z),
+            outside_weather,
+            fade,
+        );
+        (vec3(0.012, 0.018, 0.026) + sky * 0.48) * shade + vec3(0.016, 0.021, 0.022) * grid * (1.0 - 0.55 * fade)
+    } else {
+        Vec3::ZERO
+    };
     // Select the gloss sample before compositing. Flat materials only need diffuse lighting.
-    let mut color = paper;
     let front_weight = if foreground.finish.w > 0.0 { foreground.alpha } else { 0.0 };
     let behind_weight = if behind.finish.w > 0.0 { behind.alpha * (1.0 - foreground.alpha) } else { 0.0 };
     let floor_weight =

@@ -2,7 +2,7 @@ use crate::render::Perspective;
 use isthmus::glam::Vec2;
 
 const MIN_DISTANCE: f32 = 1.0;
-const MAX_DISTANCE: f32 = 60.0;
+const MAX_FIT_SCALE: f32 = 1.45;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Camera {
@@ -10,18 +10,25 @@ pub struct Camera {
     /// Vertical span in metres at the plan's native aspect ratio.
     pub distance: f32,
     plan_aspect: f32,
+    max_distance: f32,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { target: Vec2::ZERO, distance: 10.0, plan_aspect: 1.0 }
+        Self { target: Vec2::ZERO, distance: 10.0, plan_aspect: 1.0, max_distance: 10.0 * MAX_FIT_SCALE }
     }
 }
 
 impl Camera {
     pub fn fit((min, max): (Vec2, Vec2)) -> Self {
         let size = (max - min).max(Vec2::ONE);
-        Self { target: (min + max) * 0.5, distance: size.y * 1.27, plan_aspect: size.x / size.y }
+        let distance = size.y * 1.27;
+        Self {
+            target: (min + max) * 0.5,
+            distance,
+            plan_aspect: size.x / size.y,
+            max_distance: distance * MAX_FIT_SCALE,
+        }
     }
 
     pub fn perspective(self, viewport: Vec2) -> Perspective {
@@ -34,7 +41,7 @@ impl Camera {
     }
 
     pub fn zoom(&mut self, amount: f32) {
-        self.distance = (self.distance * (amount * 0.12).exp()).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.distance = (self.distance * (amount * 0.12).exp()).clamp(MIN_DISTANCE, self.max_distance);
     }
 }
 

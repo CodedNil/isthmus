@@ -4,6 +4,8 @@ use isthmus::prelude::*;
 pub use light::sun::{self, Sun, SunSettings};
 pub use perspective::Perspective;
 pub use plan::View;
+pub(crate) use power::PowerGraph;
+use weather::WeatherCondition;
 
 pub(crate) mod geometry {
     pub mod layout;
@@ -19,14 +21,17 @@ pub(crate) mod light {
 mod cloth;
 mod dimmer;
 mod fixtures;
+mod forecast;
 mod granite;
 mod illumination;
 mod perspective;
 mod plan;
 mod plants;
+mod power;
 mod projection;
 mod shadows;
 mod style;
+pub(crate) mod weather;
 mod wood;
 
 pub const WALL_HEIGHT: f32 = 2.4;
@@ -62,6 +67,10 @@ pub struct Globals {
     pub camera: Perspective,
     pub sun: Sun,
     pub(crate) dimmer: LightDimmer,
+    pub(crate) power_hover: f32,
+    pub(crate) power_probe: f32,
+    pub(crate) weather: WeatherCondition,
+    pub(crate) weather_time: f32,
 }
 
 isthmus::program!(Globals);

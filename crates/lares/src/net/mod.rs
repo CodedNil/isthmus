@@ -4,12 +4,16 @@ use std::{collections::BTreeMap, env};
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
+pub(crate) mod outdoor;
 #[cfg(feature = "server")]
 mod radar;
 #[cfg(feature = "server")]
 pub mod server;
 pub(crate) mod tracks;
 mod websocket;
+
+pub(crate) const POWER_BUCKETS: usize = 144;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Light {
@@ -29,6 +33,8 @@ pub struct Snapshot {
     pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub energy: EnergyReadings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_history: Option<Vec<Option<f32>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]

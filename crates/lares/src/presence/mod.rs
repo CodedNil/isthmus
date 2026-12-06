@@ -1,6 +1,6 @@
 //! Live radar tracks mapped into room coordinates.
 use crate::net::tracks::Track;
-use isthmus::glam::Vec2;
+use isthmus::glam::{Vec2, vec2};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -8,6 +8,21 @@ pub struct Ghost {
     pub position: Vec2,
     pub opacity: f32,
     pub height_bounds: Option<Vec2>,
+    /// The display silhouette in map axes. The radar does not supply a heading.
+    pub profile: Vec2,
+}
+
+fn posture_profile(height: Vec2) -> Vec2 {
+    let span = height.y - height.x;
+    if height.y <= 0.62 && span <= 0.48 {
+        vec2(1.85, 0.60)
+    } else if (0.70..=1.36).contains(&height.y) && height.x >= 0.22 && span <= 0.95 {
+        vec2(1.21, 0.84)
+    } else if height.y >= 1.48 && (span >= 0.42 || height.x >= 1.10) {
+        vec2(0.79, 0.99)
+    } else {
+        Vec2::ONE
+    }
 }
 
 /// A tracked person, drawn gliding from where they were drawn toward their latest radar sample.
@@ -25,6 +40,7 @@ struct Detection {
     visible: bool,
     height_bounds: Option<Vec2>,
     target_height: Option<Vec2>,
+    profile: Vec2,
 }
 
 #[derive(Default)]
@@ -86,6 +102,7 @@ impl Presence {
                     visible: true,
                     height_bounds: height,
                     target_height: height,
+                    profile: height.map_or(Vec2::ONE, posture_profile),
                 });
             }
         }
@@ -101,6 +118,7 @@ impl Presence {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         let blend = 1.0 - (-dt / 0.18).exp();
+        let posture_blend = 1.0 - (-dt / 0.38).exp();
         let stale = self.received.is_none_or(|last| last.elapsed().as_secs_f32() > 5.0);
         self.ghosts.clear();
         let mut moving = false;
@@ -125,10 +143,19 @@ impl Presence {
                         moving = true;
                     }
                 }
+                let target_profile = detection.height_bounds.map_or(Vec2::ONE, posture_profile);
+                if detection.profile.distance_squared(target_profile) < 0.0001 {
+                    moving |= detection.profile != target_profile;
+                    detection.profile = target_profile;
+                } else {
+                    detection.profile = detection.profile.lerp(target_profile, posture_blend);
+                    moving = true;
+                }
                 self.ghosts.push(Ghost {
                     position: detection.point,
                     opacity: detection.opacity,
                     height_bounds: detection.height_bounds,
+                    profile: detection.profile,
                 });
             }
         }
@@ -150,6 +177,17 @@ mod tests {
 
     fn room_position(x: f32, y: f32) -> Vec2 {
         Vec2::from_array(tracks::room_position(x, y))
+    }
+
+    #[test]
+    fn the_posture_silhouette_uses_both_return_height_and_span() {
+        let standing = posture_profile(vec2(0.8, 1.75));
+        let sitting = posture_profile(vec2(0.49, 0.75));
+        let lying = posture_profile(vec2(0.12, 0.46));
+        assert!(standing.x < sitting.x && sitting.x < lying.x);
+        assert!(standing.y > sitting.y && sitting.y > lying.y);
+        assert_eq!(posture_profile(vec2(0.03, 0.59)), Vec2::ONE);
+        assert_eq!(posture_profile(vec2(0.03, 1.31)), Vec2::ONE);
     }
 
     #[test]

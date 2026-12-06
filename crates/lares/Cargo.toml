@@ -6,9 +6,9 @@ version = "0.1.0"
 
 [features]
 default = ["server", "client"]
-server = []
+server = ["dep:jiff"]
 client = [
-    "dep:isthmus", "dep:isthmus_2d", "dep:isthmus_build", "dep:bitflags",
+    "dep:isthmus", "dep:isthmus_2d", "dep:isthmus_build", "dep:bitflags", "dep:reqwest", "dep:jiff",
     "dep:calloop", "dep:calloop-wayland-source", "dep:wayland-client", "dep:wayland-protocols",
     "dep:android-activity", "dep:ndk", "dep:ndk-sys", "dep:raw-window-handle",
 ]
@@ -27,10 +27,12 @@ bitflags = { version = "2.13.2", optional = true }
 
 # Async runtime and networking
 tokio = { workspace = true, features = ["io-util"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
 
 # Presence sensor messages
 serde.workspace = true
 serde_json.workspace = true
+jiff = { version = "1.1.0", default-features = false, features = ["std"], optional = true }
 
 # Diagnostics
 tracing.workspace = true

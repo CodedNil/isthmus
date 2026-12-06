@@ -1,6 +1,6 @@
 //! Home Assistant owns device state. Publish light snapshots and relay commands to local clients.
 use super::{
-    Light, LightAction, LightCommand, Packet, Snapshot, radar,
+    Light, LightAction, LightCommand, POWER_BUCKETS, Packet, Snapshot, radar,
     tracks::Track,
     websocket::{Message, Socket, Writer, invalid},
 };
@@ -15,6 +15,8 @@ use tracing::{debug, info, warn};
 
 const HA_URL: &str = "ws://192.168.0.235:5020/api/websocket";
 const TIMEOUT: Duration = Duration::from_secs(10);
+const POWER_ENTITY: &str = "sensor.smart_meter_electricity_power";
+const POWER_WINDOW: i64 = 24 * 60 * 60;
 
 struct Config {
     url: String,
@@ -227,7 +229,11 @@ async fn follow(
     let mut heartbeat = interval(Duration::from_secs(25));
     heartbeat.tick().await;
     let mut awaiting_pong = false;
-    let mut id = 3u64;
+    let mut history_timer = interval(Duration::from_secs(300));
+    history_timer.tick().await;
+    let start = request_power_history(writer, 3).await?;
+    let mut history = (3, start);
+    let mut id = 4u64;
     loop {
         let message = reader.message();
         tokio::pin!(message);
@@ -248,11 +254,20 @@ async fn follow(
                     timeout(TIMEOUT, writer.frame(9, b"lares")).await??;
                     awaiting_pong = true;
                 }
+                _ = history_timer.tick() => {
+                    history = (id, request_power_history(writer, id).await?);
+                    id += 1;
+                }
             }
         };
         match packet {
             Message::Text(text) => {
                 let message: Value = serde_json::from_str(&text)?;
+                if message["type"] == "result" && message["id"] == history.0 {
+                    let samples = power_buckets(&message["result"][POWER_ENTITY], history.1);
+                    latest.send_modify(|state| state.power_history = Some(samples));
+                    continue;
+                }
                 if message["type"] == "result" && message["success"] == false {
                     warn!(id = message["id"].as_u64(), "Home Assistant rejected a light command");
                 }
@@ -266,6 +281,51 @@ async fn follow(
             }
         }
     }
+}
+
+async fn request_power_history(writer: &mut Writer, id: u64) -> io::Result<i64> {
+    let end = jiff::Timestamp::now().as_second();
+    let start = end - POWER_WINDOW;
+    let timestamp = jiff::Timestamp::from_second(start).map_err(io::Error::other)?;
+    let end = jiff::Timestamp::from_second(end).map_err(io::Error::other)?;
+    let request = json!({
+        "id": id, "type": "history/history_during_period", "entity_ids": [POWER_ENTITY],
+        "start_time": timestamp.to_string(), "end_time": end.to_string(),
+        "minimal_response": true, "no_attributes": true, "significant_changes_only": false
+    });
+    timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(&request)?)).await??;
+    Ok(start)
+}
+
+fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
+    let Some(rows) = rows.as_array() else { return Vec::new() };
+    let step = POWER_WINDOW as f64 / POWER_BUCKETS as f64;
+    let start = start as f64;
+    let mut bins = [(0.0, 0.0); POWER_BUCKETS];
+    let mut rows = rows
+        .iter()
+        .filter_map(|row| {
+            let timestamp = row["lu"].as_f64().or_else(|| row["lc"].as_f64())?;
+            let watts = row["s"].as_str()?.parse::<f64>().ok().filter(|watts| watts.is_finite());
+            Some(((timestamp - start).clamp(0.0, POWER_WINDOW as f64), watts))
+        })
+        .peekable();
+    while let Some((from, watts)) = rows.next() {
+        let Some(watts) = watts else { continue };
+        let to = rows.peek().map_or(POWER_WINDOW as f64, |next| next.0);
+        let first = (from / step) as usize;
+        let last = ((to / step).ceil() as usize).min(POWER_BUCKETS);
+        for (index, (sum, covered)) in bins.iter_mut().enumerate().take(last).skip(first) {
+            let edge = index as f64 * step;
+            let duration = to.min(edge + step) - from.max(edge);
+            *sum += watts * duration;
+            *covered += duration;
+        }
+    }
+    if bins.iter().all(|&(_, covered)| covered <= 0.0) {
+        return Vec::new();
+    }
+    bins.into_iter().map(|(sum, covered)| (covered > 0.0).then(|| (sum / covered) as f32)).collect()
 }
 
 fn light_command(state: &Snapshot, id: u64, request: &LightCommand) -> Option<Value> {
@@ -350,7 +410,7 @@ fn apply_state(snapshot: &mut Snapshot, entity: &str, state: &Value) -> bool {
     }
 
     let reading = match entity {
-        "sensor.smart_meter_electricity_power" => &mut snapshot.energy.watts,
+        POWER_ENTITY => &mut snapshot.energy.watts,
         "sensor.smart_meter_electricity_import_today" => &mut snapshot.energy.today_kwh,
         "sensor.smart_meter_electricity_cost_today" => &mut snapshot.energy.today_gbp,
         _ => return false,
@@ -393,13 +453,21 @@ mod tests {
                 .await
                 .unwrap();
 
+                let history = receive(&mut peer).await.unwrap();
+                assert_eq!(history["type"], "history/history_during_period");
+                assert_eq!(history["entity_ids"], json!([POWER_ENTITY]));
+                let start = history["start_time"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap().as_second();
+                send(&mut peer, json!({"id": 3, "type": "result", "success": true, "result": {
+                    (POWER_ENTITY): [{"s": "120", "lu": start}, {"s": "300", "lu": start + 300},
+                                   {"s": "unavailable", "lu": start + 600}]
+                }})).await.unwrap();
                 let command = receive(&mut peer).await.unwrap();
                 assert_eq!(
                     command,
-                    json!({"id": 3, "type": "call_service", "domain": "light", "service": "turn_on",
+                    json!({"id": 4, "type": "call_service", "domain": "light", "service": "turn_on",
                         "target": {"entity_id": "light.kitchen"}, "service_data": {"brightness": 128}})
                 );
-                send(&mut peer, json!({"type": "result", "id": 3, "success": true})).await.unwrap();
+                send(&mut peer, json!({"type": "result", "id": 4, "success": true})).await.unwrap();
                 send(&mut peer, json!({"id": 1, "type": "event", "event": {"data": {
                     "entity_id": "light.kitchen", "new_state": {"state": "on", "attributes": {
                         "supported_color_modes": ["color_temp"], "brightness": null
@@ -439,8 +507,8 @@ mod tests {
                 tracks,
             ));
             let mut client = Socket::connect(&bridge_address.to_string(), "/lights").await.unwrap();
-            let (mut saw_presence, mut connected) = (false, false);
-            while !saw_presence || !connected {
+            let (mut saw_presence, mut connected, mut saw_history) = (false, false, false);
+            while !saw_presence || !connected || !saw_history {
                 let packet = serde_json::from_str::<Packet>(&client.text().await.unwrap()).unwrap();
                 match packet {
                     Packet::Lights(state) if state.connected => {
@@ -448,6 +516,12 @@ mod tests {
                         assert_eq!(state.energy.watts.map(f32::to_bits), Some(389.0f32.to_bits()));
                         assert_eq!(state.energy.today_kwh.map(f32::to_bits), Some(23.2f32.to_bits()));
                         assert_eq!(state.energy.today_gbp.map(f32::to_bits), Some(7.71f32.to_bits()));
+                        if let Some(history) = state.power_history {
+                            assert_eq!(history.len(), POWER_BUCKETS);
+                            assert_eq!(history[0].map(f32::to_bits), Some(210.0f32.to_bits()));
+                            assert!(history[1].is_none());
+                            saw_history = true;
+                        }
                         connected = true;
                     }
                     Packet::Presence { tracks } => {

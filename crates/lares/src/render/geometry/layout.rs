@@ -248,8 +248,17 @@ fn crossings(room: &Room, y: f32) -> impl Iterator<Item = f32> + '_ {
 }
 
 fn contains(room: &Room, point: Vec2) -> bool {
-    let local = point - room.position;
-    crossings(room, local.y).filter(|&x| x > local.x).count() % 2 != 0
+    contains_outline(&room.outline, point - room.position)
+}
+
+pub fn contains_outline(outline: &[Vec2], point: Vec2) -> bool {
+    outline
+        .iter()
+        .zip(outline.iter().cycle().skip(1))
+        .filter(|&(a, b)| (a.y > point.y) != (b.y > point.y) && a.x > point.x)
+        .count()
+        % 2
+        != 0
 }
 
 /// Which side of its room an axis-aligned edge walls, numbered as in `Walls`.

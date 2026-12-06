@@ -4,15 +4,15 @@ use super::{App, camera::Camera};
 use crate::net::Snapshot;
 use crate::{
     home,
-    net::client,
-    render::{LightDimmer, Renderer, Scene, SunSettings, View, sun::utc_now},
+    net::{client, outdoor},
+    render::{LightDimmer, Renderer, Scene, SunSettings, View, sun::utc_now, weather::WeatherCondition},
 };
 use isthmus::{RenderError, SurfaceHandle, Window, glam::Vec2};
 use std::{
     error::Error,
+    sync::Arc,
     time::{Duration, Instant},
 };
-#[cfg(not(target_os = "android"))]
 use tokio::sync::watch;
 
 #[derive(PartialEq)]
@@ -20,6 +20,9 @@ struct FrameStamp {
     camera: Camera,
     scene: (u64, u64),
     dimmer: LightDimmer,
+    power_hover: (f32, f32),
+    room_glow_revision: u64,
+    weather: (WeatherCondition, u64),
     size: [u32; 2],
 }
 
@@ -31,6 +34,8 @@ pub(super) struct Runtime {
     view: View,
     size: [u32; 2],
     connection: client::Connection,
+    weather: watch::Receiver<Option<Arc<outdoor::Forecast>>>,
+    weather_started: Instant,
     /// The camera, scene revisions, dimmer and window size in the last frame.
     last_rendered: Option<FrameStamp>,
     last_frame: Instant,
@@ -52,7 +57,8 @@ impl Runtime {
 
     pub(super) fn new(window: impl Window, size: [u32; 2]) -> Result<Self, Box<dyn Error>> {
         let (mut gpu, surface) = Renderer::new(window, size)?;
-        let app = App::from_scene(Scene::new_at(&home::rooms(), utc_now(), SunSettings::default()));
+        let location = SunSettings::default();
+        let app = App::from_scene(Scene::new_at(&home::rooms(), utc_now(), location));
         let view = View::new(&mut gpu, &app.scene);
         let now = Instant::now();
         Ok(Self {
@@ -63,6 +69,8 @@ impl Runtime {
             view,
             size,
             connection: client::subscribe(),
+            weather: outdoor::subscribe(location),
+            weather_started: now,
             last_rendered: None,
             last_frame: now,
         })
@@ -91,16 +99,37 @@ impl Runtime {
             self.size = size;
         }
         let viewport = Vec2::from_array(size.map(|value| value as f32));
-        let globals = self.app.globals_at(viewport, started);
+        self.app.advance_hover(elapsed, viewport);
+        let mut globals = self.app.globals_at(viewport, started);
+        let weather_updated = self.weather.has_changed().unwrap_or(false);
+        if weather_updated {
+            self.app.scene.forecast.clone_from(&self.weather.borrow_and_update());
+        }
+        globals.weather = self.app.scene.forecast.as_ref().map(|forecast| forecast.current).unwrap_or_default();
+        let weather_animated = globals.weather != WeatherCondition::default();
+        let weather_tick = if weather_animated { (started - self.weather_started).as_millis() as u64 / 42 } else { 0 };
+        globals.weather_time = weather_tick as f32 * 0.042;
         let stamp = FrameStamp {
             camera: self.app.camera,
             scene: (self.app.scene.geometry_revision, self.app.scene.lighting_revision),
             dimmer: globals.dimmer,
+            power_hover: (globals.power_hover, globals.power_probe),
+            room_glow_revision: self.app.room_glow_revision,
+            weather: (globals.weather, weather_tick),
             size,
         };
         // Poll presence triggers and the clock between frames while the scene is idle.
-        if self.last_rendered.as_ref() == Some(&stamp) && !presence_moving && !lights_updated && !lights_fading {
-            self.next_frame = started + Duration::from_millis(100);
+        if self.last_rendered.as_ref() == Some(&stamp)
+            && !presence_moving
+            && !lights_updated
+            && !lights_fading
+            && !weather_updated
+        {
+            self.next_frame = if weather_animated {
+                self.weather_started + Duration::from_millis((weather_tick + 1) * 42)
+            } else {
+                started + Duration::from_millis(100)
+            };
             if let Some(deadline) = self.app.light_deadline() {
                 self.next_frame = self.next_frame.min(deadline);
             }
