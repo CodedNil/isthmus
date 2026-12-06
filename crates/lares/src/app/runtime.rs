@@ -5,16 +5,19 @@ use crate::net::Snapshot;
 use crate::{
     home,
     net::{client, outdoor},
-    render::{LightDimmer, Renderer, Scene, SunSettings, View, airflow, sun::utc_now, weather::WeatherCondition},
+    render::{
+        LightDimmer, Renderer, Scene, SunSettings, View, air_quality, airflow, sun::utc_now, weather::WeatherCondition,
+    },
 };
 use isthmus::{
     RenderError, SurfaceHandle, Window,
-    glam::{Vec2, Vec3},
+    glam::{Vec2, Vec3, Vec3Swizzles as _},
 };
 #[cfg(not(target_os = "android"))]
 use std::{env, fs, path::PathBuf};
 use std::{
     error::Error,
+    f32::consts::TAU,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,6 +29,7 @@ struct FrameStamp {
     scene: (u64, u64),
     dimmer: LightDimmer,
     power_hover: (f32, f32),
+    air_quality: air_quality::Hover,
     room_glow_revision: u64,
     weather: WeatherCondition,
     airflow: Vec3,
@@ -43,6 +47,7 @@ pub(super) struct Runtime {
     weather: watch::Receiver<Option<Arc<outdoor::Forecast>>>,
     animation_started: Instant,
     airflow: Vec3,
+    airflow_phase: Vec2,
     last_rendered: Option<(FrameStamp, u64)>,
     last_frame: Instant,
 }
@@ -97,6 +102,7 @@ impl Runtime {
             weather,
             animation_started: now,
             airflow: Vec3::ZERO,
+            airflow_phase: Vec2::ZERO,
             last_rendered: None,
             last_frame: now,
         })
@@ -112,9 +118,6 @@ impl Runtime {
         let started = Instant::now();
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
-        let air_target = self.app.scene.airflow();
-        let air_step = Vec3::splat(elapsed.min(0.1) / 0.42);
-        self.airflow += (air_target - self.airflow).clamp(-air_step, air_step);
         if self.connection.tracks.has_changed().unwrap_or(false) {
             self.app.presence.ingest(&self.connection.tracks.borrow_and_update());
         }
@@ -123,6 +126,12 @@ impl Runtime {
         if lights_updated {
             self.app.scene.sync_home(&self.connection.lights.borrow_and_update());
         }
+        let air_target = self.app.scene.airflow();
+        let air_step = Vec3::splat(elapsed.min(0.1) / 0.42);
+        self.airflow += (air_target - self.airflow).clamp(-air_step, air_step);
+        let phase_period = TAU * 100.0;
+        self.airflow_phase = Vec2::from_array(self.airflow_phase.to_array().map(|phase| phase % phase_period))
+            + (self.airflow.yz() * 16.0 + 7.0) * elapsed.min(0.1);
         self.send_commands();
         let presence_moving = self.app.presence.advance();
         self.app.advance_light_press(started);
@@ -147,6 +156,7 @@ impl Runtime {
             top_left.cmplt(min).any() || bottom_right.cmpgt(max).any()
         };
         globals.airflow = airflow::visible_levels(&self.app.scene, globals.camera, viewport, self.airflow);
+        globals.airflow_phase = self.airflow_phase;
         let animated = weather_animated || globals.airflow.max_element() > 0.0;
         let animation_tick = if animated { (started - self.animation_started).as_millis() as u64 / 42 } else { 0 };
         globals.weather_time = animation_tick as f32 * 0.042;
@@ -155,6 +165,7 @@ impl Runtime {
             scene: (self.app.scene.geometry_revision, self.app.scene.lighting_revision),
             dimmer: globals.dimmer,
             power_hover: (globals.power_hover, globals.power_probe),
+            air_quality: globals.air_quality,
             room_glow_revision: self.app.room_glow_revision,
             weather: globals.weather,
             airflow: globals.airflow,

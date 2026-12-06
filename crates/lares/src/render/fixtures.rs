@@ -1,5 +1,5 @@
 //! Recessed bowls and the details on kitchen appliance cases.
-use super::style::{Mark, coverage, grain};
+use super::style::{Mark, band, coverage, grain};
 use crate::home::Kind;
 use isthmus::prelude::*;
 use isthmus_2d::{Quad, Sdf as _, Shape};
@@ -10,10 +10,6 @@ fn rounded(p: Vec2, size: Vec2, radius: f32) -> f32 {
 
 fn mask(p: Vec2, size: Vec2, radius: f32, pixel: f32) -> f32 {
     coverage(rounded(p, size, radius), pixel)
-}
-
-fn rim(distance: f32, width: f32, pixel: f32) -> f32 {
-    coverage(distance.abs() - width, pixel)
 }
 
 pub fn purifier_vents(color: Vec3, along: f32, band_height: f32, pixel: f32) -> Vec3 {
@@ -96,12 +92,12 @@ pub fn stainless(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4
     let brushing = grain(p * vec2(1.0, 5.0), 33.0, pixel * 5.0);
     let drainer = mask(p - vec2(-0.237, 0.058), vec2(0.366, 0.27), 0.032, pixel);
     let groove = ((p.y / 0.044 + 0.5).fract_gl() - 0.5) * 0.044;
-    let ridge = rim(groove, 0.005, pixel);
-    let glimmer = rim(groove + 0.007, 0.0024, pixel);
+    let ridge = band(groove, 0.005, pixel);
+    let glimmer = band(groove + 0.007, 0.0024, pixel);
     let mut color = steel
         * (0.89
             + 0.15 * brushing
-            + rim(border + 0.006, 0.002, pixel) * 0.36
+            + band(border + 0.006, 0.002, pixel) * 0.36
             + drainer * (glimmer * 0.31 - ridge * 0.28));
     let mut slope_normal = Vec2::ZERO;
 
@@ -121,14 +117,14 @@ pub fn stainless(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4
 
 pub fn appliance_cap(mark: Mark, p: Vec2, distance: f32, pixel: f32) -> (Vec3, Vec4) {
     let q = mark.quad;
-    let edge = rim(distance + 0.005, 0.002, pixel);
+    let edge = band(distance + 0.005, 0.002, pixel);
     let brushed = grain(p * vec2(1.0, 3.5), 42.0, pixel * 3.5);
     let mut color = mark.color * (0.89 + 0.16 * edge + 0.14 * brushed - 0.11 * p.y / q.size.y);
     match mark.kind {
         Kind::AirFryer => {
             let panel = mask(p - vec2(0.0, 0.080), vec2(0.34, 0.068), 0.023, pixel);
             let display = mask(p - vec2(0.0, 0.086), vec2(0.107, 0.026), 0.006, pixel);
-            let copper = rim(distance + 0.004, 0.0018, pixel);
+            let copper = band(distance + 0.004, 0.0018, pixel);
             let pull = mask(p - vec2(-0.060, 0.121), vec2(0.025, 0.022), 0.005, pixel);
             color = color
                 .lerp(vec3(0.025, 0.030, 0.034), panel)
@@ -176,7 +172,7 @@ pub fn appliance_side(mark: Mark, foot: Vec2, normal: Vec2, height: f32, pixel: 
         Kind::AirFryer => {
             let drawer = mask(p - vec2(0.0, span * 0.38), vec2(0.331, span * 0.63), 0.009, pixel);
             let pull = mask(p - vec2(-0.060, span * 0.36), vec2(0.019, span * 0.54), 0.004, pixel);
-            let copper = rim(p.y - span * 0.94, 0.0015, pixel);
+            let copper = band(p.y - span * 0.94, 0.0015, pixel);
             mark.color
                 .lerp(vec3(0.034, 0.040, 0.044), front)
                 .lerp(vec3(0.115, 0.12, 0.125), drawer * front)

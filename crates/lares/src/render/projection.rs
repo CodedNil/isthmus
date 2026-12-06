@@ -7,7 +7,7 @@ use super::{
     style::{self, HEIGHT_SCALE, Mark, RUG, WALL},
     wood::furniture,
 };
-use crate::home::Kind;
+use crate::home::{Kind, Material};
 use isthmus::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -33,10 +33,6 @@ impl Surface {
         finish: Vec4::ZERO,
         thin_cap: false,
     };
-
-    pub fn lit(self, light: Vec3) -> Vec3 {
-        self.color + self.response * light
-    }
 }
 
 /// Intersects the sightline with the vertical face swept from one front-facing footprint edge.
@@ -188,14 +184,18 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     let mut side_response = Vec3::ZERO;
     let side_color = if side > 0.0 {
         let orientation = normal.dot(vec2(-0.49, -0.87)) * 0.19 + 0.75;
-        let height = (side_height - mark.base) / (mark.top - mark.base);
+        let height = (side_height - mark.base) / span;
+        let q = mark.quad;
+        let local = q.local(foot);
+        let facing = normal.dot(q.axis.perp());
+        let along = if normal.dot(q.axis).abs() > 0.5 { local.y } else { local.x };
+        let world_height = side_height / HEIGHT_SCALE;
         if mark.layer == WALL {
             let (color, response) = wall_paint(mark, side_height, orientation, pixel);
             side_response = response;
             color
         } else if mark.kind == Kind::GlassPane {
-            let q = mark.quad;
-            let relative = (q.local(foot) / q.size).abs();
+            let relative = (local / q.size).abs();
             let along = if q.size.x > q.size.y { relative.x } else { relative.y };
             let trim = ((along - 0.46) * 30.0).clamp(0.0, 1.0).max(((height - 0.94) * 24.0).clamp(0.0, 1.0));
             side *= 0.17 + trim * 0.65;
@@ -214,17 +214,13 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                     | Kind::Headboard
                     | Kind::ChairBack
             ) {
-                let q = mark.quad;
-                let p = q.local(foot);
-                let along = if normal.dot(q.axis).abs() > 0.5 { p.y } else { p.x };
-                let cloth_point = vec2(along, side_height / HEIGHT_SCALE);
                 let channel = if mark.kind == Kind::Headboard {
                     let edge = ((height * 4.0).fract_gl() - 0.5).abs();
                     0.83 + 0.19 * (1.0 - 2.0 * edge).sqrt()
                 } else {
                     1.0
                 };
-                mark.color * channel * woven(cloth_point, pixel, 0.0096)
+                mark.color * channel * woven(vec2(along, world_height), pixel, 0.0096)
             } else if matches!(mark.kind, Kind::AirFryer | Kind::Kettle | Kind::Microwave | Kind::Toaster) {
                 fixtures::appliance_side(mark, foot, normal, height, pixel)
             } else if mark.kind == Kind::Bath {
@@ -233,50 +229,40 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
             } else if matches!(mark.kind, Kind::Counter | Kind::KitchenSink) {
                 let slab = style::coverage(mark.top - side_height - 0.009, pixel);
                 vec3(0.66, 0.48, 0.28).lerp(mark.color, slab)
-            } else if mark.kind == Kind::Workstation && normal.dot(mark.quad.axis.perp()) > 0.5 {
-                let along = mark.quad.local(foot).x;
-                let flutes = (0.5 + 0.5 * (along * 450.0).sin()) * (1.0 - pixel * 145.0).clamp(0.0, 1.0);
+            } else if mark.kind == Kind::Workstation && facing > 0.5 {
+                let flutes = (0.5 + 0.5 * (local.x * 450.0).sin()) * (1.0 - pixel * 145.0).clamp(0.0, 1.0);
                 mark.color * (1.0 - 0.24 * flutes)
             } else if mark.kind == Kind::Radiator {
-                let q = mark.quad;
-                let front = normal.dot(q.axis.perp()).abs();
-                let grille = style::radiator_flutes(q.local(foot).x, pixel) * front;
+                let grille = style::radiator_flutes(local.x, pixel) * facing.abs();
                 mark.color * (0.96 - grille * 0.24)
             } else if mark.kind == Kind::TowerFan {
-                let forward = normal.dot(mark.quad.axis.perp());
-                let grille = style::coverage((0.75 - forward) * 0.09, pixel)
+                let grille = style::coverage((0.75 - facing) * 0.09, pixel)
                     * style::coverage(((height - 0.56).abs() - 0.32) * HEIGHT_SCALE, pixel);
-                let slat = ((mark.quad.local(foot).x / 0.009).fract_gl() - 0.5).abs() * 0.009;
+                let slat = ((local.x / 0.009).fract_gl() - 0.5).abs() * 0.009;
                 let slot = style::coverage(slat - 0.0016, pixel);
                 mark.color.lerp(vec3(0.50, 0.54, 0.54), grille * (0.42 + slot * 0.58))
             } else if mark.kind == Kind::DeskHeater {
                 let front = normal.dot(mark.quad.axis).max(0.0);
-                let slot = ((side_height / HEIGHT_SCALE / 0.014).fract_gl() - 0.5).abs();
+                let slot = ((world_height / 0.014).fract_gl() - 0.5).abs();
                 let grille = front * style::coverage((slot - 0.18) * 0.014, pixel);
                 mark.color * (1.0 - 0.72 * grille)
             } else if mark.kind == Kind::PurifierDrum {
-                let local = mark.quad.local(foot);
                 let along = local.x.atan2(local.y) * mark.radius;
                 let vent = style::coverage((0.12 - height.min(1.0 - height)) * span, pixel);
-                mark.color.lerp(fixtures::purifier_vents(mark.color, along, side_height / HEIGHT_SCALE, pixel), vent)
+                mark.color.lerp(fixtures::purifier_vents(mark.color, along, world_height, pixel), vent)
             } else if mark.kind == Kind::DisplayShelf {
-                let front = normal.dot(mark.quad.axis.perp()).max(0.0);
                 let rail = ((height * 4.0 + 0.5).fract_gl() - 0.5).abs();
                 let trim = style::coverage((rail - 0.09) * span * 0.25, pixel);
-                mark.color.lerp(vec3(0.20, 0.105, 0.048), front * trim)
+                mark.color.lerp(vec3(0.20, 0.105, 0.048), facing.max(0.0) * trim)
             } else if mark.is_wood() {
-                let q = mark.quad;
-                let local = q.local(foot);
-                let along = if normal.dot(q.axis).abs() > 0.5 { local.y } else { local.x };
-                if mark.kind == Kind::DiningChairBack && normal.dot(q.axis.perp()).abs() > 0.5 {
+                if mark.kind == Kind::DiningChairBack && facing.abs() > 0.5 {
                     let slat = ((local.x / (q.size.x * 0.24) + 0.5).fract_gl() - 0.5).abs();
                     let slats = style::coverage((slat - 0.14) * q.size.x * 0.24, pixel);
                     let frame = style::coverage((0.40 - (local.x / q.size.x).abs()) * q.size.x, pixel);
-                    let rail = style::coverage((0.86 - height) * (mark.top - mark.base), pixel);
+                    let rail = style::coverage((0.86 - height) * span, pixel);
                     side *= slats.max(frame).max(rail);
                 }
-                let height = side_height / HEIGHT_SCALE;
-                let coordinates = if mark.is_maple() { vec2(height, along) } else { vec2(along, height) };
+                let coordinates = if mark.is_maple() { vec2(world_height, along) } else { vec2(along, world_height) };
                 let (shade, _) = furniture(coordinates + q.center * 0.37, q.axis, mark.is_maple(), pixel);
                 mark.color * shade
             } else {
@@ -288,39 +274,31 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     } else {
         Vec3::ZERO
     };
-    let mut cap_color = Vec3::ZERO;
-    let mut cap_response = Vec3::ZERO;
-    let mut finish = Vec4::ZERO;
-    if cap > 0.0 {
-        if mark.layer == WALL {
-            cap_color = mark.color * 0.58;
-        } else if mark.kind == Kind::GlassPane {
-            cap_color = vec3(0.38, 0.54, 0.56);
-            cap *= 0.83;
-        } else if matches!(mark.kind, Kind::Downlight | Kind::Lamp) {
-            cap_color = style::fixture(mark, distance, pixel);
-        } else if mark.is_stone() {
-            let (albedo, granite, sheen) = sample(mark, cap_point, distance, lean, pixel);
-            finish = granite;
-            cap_color = albedo * (ambient * 0.73 + 0.25) + sheen * (ambient * 0.38);
-            cap_response = albedo * 0.73 + sheen * 0.57;
+    let (cap_color, cap_response, finish) = if cap <= 0.0 {
+        (Vec3::ZERO, Vec3::ZERO, Vec4::ZERO)
+    } else if mark.layer == WALL {
+        (mark.color * 0.58, Vec3::ZERO, Vec4::ZERO)
+    } else if mark.kind == Kind::GlassPane {
+        cap *= 0.83;
+        (vec3(0.38, 0.54, 0.56), Vec3::ZERO, Vec4::ZERO)
+    } else if matches!(mark.kind, Kind::Downlight | Kind::Lamp) {
+        (style::fixture_lens(mark.radius, mark.emission, distance, pixel), Vec3::ZERO, Vec4::ZERO)
+    } else if mark.material == Material::Stone {
+        let (albedo, granite, sheen) = sample(mark, cap_point, distance, lean, pixel);
+        (albedo * (ambient * 0.73 + 0.25) + sheen * (ambient * 0.38), albedo * 0.73 + sheen * 0.57, granite)
+    } else {
+        let (detail, finish) = style::object_color(mark, cap_point, distance, lean, pixel);
+        cap *= detail.w;
+        let albedo = detail.truncate();
+        let (color, response) = if mark.layer == RUG {
+            (albedo * ambient, albedo)
+        } else if mark.is_maple() {
+            (albedo * (ambient * 0.73 + 0.31), albedo * 0.39)
         } else {
-            let (detail, varnish) = style::object_color(mark, cap_point, distance, lean, pixel);
-            cap *= detail.w;
-            finish = varnish;
-            let albedo = detail.truncate();
-            if mark.layer == RUG {
-                cap_color = albedo * ambient;
-                cap_response = albedo;
-            } else if mark.is_maple() {
-                cap_color = albedo * (ambient * 0.73 + 0.31);
-                cap_response = albedo * 0.39;
-            } else {
-                cap_color = albedo * (ambient * 0.73 + 0.25) + mark.emission * 0.37;
-                cap_response = albedo * 0.73;
-            }
-        }
-    }
+            (albedo * (ambient * 0.73 + 0.25) + mark.emission * 0.37, albedo * 0.73)
+        };
+        (color, response, finish)
+    };
     let alpha = cap + side;
     if alpha <= 0.0 {
         return Surface::EMPTY;
@@ -341,10 +319,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        home::{Material, Object},
-        render::style::FURNITURE,
-    };
+    use crate::{home::Object, render::style::FURNITURE};
 
     #[test]
     fn purifier_profile() {

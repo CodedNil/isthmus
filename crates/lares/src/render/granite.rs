@@ -60,7 +60,9 @@ pub fn sample(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f32) ->
     let mica_mask = flake.x * coverage(0.78 - flake.y, 0.22);
     let half = glint_direction(lean);
     let fine = mineral.x * (0.36 + 0.64 * mineral.x);
-    let sparkle = mica_mask * (0.075 + 1.55 * glint(flake, half)) + fine * mica * glint(mineral, half) * 0.98;
+    let flake_glint = if mica_mask > 0.0 { mica_mask * (0.075 + 1.55 * glint(flake, half)) } else { 0.0 };
+    let crystal_glint = if fine * mica > 0.0 { fine * mica * glint(mineral, half) * 0.98 } else { 0.0 };
+    let sparkle = flake_glint + crystal_glint;
     let sheen = vec3(0.36, 0.35, 0.32) * sparkle;
     let slope = mineral.zw() * (mineral.x * 0.34) + dust.zw() * (dust.x * 0.16);
     let normal = slope.extend(1.0).normalize();
@@ -98,7 +100,12 @@ pub fn tile(albedo: Vec3, point: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4, f
     let normal = (mineral.zw() * (mineral.x * 0.13)).extend(1.0).normalize();
     let roughness = 0.75 + cloudy * 0.07 + grout * 0.12;
     let mica = grains(sample.rotate(vec2(0.8, 0.6)) + 1.18, 0.029, 0.61, pixel);
-    let glimmer = mica.x * coverage(0.84 - mica.y, 0.18) * glint(mica, glint_direction(lean)) * (1.0 - grout) * 0.061;
+    let mica_mask = mica.x * coverage(0.84 - mica.y, 0.18);
+    let glimmer = if mica_mask > 0.0 && grout < 1.0 {
+        mica_mask * glint(mica, glint_direction(lean)) * (1.0 - grout) * 0.061
+    } else {
+        0.0
+    };
     (stone.lerp(vec3(0.136, 0.129, 0.115), grout), normal.extend(roughness), glimmer)
 }
 

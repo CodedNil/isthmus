@@ -15,7 +15,6 @@ pub struct WeatherCondition {
     pub hail: f32,
 }
 
-/// Core 2-lane avalanche mixer for hash functions
 fn avalanche(mut value: UVec2) -> UVec2 {
     value = value.wrapping_mul(UVec2::splat(1_664_525)).wrapping_add(UVec2::splat(1_013_904_223));
     value.x = value.x.wrapping_add(value.y.wrapping_mul(1_664_525));
@@ -94,7 +93,6 @@ fn flakes(point: Vec2, time: f32, pixel: f32, strength: f32, hail: bool) -> f32 
     coverage.saturate()
 }
 
-/// Three cloud octaves.
 fn cloud_noise(mut p: Vec2) -> f32 {
     let mut density = simplex_noise(p) * 0.5;
     for octave in 0..2 {

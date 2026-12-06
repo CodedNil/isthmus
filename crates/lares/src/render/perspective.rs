@@ -22,12 +22,10 @@ impl Perspective {
         (self.target + ground, ground / self.height, self.metres_per_pixel)
     }
 
-    /// Screen offset and scale for a marker on the floor.
     pub fn project(self, point: Vec2) -> (Vec2, f32) {
         self.project_at(point, 0.0)
     }
 
-    /// Screen offset and scale for a marker on a raised surface.
     pub fn project_at(self, point: Vec2, height: f32) -> (Vec2, f32) {
         let offset = point - self.target;
         let scale = (self.metres_per_pixel * (1.0 - height / self.height)).recip();

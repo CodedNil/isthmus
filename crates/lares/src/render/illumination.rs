@@ -1,8 +1,5 @@
 //! Diffuse lighting through the extruded floor plan.
-use super::{
-    Sun, WALL_HEIGHT, shadows,
-    style::{FLOOR, Mark},
-};
+use super::{Sun, WALL_HEIGHT, shadows};
 use core::f32::consts::TAU;
 use isthmus::prelude::*;
 use isthmus_2d::Quad;
@@ -75,7 +72,6 @@ pub struct Blocker {
     pub albedo: Vec3,
 }
 
-/// Softens material reflectance for indirect light.
 pub fn reflectance(color: Vec3) -> Vec3 {
     color.lerp(color.sqrt(), 0.45)
 }
@@ -100,16 +96,20 @@ fn box_span(point: Vec2, direction: Vec2, half: Vec2) -> Vec2 {
     if low <= high { vec2(low, high) } else { vec2(f32::MAX, f32::MIN) }
 }
 
+fn circle_span(point: Vec2, direction: Vec2, radius: f32) -> Vec2 {
+    let across = point.perp_dot(direction);
+    let remainder = radius * radius - across * across;
+    if remainder < 0.0 {
+        return vec2(f32::MAX, f32::MIN);
+    }
+    let center = point.dot(direction);
+    let reach = remainder.sqrt();
+    vec2(center - reach, center + reach)
+}
+
 pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
     if core == Vec2::ZERO {
-        let across = point.perp_dot(direction);
-        let remainder = radius * radius - across * across;
-        if remainder < 0.0 {
-            return vec2(f32::MAX, f32::MIN);
-        }
-        let center = point.dot(direction);
-        let reach = remainder.sqrt();
-        return vec2(center - reach, center + reach);
+        return circle_span(point, direction, radius);
     }
     // A round rectangle is the union of two crossed strips and four corner circles.
     let x = box_span(point, direction, core + Vec2::X * radius);
@@ -117,15 +117,8 @@ pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32
     let mut span = vec2(x.x.min(y.x), x.y.max(y.y));
     for i in 0..4 {
         let corner = core * vec2((i & 1) as f32, (i >> 1) as f32).mul_add(Vec2::splat(2.0), Vec2::NEG_ONE);
-        let delta = point - corner;
-        let across = delta.perp_dot(direction);
-        let remainder = radius * radius - across * across;
-        if remainder >= 0.0 {
-            let center = delta.dot(direction);
-            let reach = remainder.sqrt();
-            span.x = span.x.min(center - reach);
-            span.y = span.y.max(center + reach);
-        }
+        let arc = circle_span(point - corner, direction, radius);
+        span = vec2(span.x.min(arc.x), span.y.max(arc.y));
     }
     span
 }
@@ -241,15 +234,23 @@ pub(super) fn probe_height(map: Map, blockers: &[Blocker], bins: &[UVec2], indic
     height
 }
 
-fn floor_albedo(map: Map, marks: &[Mark], bins: &[UVec2], indices: &[u32], point: Vec2) -> Vec3 {
+#[derive(Clone, Copy, ShaderData)]
+pub struct Floor {
+    pub center: Vec2,
+    pub half: Vec2,
+    pub reflectance: Vec3,
+}
+
+fn floor_albedo(map: Map, floors: &[Floor], bins: &[UVec2], indices: &[u32], point: Vec2) -> Vec3 {
     let range = map.indices(bins, point);
     for index in range.x..range.y {
-        let mark = marks[indices[index as usize] as usize];
-        if mark.layer != FLOOR {
+        let index = indices[index as usize] as usize;
+        if index >= floors.len() {
             break;
         }
-        if (point - mark.quad.center).abs().cmple(mark.quad.size * 0.5).all() {
-            return reflectance(mark.color);
+        let floor = floors[index];
+        if (point - floor.center).abs().cmple(floor.half).all() {
+            return floor.reflectance;
         }
     }
     Vec3::ZERO
@@ -268,17 +269,18 @@ pub fn transport(
     blockers: &[Blocker],
     blocker_bins: &[UVec2],
     blocker_indices: &[u32],
-    marks: &[Mark],
+    floors: &[Floor],
     bins: &[UVec2],
     indices: &[u32],
     paths: &[u32],
     sources: &[Source],
     heights: &Image,
     sun: Sun,
+    has_light: bool,
     point: Vec2,
 ) -> Vec4 {
     const PATHS: u32 = 24;
-    if floor_albedo(map, marks, bins, indices, point) == Vec3::ZERO {
+    if floor_albedo(map, floors, bins, indices, point) == Vec3::ZERO {
         return Vec4::ZERO;
     }
     let height = map.probe_height(heights, point);
@@ -299,24 +301,21 @@ pub fn transport(
         for bounce in 0..3 {
             let plane = if direction.z > 0.0 { WALL_HEIGHT } else { 0.0 };
             let plane_distance = (plane - from.z) / direction.z;
-            let (distance, mut normal, mut albedo) = trace::<false>(
-                map,
-                blockers,
-                blocker_bins,
-                blocker_indices,
-                from,
-                direction,
-                plane_distance.min(RAY_RANGE),
-            );
+            let limit = plane_distance.min(if has_light { RAY_RANGE } else { 0.48 });
+            let (distance, mut normal, mut albedo) =
+                trace::<false>(map, blockers, blocker_bins, blocker_indices, from, direction, limit);
             if bounce == 0 {
                 occlusion += 2.0 * elevation * (1.0 - distance / 0.48).max(0.0).powi(2);
+                if !has_light {
+                    break;
+                }
             }
             let hit = from + direction * distance;
             if normal == Vec3::ZERO {
                 if plane_distance >= RAY_RANGE {
                     break;
                 }
-                albedo = floor_albedo(map, marks, bins, indices, hit.truncate());
+                albedo = floor_albedo(map, floors, bins, indices, hit.truncate());
                 if direction.z > 0.0 {
                     normal = Vec3::NEG_Z;
                     if albedo != Vec3::ZERO {
@@ -340,7 +339,6 @@ pub fn transport(
     (irradiance * (1.65 / PATHS as f32)).extend(1.0 - occlusion / PATHS as f32)
 }
 
-/// Filters nearby probes across visible surfaces.
 pub fn filter(
     map: Map,
     blockers: &[Blocker],
@@ -384,7 +382,6 @@ pub fn filter(
     value / weight
 }
 
-/// Interpolates probes visible from the receiver.
 pub fn sample(
     map: Map,
     blockers: &[Blocker],

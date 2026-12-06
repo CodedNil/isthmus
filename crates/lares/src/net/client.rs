@@ -1,6 +1,6 @@
 //! The plan receives light and radar updates over one WebSocket.
 use super::{
-    Packet, Snapshot, access_token, server_address,
+    Command, Snapshot, Update, access_token, server_address,
     tracks::Track,
     websocket::{Message, Socket, invalid},
 };
@@ -18,7 +18,7 @@ use tracing::warn;
 pub(crate) struct Connection {
     pub lights: watch::Receiver<Snapshot>,
     pub tracks: watch::Receiver<Vec<Track>>,
-    pub commands: mpsc::Sender<Packet>,
+    pub commands: mpsc::Sender<Command>,
 }
 
 struct Endpoint {
@@ -113,38 +113,31 @@ async fn follow(
     endpoint: &Endpoint,
     lights: &watch::Sender<Snapshot>,
     tracks: &watch::Sender<Vec<Track>>,
-    incoming: &mut mpsc::Receiver<Packet>,
+    incoming: &mut mpsc::Receiver<Command>,
 ) -> io::Result<()> {
     let Socket { mut reader, mut writer } = timeout(Duration::from_secs(5), endpoint.connect()).await??;
     while incoming.try_recv().is_ok() {}
     loop {
-        let read = reader.message();
-        tokio::pin!(read);
-        let packet = loop {
-            tokio::select! {
-                message = &mut read => break message?,
-                Some(command) = incoming.recv() => {
-                    let known = match &command {
-                        Packet::LevelCommand(device) => lights.borrow().adjustable(&device.group),
-                        Packet::StopHeater => lights.borrow().heater.heating(),
-                        Packet::Snapshot(_) | Packet::Presence { .. } => false,
-                    };
-                    if known {
-                        writer.frame(1, &serde_json::to_vec(&command)?).await?;
-                    }
+        let packet = tokio::select! {
+            message = reader.message() => message?,
+            Some(command) = incoming.recv() => {
+                let known = match &command {
+                    Command::LevelCommand(device) => lights.borrow().adjustable(&device.group),
+                    Command::StopHeater => lights.borrow().heater.heating(),
+                };
+                if known {
+                    writer.json(&command).await?;
                 }
+                continue;
             }
         };
         match packet {
-            Message::Text(text) => match serde_json::from_str::<Packet>(&text)? {
-                Packet::Snapshot(snapshot) => {
+            Message::Text(text) => match serde_json::from_str::<Update>(&text)? {
+                Update::Snapshot(snapshot) => {
                     lights.send_replace(snapshot);
                 }
-                Packet::Presence { tracks: current } => {
+                Update::Presence { tracks: current } => {
                     tracks.send_replace(current);
-                }
-                Packet::LevelCommand(_) | Packet::StopHeater => {
-                    return Err(io::Error::from(io::ErrorKind::InvalidData));
                 }
             },
             Message::Ping(data) => writer.frame(10, &data).await?,

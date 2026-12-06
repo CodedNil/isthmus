@@ -1,12 +1,12 @@
 //! Two map-anchored forecast rows above the entry.
 use super::{
-    Frame, Globals, Scene, draw_text,
+    Frame, Globals, Scene, draw_text, fit_line,
     style::WALL_TOP,
     weather::{self, WeatherCondition},
 };
 use crate::net::outdoor::{ForecastSlot, WEEK_SLOTS};
 use isthmus::prelude::*;
-use isthmus_2d::{Line, Rect, Shape, Text};
+use isthmus_2d::{Rect, Shape};
 use std::array;
 
 pub fn draw(frame: &mut Frame<'_>, globals: Globals, scene: &Scene, viewport: Vec2) {
@@ -55,14 +55,10 @@ fn draw_row(frame: &mut Frame<'_>, pill: Rect, slots: &[ForecastSlot]) {
             (&slot.label, 0.30, (size.y * 0.42).min(20.0), 720.0, vec4(0.99, 0.99, 1.0, 1.0)),
             (&slot.temperature, 0.72, (size.y * 0.38).min(18.0), 640.0, vec4(0.91, 0.95, 0.99, 1.0)),
         ] {
-            let mut line = Line::new(label, font_size, weight);
-            if line.text.width > step * 0.86 {
-                line = Line::new(label, font_size * step * 0.86 / line.text.width, weight);
-            }
-            let text: Text = line.at(Vec2::ZERO).centered(vec2(x, pill.min.y + size.y * y));
-            let shadow: Text = line.at(Vec2::ZERO).centered(vec2(x, pill.min.y + size.y * y + 1.0));
-            draw_text(frame, shadow, vec4(0.0, 0.0, 0.0, 0.75));
-            draw_text(frame, text, color);
+            let line = fit_line(label, font_size, weight, step * 0.86);
+            let center = vec2(x, pill.min.y + size.y * y);
+            draw_text(frame, line.at(Vec2::ZERO).centered(center + Vec2::Y), vec4(0.0, 0.0, 0.0, 0.75));
+            draw_text(frame, line.at(Vec2::ZERO).centered(center), color);
         }
     }
 }

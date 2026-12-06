@@ -66,6 +66,8 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
         })
         .collect();
     let tile_half = Vec2::splat(TILE * 0.5);
+    let tile_radius = tile_half.length();
+    let static_walls: Vec<_> = walls.iter().filter_map(|&(_, wall, fixed)| fixed.then_some(wall)).collect();
     let mut candidates = Vec::with_capacity(walls.len());
     for tile_index in 0..tile_count {
         let xy = uvec2(tile_index as u32 % map.tiles.x, tile_index as u32 / map.tiles.x);
@@ -75,9 +77,9 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
         for (index, (source, &emitter)) in sources.iter().zip(&emitters).enumerate() {
             let distance = (source.center - point).length_squared();
             let range = if source.half_width > 0.0 { WINDOW_REACH } else { 3.2 };
-            if distance > (range + tile_half.length()).powi(2)
-                || (source.center - point).dot(source.outward) < -tile_half.length()
-                || walls.iter().any(|&(_, wall, static_wall)| static_wall && blocks_tile(tile, emitter, wall))
+            if distance > (range + tile_radius).powi(2)
+                || (source.center - point).dot(source.outward) < -tile_radius
+                || static_walls.iter().any(|&wall| blocks_tile(tile, emitter, wall))
             {
                 continue;
             }
@@ -535,6 +537,9 @@ fn lighting<const REFLECTIONS: bool>(
         let path = path_at(paths, slot as usize);
         let source = sources[path.x as usize];
         if source.half_width > 0.0 {
+            if sun.sky.max_element() <= 0.0 && sun.radiance.max_element() <= 0.0 {
+                continue;
+            }
             let delta = source.center - point;
             let fade = 1.0 - delta.length_squared().smoothstep(4.45f32.powi(2), WINDOW_REACH.powi(2));
             if fade <= 0.0 {
@@ -570,15 +575,17 @@ fn lighting<const REFLECTIONS: bool>(
         } else if source.color.max_element() > 0.0 {
             let target = source.center.extend(source.height);
             let ray = target - receiver;
-            let distance = ray.length_squared();
-            let direction = ray.normalize_or_zero();
             let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
+            if fade <= 0.0001 || (source.beam_exponent > 0.0 && ray.z <= 0.0) {
+                continue;
+            }
+            let direction = ray.normalize_or_zero();
             let beam = if source.beam_exponent > 0.0 { direction.z.max(0.0).powf(source.beam_exponent) } else { 1.0 };
             let diffuse_weight = surface.normal.dot(direction).max(0.0);
             let highlight = if glossy { specular(surface.finish, view, direction) } else { 0.0 };
             if beam * fade > 0.0001 && (diffuse_weight > 0.0 || highlight > 0.001) {
                 let visible = electric_visibility(receiver, ray, source, path, paths, blockers);
-                let irradiance = source.color * (visible * fade * beam / (distance + 0.42));
+                let irradiance = source.color * (visible * fade * beam / (ray.length_squared() + 0.42));
                 diffuse += irradiance * diffuse_weight;
                 reflection += irradiance * (0.179 * highlight);
             }

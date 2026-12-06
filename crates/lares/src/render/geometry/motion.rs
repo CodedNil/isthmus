@@ -8,7 +8,6 @@ use core::f32::consts::{PI, TAU};
 use isthmus::glam::{Vec2, Vec3, vec2, vec3};
 use std::sync::Arc;
 
-/// What a moving object's trigger can look at.
 pub struct Inputs<'presence> {
     pub presence: &'presence Presence,
     /// Where the object would end up, on the floor plan.
@@ -16,18 +15,17 @@ pub struct Inputs<'presence> {
 }
 
 impl Inputs<'_> {
-    /// Whether someone stands within `radius` metres of where the object would end up.
     pub fn occupied(&self, radius: f32) -> bool {
         self.presence.occupied(self.destination, radius)
     }
 }
 
-/// One moving object, and the two poses it eases between.
 pub struct Mover {
     pub entity_id: &'static str,
     index: usize,
     rest: (Vec3, f32),
-    moved: (Vec3, f32),
+    destination: Vec3,
+    turn: f32,
     trigger: Option<Trigger>,
     delay: f32,
     duration: f32,
@@ -41,15 +39,21 @@ struct Hinge {
     height: f32,
 }
 
+fn shortest_turn(from: f32, to: f32) -> f32 {
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
 impl Mover {
     /// Binds a room's motion to the object compiled for it; offsets are authored in room axes, where Y is flipped.
     pub fn new(index: usize, object: &Object, motion: &Motion) -> Self {
         let offset = vec3(motion.offset.x, -motion.offset.y, motion.offset.z);
+        let angle = object.rotation.x.atan2(object.rotation.y);
         Self {
             entity_id: motion.entity_id,
             index,
-            rest: (object.pos, object.rotation.x.atan2(object.rotation.y)),
-            moved: (object.pos + offset, motion.rotation.to_radians()),
+            rest: (object.pos, angle),
+            destination: object.pos + offset,
+            turn: shortest_turn(angle, motion.rotation.to_radians()),
             trigger: Some(Arc::clone(&motion.trigger)),
             delay: motion.delay,
             duration: motion.duration,
@@ -69,7 +73,8 @@ impl Mover {
             entity_id: "door",
             index,
             rest: (object.pos, angle),
-            moved: (position, open),
+            destination: position,
+            turn: shortest_turn(angle, open),
             trigger: None,
             delay: 0.0,
             duration: 0.29,
@@ -99,31 +104,26 @@ impl Mover {
         self.index
     }
 
-    /// Where the object ends up, on the floor plan.
     pub fn reach(&self) -> f32 {
-        self.rest.0.truncate().distance(self.moved.0.truncate())
+        self.rest.0.truncate().distance(self.destination.truncate())
     }
 
     pub fn destination(&self) -> Vec2 {
-        self.moved.0.truncate()
+        self.destination.truncate()
     }
 
-    /// Whether the object should be at its destination right now.
     pub fn wanted(&self, presence: &Presence) -> bool {
         self.trigger.as_ref().is_some_and(|trigger| trigger(&Inputs { presence, destination: self.destination() }))
     }
 
-    /// Seconds the trigger must hold before the object moves.
     pub const fn delay(&self) -> f32 {
         self.delay
     }
 
-    /// Seconds the slide takes.
     pub const fn duration(&self) -> f32 {
         self.duration
     }
 
-    /// Eases between poses and reports whether the object moved.
     pub fn apply(&mut self, objects: &mut [Object], progress: f32) -> bool {
         let t = progress.clamp(0.0, 1.0);
         if self.progress.to_bits() == t.to_bits() {
@@ -131,11 +131,9 @@ impl Mover {
         }
         self.progress = t;
         let eased = t * t * (3.0 - 2.0 * t);
-        // The shortest way round, so nothing spins the long way.
-        let turn = (self.moved.1 - self.rest.1 + PI).rem_euclid(TAU) - PI;
-        let (sin, cos) = (self.rest.1 + turn * eased).sin_cos();
+        let (sin, cos) = (self.rest.1 + self.turn * eased).sin_cos();
         let pos = self.hinge.as_ref().map_or_else(
-            || self.rest.0.lerp(self.moved.0, eased),
+            || self.rest.0.lerp(self.destination, eased),
             |hinge| (hinge.pivot + vec2(cos, sin) * hinge.half_width).extend(self.rest.0.z),
         );
         let rotation = vec2(sin, cos);

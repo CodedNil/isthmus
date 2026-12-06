@@ -25,22 +25,14 @@ fn posture_profile(height: Vec2) -> Vec2 {
     }
 }
 
-/// A tracked person, drawn gliding from where they were drawn toward their latest radar sample.
 struct Detection {
     id: u32,
-    /// Where they are drawn now.
-    point: Vec2,
-    /// Where the current glide started.
+    ghost: Ghost,
     from: Vec2,
-    /// The latest radar sample.
     target: Vec2,
-    /// How far through the glide, from 0 to 1.
     progress: f32,
-    opacity: f32,
     visible: bool,
-    height_bounds: Option<Vec2>,
     target_height: Option<Vec2>,
-    profile: Vec2,
 }
 
 #[derive(Default)]
@@ -71,15 +63,15 @@ impl Presence {
             let height = track.height.map(Vec2::from_array);
             if let Some(detection) = self.detections.iter_mut().find(|d| d.id == track.id) {
                 // A new glide starts from wherever the last one got to, so motion never jumps.
-                if detection.point.distance(point) > 2.0 {
-                    detection.point = point;
+                if detection.ghost.position.distance_squared(point) > 4.0 {
+                    detection.ghost.position = point;
                 }
-                detection.from = detection.point;
+                detection.from = detection.ghost.position;
                 detection.target = point;
                 detection.progress = 0.0;
                 detection.visible = true;
                 if let Some(height) = height {
-                    detection.height_bounds.get_or_insert(height);
+                    detection.ghost.height_bounds.get_or_insert(height);
                     detection.target_height = Some(height);
                 }
             } else {
@@ -88,21 +80,23 @@ impl Presence {
                         .detections
                         .iter()
                         .enumerate()
-                        .min_by(|(_, a), (_, b)| a.opacity.total_cmp(&b.opacity))
+                        .min_by(|(_, a), (_, b)| a.ghost.opacity.total_cmp(&b.ghost.opacity))
                         .map_or(0, |(i, _)| i);
                     self.detections.remove(oldest);
                 }
                 self.detections.push(Detection {
                     id: track.id,
-                    point,
+                    ghost: Ghost {
+                        position: point,
+                        opacity: 0.0,
+                        height_bounds: height,
+                        profile: height.map_or(Vec2::ONE, posture_profile),
+                    },
                     from: point,
                     target: point,
                     progress: 1.0,
-                    opacity: 0.0,
                     visible: true,
-                    height_bounds: height,
                     target_height: height,
-                    profile: height.map_or(Vec2::ONE, posture_profile),
                 });
             }
         }
@@ -110,17 +104,29 @@ impl Presence {
 
     /// Whether a currently tracked person stands within `radius` metres of `point`.
     pub fn occupied(&self, point: Vec2, radius: f32) -> bool {
-        self.detections.iter().any(|d| d.visible && d.point.distance(point) <= radius)
+        self.detections.iter().any(|d| d.visible && d.ghost.position.distance(point) <= radius)
     }
 
     /// Glides each person between radar samples, one sample interval behind, and fades out lost tracks.
     pub fn advance(&mut self) -> bool {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
+        self.ghosts.clear();
+        if self.detections.is_empty() {
+            return false;
+        }
+        let approach = |current: &mut Vec2, target: Vec2, blend: f32| {
+            let changed = *current != target;
+            if current.distance_squared(target) < 0.0001 {
+                *current = target;
+            } else {
+                *current = current.lerp(target, blend);
+            }
+            changed
+        };
         let blend = 1.0 - (-dt / 0.18).exp();
         let posture_blend = 1.0 - (-dt / 0.38).exp();
         let stale = self.received.is_none_or(|last| last.elapsed().as_secs_f32() > 5.0);
-        self.ghosts.clear();
         let mut moving = false;
         for detection in &mut self.detections {
             if stale {
@@ -128,38 +134,21 @@ impl Presence {
             }
             let target_opacity = f32::from(u8::from(detection.visible));
             detection.progress = (detection.progress + dt / self.interval.max(0.2)).min(1.0);
-            detection.point = detection.from.lerp(detection.target, detection.progress);
-            let visible = detection.opacity > 0.002;
-            detection.opacity += (target_opacity - detection.opacity) * blend;
-            moving |= visible != (detection.opacity > 0.002);
-            moving |= detection.progress < 1.0 || (target_opacity - detection.opacity).abs() > 0.005;
-            if detection.opacity > 0.002 {
-                if let (Some(current), Some(target)) = (&mut detection.height_bounds, detection.target_height) {
-                    if current.distance_squared(target) < 0.0001 {
-                        moving |= *current != target;
-                        *current = target;
-                    } else {
-                        *current = current.lerp(target, blend);
-                        moving = true;
-                    }
+            detection.ghost.position = detection.from.lerp(detection.target, detection.progress);
+            let visible = detection.ghost.opacity > 0.002;
+            detection.ghost.opacity += (target_opacity - detection.ghost.opacity) * blend;
+            moving |= visible != (detection.ghost.opacity > 0.002);
+            moving |= detection.progress < 1.0 || (target_opacity - detection.ghost.opacity).abs() > 0.005;
+            if detection.ghost.opacity > 0.002 {
+                if let (Some(current), Some(target)) = (&mut detection.ghost.height_bounds, detection.target_height) {
+                    moving |= approach(current, target, blend);
                 }
-                let target_profile = detection.height_bounds.map_or(Vec2::ONE, posture_profile);
-                if detection.profile.distance_squared(target_profile) < 0.0001 {
-                    moving |= detection.profile != target_profile;
-                    detection.profile = target_profile;
-                } else {
-                    detection.profile = detection.profile.lerp(target_profile, posture_blend);
-                    moving = true;
-                }
-                self.ghosts.push(Ghost {
-                    position: detection.point,
-                    opacity: detection.opacity,
-                    height_bounds: detection.height_bounds,
-                    profile: detection.profile,
-                });
+                let target = detection.ghost.height_bounds.map_or(Vec2::ONE, posture_profile);
+                moving |= approach(&mut detection.ghost.profile, target, posture_blend);
+                self.ghosts.push(detection.ghost);
             }
         }
-        self.detections.retain(|d| d.visible || d.opacity > 0.002);
+        self.detections.retain(|d| d.visible || d.ghost.opacity > 0.002);
         moving
     }
 }
@@ -170,7 +159,7 @@ mod tests {
         home,
         net::tracks::{self, RadarTrack},
         presence::*,
-        render::{Scene, SunSettings},
+        render::{Scene, SunSettings, geometry::layout},
     };
     use core::time::Duration;
     use isthmus::glam::vec2;
@@ -222,7 +211,7 @@ mod tests {
         let ago = |seconds: f32| Instant::now().checked_sub(Duration::from_secs_f32(seconds)).unwrap();
         let mut presence = Presence::default();
         presence.ingest(&track(0.0));
-        let start = presence.detections[0].point;
+        let start = presence.detections[0].ghost.position;
         presence.received = Some(ago(1.0));
         presence.ingest(&track(0.3));
         let end = room_position(0.3, 4.0);
@@ -231,9 +220,9 @@ mod tests {
             presence.tick = Some(ago(0.1));
             presence.advance();
             let expected = start.lerp(end, frame as f32 / 10.0);
-            assert!(presence.detections[0].point.distance(expected) < 0.001, "frame {frame}");
+            assert!(presence.detections[0].ghost.position.distance(expected) < 0.001, "frame {frame}");
         }
-        assert!(presence.detections[0].point.distance(end) < 0.00001, "the glide ends on the sample");
+        assert!(presence.detections[0].ghost.position.distance(end) < 0.00001, "the glide ends on the sample");
         presence.tick = Some(ago(0.1));
         assert!(!presence.advance(), "a finished glide needs no more frames");
     }
@@ -256,10 +245,7 @@ mod tests {
     fn radar_alignment() {
         assert!(room_position(1.49, 5.19).distance(vec2(-0.52, 1.98)) < 0.00001);
         let rooms = home::rooms();
-        let vertices = rooms.iter().flat_map(|room| room.outline.iter().map(|point| room.position + *point));
-        let min = vertices.clone().fold(Vec2::splat(f32::MAX), Vec2::min);
-        let max = vertices.fold(Vec2::splat(f32::MIN), Vec2::max);
-        let origin = (min + max) * 0.5;
+        let origin = layout::origin(&rooms);
         let scene = Scene::new_at(&rooms, 1_782_043_200.0, SunSettings::default());
         let chair = scene.movers().iter().find(|mover| mover.entity_id == "desk_chair").unwrap();
         let mut presence = Presence::default();

@@ -116,7 +116,6 @@ pub enum Kind {
 /// 2700 K Planckian white, linear sRGB normalized to photometric Y=1.
 pub const DEFAULT_LIGHT_COLOR: Vec3 = Vec3::new(1.929_37, 0.805_206_9, 0.192_963_1);
 
-/// One representation for architecture and procedural furniture.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Object {
     pub pos: Vec3,
@@ -132,12 +131,10 @@ pub struct Object {
 }
 
 impl Object {
-    /// An unrotated, non-emissive object centred at `pos`.
     pub const fn new(kind: Kind, pos: Vec3, size: Vec3, material: Material) -> Self {
         Self { pos, size, rotation: Vec2::Y, kind, material, emission: 0.0, emission_color: DEFAULT_LIGHT_COLOR }
     }
 
-    /// Ceiling downlights and table lamps.
     pub const fn is_light(self) -> bool {
         matches!(self.kind, Kind::Downlight | Kind::Lamp)
     }
@@ -148,7 +145,6 @@ bitflags::bitflags! {
     pub struct Walls: u32 { const LEFT=1; const TOP=2; const RIGHT=4; const BOTTOM=8; }
 }
 
-/// A fixture and its optional Home Assistant group.
 pub struct Light {
     pub entity_id: Option<&'static str>,
     pub fixture: Object,
@@ -187,13 +183,11 @@ pub type Trigger = Arc<dyn Fn(&Inputs) -> bool + Send + Sync>;
 /// A piece of furniture that slides to a second pose whenever a condition holds; see `Room::moves`.
 pub struct Motion {
     pub(crate) furniture: usize,
-    /// A name for the object, for code that moves it directly.
     pub entity_id: &'static str,
     /// Where it ends up, relative to where it is authored, in room axes.
     pub offset: Vec3,
     /// The rotation it ends up with, in degrees.
     pub rotation: f32,
-    /// Decides, every frame, whether the object should be at its destination.
     pub trigger: Trigger,
     /// Seconds the trigger must hold before the object moves.
     pub delay: f32,
@@ -247,7 +241,6 @@ impl Room {
         self
     }
 
-    /// Sets how long the last `moves` takes to slide, in seconds.
     pub fn over(mut self, seconds: f32) -> Self {
         self.motions.last_mut().expect("over follows moves").duration = seconds.max(0.01);
         self
@@ -331,20 +324,23 @@ impl Room {
     /// Room-local ceiling fixtures with an optional shared control.
     pub fn downlights(mut self, entity_id: impl Into<Option<&'static str>>, positions: &[(f32, f32)]) -> Self {
         let entity_id = entity_id.into();
-        self.lights.extend(positions.iter().map(|&(x, y)| {
-            let pos = Vec3::new(x, y, WALL_HEIGHT - 0.032);
-            Light {
-                entity_id,
-                fixture: Object {
-                    emission_color: indoor_white(2700.0),
-                    ..Object::new(Kind::Downlight, pos, Vec3::new(0.11, 0.11, 0.032), Material::Paint)
-                },
-            }
-        }));
+        let fixture = Object {
+            emission_color: indoor_white(2700.0),
+            ..Object::new(
+                Kind::Downlight,
+                Vec3::Z * (WALL_HEIGHT - 0.032),
+                Vec3::new(0.11, 0.11, 0.032),
+                Material::Paint,
+            )
+        };
+        self.lights.extend(
+            positions
+                .iter()
+                .map(|&(x, y)| Light { entity_id, fixture: Object { pos: Vec3::new(x, y, fixture.pos.z), ..fixture } }),
+        );
         self
     }
 
-    /// A table lamp resting on a surface at the supplied room-local height.
     fn lamp(mut self, position: impl Into<Vec3>) -> Self {
         let fixture = Object::new(Kind::Lamp, position.into(), Vec3::new(0.20, 0.20, 0.40), Material::Metal);
         self.lights.push(Light { entity_id: None, fixture });
@@ -412,7 +408,6 @@ pub fn rooms() -> Vec<Room> {
     rooms
 }
 
-/// Shared wood floor; only the outer edges have walls.
 fn hall() -> Room {
     Room::new(vec2(1.35, 0.5), vec2(4.5, 1.1), Material::Floorboards)
         .walls(Walls::TOP)
@@ -509,21 +504,19 @@ fn kitchen() -> Room {
         .window_frame(vec2(window_x, 1.55), 180.0, window_width, 1.02, WINDOW_HEAD)
         .furniture_material(Kind::Counter, (-1.275, left_center, 0.0), left_worktop, -90.0, Material::Stone)
         .furniture_material(Kind::Counter, (1.475, right_center, 0.0), (right_length, 0.55, 0.9), 90.0, Material::Stone)
-        .furniture_material(Kind::KitchenSink, (0.1, 1.225, 0.0), (2.2, 0.55, 0.9), 0.0, Material::Stone)
-        .furniture_material(
+        .furniture_material(Kind::KitchenSink, (0.1, 1.225, 0.0), (2.2, 0.55, 0.9), 0.0, Material::Stone);
+    for (x, start, rotation) in
+        [(KITCHEN_LEFT_UPPER_X, KITCHEN_LEFT_UPPER_END, -90.0), (right_wall - cabinet_depth * 0.5, upper_start, 90.0)]
+    {
+        room = room.furniture_material(
             Kind::KitchenUpper,
-            (KITCHEN_LEFT_UPPER_X, f32::midpoint(KITCHEN_LEFT_UPPER_END, upper_end), upper_base),
-            (upper_end - KITCHEN_LEFT_UPPER_END, cabinet_depth, upper_height),
-            -90.0,
+            (x, f32::midpoint(start, upper_end), upper_base),
+            (upper_end - start, cabinet_depth, upper_height),
+            rotation,
             Material::Maple,
-        )
-        .furniture_material(
-            Kind::KitchenUpper,
-            (right_wall - cabinet_depth * 0.5, f32::midpoint(upper_start, upper_end), upper_base),
-            (upper_end - upper_start, cabinet_depth, upper_height),
-            90.0,
-            Material::Maple,
-        )
+        );
+    }
+    room = room
         .furniture_material(
             Kind::Fridge,
             (1.475, fridge_y, 0.0),

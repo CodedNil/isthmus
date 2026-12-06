@@ -1,10 +1,12 @@
 //! Publish Home Assistant snapshots and relay client commands.
 use super::{
-    LevelAction, LevelCommand, Light, POWER_BUCKETS, Packet, Purifier, Snapshot, access_token, radar, secret,
+    Command, LevelAction, LevelCommand, Light, POWER_BUCKETS, ParticleSample, Purifier, Snapshot, Update, access_token,
+    radar, secret,
     tracks::Track,
     websocket::{Message, Socket, Writer, invalid},
 };
 use jiff::Timestamp;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fs, io, mem, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -21,6 +23,7 @@ const HEATER_SWITCH: &str = "switch.desk_heater_switch_2";
 const HEATER_METER: &str = "sensor.desk_heater_power_2";
 const HEATER_CYCLE: Duration = Duration::from_millis(500);
 const POWER_WINDOW: i64 = 24 * 60 * 60;
+const HISTORY_ENTITIES: [&str; 3] = [POWER_ENTITY, Purifier::Lounge.pm_entity(), Purifier::Bedroom.pm_entity()];
 
 struct Config {
     url: String,
@@ -106,44 +109,42 @@ async fn publish(
     stream: TcpStream,
     mut state: watch::Receiver<Snapshot>,
     mut tracks: watch::Receiver<Vec<Track>>,
-    commands: mpsc::Sender<Packet>,
+    commands: mpsc::Sender<Command>,
     token: Option<&str>,
 ) -> io::Result<()> {
-    let io = timeout(TIMEOUT, Socket::accept_at(stream, "/", token)).await??;
-    let Socket { mut reader, mut writer } = io;
-    let first = state.borrow_and_update().clone();
-    let current = tracks.borrow_and_update().clone();
-    write_packet(&mut writer, &Packet::Snapshot(first)).await?;
-    write_packet(&mut writer, &Packet::Presence { tracks: current }).await?;
+    let Socket { mut reader, mut writer } = timeout(TIMEOUT, Socket::accept_at(stream, "/", token)).await??;
+    macro_rules! publish {
+        ($update:expr) => {{
+            let frame = serde_json::to_vec(&$update)?;
+            timeout(TIMEOUT, writer.frame(1, &frame)).await??;
+        }};
+    }
+    publish!(Update::<_, Vec<Track>>::Snapshot(&*state.borrow_and_update()));
+    publish!(Update::<Snapshot, _>::Presence { tracks: &*tracks.borrow_and_update() });
     loop {
-        // Keep partially read frames alive while the server pushes state.
-        let read = reader.message();
-        tokio::pin!(read);
-        let packet = loop {
-            tokio::select! {
-                update = state.changed() => {
-                    if update.is_err() {
-                        return Ok(());
-                    }
-                    let snapshot = state.borrow_and_update().clone();
-                    write_packet(&mut writer, &Packet::Snapshot(snapshot)).await?;
+        let packet = tokio::select! {
+            update = state.changed() => {
+                if update.is_err() {
+                    return Ok(());
                 }
-                update = tracks.changed() => {
-                    if update.is_err() {
-                        return Ok(());
-                    }
-                    let current = tracks.borrow_and_update().clone();
-                    write_packet(&mut writer, &Packet::Presence { tracks: current }).await?;
-                }
-                packet = &mut read => break packet?,
+                publish!(Update::<_, Vec<Track>>::Snapshot(&*state.borrow_and_update()));
+                continue;
             }
+            update = tracks.changed() => {
+                if update.is_err() {
+                    return Ok(());
+                }
+                publish!(Update::<Snapshot, _>::Presence { tracks: &*tracks.borrow_and_update() });
+                continue;
+            }
+            packet = reader.message() => packet?,
         };
         match packet {
             Message::Ping(payload) => writer.frame(10, &payload).await?,
             Message::Pong => {}
             Message::Close(payload) => return writer.frame(8, &payload).await,
             Message::Text(text) => {
-                let Ok(command @ (Packet::LevelCommand(_) | Packet::StopHeater)) = serde_json::from_str(&text) else {
+                let Ok(command) = serde_json::from_str(&text) else {
                     return writer.frame(8, &1008u16.to_be_bytes()).await;
                 };
                 if state.borrow().connected {
@@ -154,11 +155,11 @@ async fn publish(
     }
 }
 
-async fn write_packet(writer: &mut Writer, packet: &Packet) -> io::Result<()> {
-    timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(packet)?)).await?
+async fn send_json(writer: &mut Writer, value: &(impl Serialize + Sync)) -> io::Result<()> {
+    timeout(TIMEOUT, writer.json(value)).await?
 }
 
-async fn follow_home_assistant(config: Config, latest: watch::Sender<Snapshot>, mut incoming: mpsc::Receiver<Packet>) {
+async fn follow_home_assistant(config: Config, latest: watch::Sender<Snapshot>, mut incoming: mpsc::Receiver<Command>) {
     let mut delay = 1;
     let mut restore_at = None;
     while !incoming.is_closed() {
@@ -237,7 +238,7 @@ async fn open(config: &Config) -> io::Result<(Socket, Snapshot, Option<Timestamp
 async fn follow(
     socket: &mut Socket,
     latest: &watch::Sender<Snapshot>,
-    incoming: &mut mpsc::Receiver<Packet>,
+    incoming: &mut mpsc::Receiver<Command>,
     restore_at: &mut Option<Instant>,
     mut heater_since: Option<Timestamp>,
 ) -> io::Result<()> {
@@ -247,48 +248,48 @@ async fn follow(
     let mut awaiting_pong = false;
     let mut history_timer = interval(Duration::from_secs(300));
     history_timer.tick().await;
-    let start = request_power_history(writer, 3).await?;
+    let start = request_history(writer, 3).await?;
     let mut history = (3, start);
     let mut id = 4u64;
     let mut restoring = None;
     loop {
-        let message = reader.message();
-        tokio::pin!(message);
-        let packet = loop {
-            tokio::select! {
-                packet = &mut message => break packet?,
-                Some(request) = incoming.recv() => {
-                    let command = match request {
-                        Packet::LevelCommand(request) => level_command(&latest.borrow(), id, &request),
-                        Packet::StopHeater if restore_at.is_none() && latest.borrow().heater.heating() => {
-                            *restore_at = Some(Instant::now() + HEATER_CYCLE);
-                            Some(heater_command(id, "turn_off"))
-                        }
-                        Packet::Snapshot(_) | Packet::Presence { .. } | Packet::StopHeater => None,
-                    };
-                    if let Some(command) = command {
-                        timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(&command)?)).await??;
-                        id += 1;
+        let packet = tokio::select! {
+            packet = reader.message() => packet?,
+            Some(request) = incoming.recv() => {
+                let command = match request {
+                    Command::LevelCommand(request) => level_command(&latest.borrow(), id, &request),
+                    Command::StopHeater if restore_at.is_none() && latest.borrow().heater.heating() => {
+                        *restore_at = Some(Instant::now() + HEATER_CYCLE);
+                        Some(heater_command(id, "turn_off"))
                     }
-                }
-                () = sleep_until(restore_at.unwrap_or_else(Instant::now)), if restore_at.is_some() => {
-                    let command = heater_command(id, "turn_on");
-                    timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(&command)?)).await??;
-                    restoring = Some(id);
-                    *restore_at = Some(Instant::now() + TIMEOUT);
+                    Command::StopHeater => None,
+                };
+                if let Some(command) = command {
+                    send_json(writer, &command).await?;
                     id += 1;
                 }
-                _ = heartbeat.tick() => {
-                    if awaiting_pong {
-                        return Err(io::Error::from(io::ErrorKind::TimedOut));
-                    }
-                    timeout(TIMEOUT, writer.frame(9, b"lares")).await??;
-                    awaiting_pong = true;
+                continue;
+            }
+            () = sleep_until(restore_at.unwrap_or_else(Instant::now)), if restore_at.is_some() => {
+                let command = heater_command(id, "turn_on");
+                send_json(writer, &command).await?;
+                restoring = Some(id);
+                *restore_at = Some(Instant::now() + TIMEOUT);
+                id += 1;
+                continue;
+            }
+            _ = heartbeat.tick() => {
+                if awaiting_pong {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                _ = history_timer.tick() => {
-                    history = (id, request_power_history(writer, id).await?);
-                    id += 1;
-                }
+                timeout(TIMEOUT, writer.frame(9, b"lares")).await??;
+                awaiting_pong = true;
+                continue;
+            }
+            _ = history_timer.tick() => {
+                history = (id, request_history(writer, id).await?);
+                id += 1;
+                continue;
             }
         };
         match packet {
@@ -304,8 +305,15 @@ async fn follow(
                     restoring = None;
                 }
                 if message["type"] == "result" && message["id"] == history.0 {
-                    let samples = power_buckets(&message["result"][POWER_ENTITY], history.1);
-                    latest.send_modify(|state| state.power_history = Some(samples));
+                    let rows = &message["result"];
+                    let samples = power_buckets(&rows[POWER_ENTITY], history.1);
+                    let particles = Purifier::ALL.map(|fan| particle_samples(&rows[fan.pm_entity()], history.1));
+                    latest.send_modify(|state| {
+                        state.power_history = Some(samples);
+                        for (reading, history) in state.particulates.iter_mut().zip(particles) {
+                            reading.history = Some(history);
+                        }
+                    });
                     continue;
                 }
                 if message["type"] == "result" && message["success"] == false {
@@ -323,18 +331,39 @@ async fn follow(
     }
 }
 
-async fn request_power_history(writer: &mut Writer, id: u64) -> io::Result<i64> {
+async fn request_history(writer: &mut Writer, id: u64) -> io::Result<i64> {
     let end = Timestamp::now().as_second();
     let start = end - POWER_WINDOW;
     let timestamp = Timestamp::from_second(start).map_err(io::Error::other)?;
     let end = Timestamp::from_second(end).map_err(io::Error::other)?;
     let request = json!({
-        "id": id, "type": "history/history_during_period", "entity_ids": [POWER_ENTITY],
+        "id": id, "type": "history/history_during_period", "entity_ids": HISTORY_ENTITIES,
         "start_time": timestamp.to_string(), "end_time": end.to_string(),
         "minimal_response": true, "no_attributes": true, "significant_changes_only": false
     });
-    timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(&request)?)).await??;
+    send_json(writer, &request).await?;
     Ok(start)
+}
+
+fn particle_samples(rows: &Value, start: i64) -> Vec<ParticleSample> {
+    let mut samples: Vec<_> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let timestamp = row["lu"].as_f64().or_else(|| row["lc"].as_f64())?;
+            Some(ParticleSample {
+                time: ((timestamp - start as f64) / POWER_WINDOW as f64).clamp(0.0, 1.0) as f32,
+                value: pm_reading(row["s"].as_str()),
+            })
+        })
+        .collect();
+    samples.sort_by(|a, b| a.time.total_cmp(&b.time));
+    samples
+}
+
+fn pm_reading(value: Option<&str>) -> Option<f32> {
+    value.and_then(|value| value.parse().ok()).filter(|value| (0.0..5500.0).contains(value))
 }
 
 fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
@@ -379,26 +408,28 @@ fn level_command(state: &Snapshot, id: u64, request: &LevelCommand) -> Option<Va
         let slot = fan as usize;
         state.purifier_auto[slot] || state.purifiers[slot].is_some_and(|level| level > 0.0)
     });
-    let (service, data) = match request.action {
-        LevelAction::Toggle if fan.is_some() && fan_on => ("turn_off", None),
-        LevelAction::Toggle if fan.is_some() => ("turn_on", Some(json!({"preset_mode": "auto"}))),
-        LevelAction::Toggle => ("toggle", None),
-        LevelAction::Auto if fan.is_some() => {
-            let service = if fan_on { "set_preset_mode" } else { "turn_on" };
-            (service, Some(json!({"preset_mode": "auto"})))
+    let (service, data) = match (fan.is_some(), request.action) {
+        (true, LevelAction::Toggle) if fan_on => ("turn_off", None),
+        (true, LevelAction::Toggle | LevelAction::Auto) => {
+            (if fan_on { "set_preset_mode" } else { "turn_on" }, Some(json!({"preset_mode": "auto"})))
         }
-        LevelAction::Set(level) if adjustable && (0.0..=1.0).contains(&level) => {
-            let level = if fan.is_some() { Purifier::snap(level) } else { level };
+        (false, LevelAction::Toggle) => ("toggle", None),
+        (is_fan, LevelAction::Set(level)) if adjustable && (0.0..=1.0).contains(&level) => {
+            let level = if is_fan { Purifier::snap(level) } else { level };
             if level == 0.0 {
                 ("turn_off", None)
-            } else if fan.is_some() {
+            } else if is_fan {
                 ("set_percentage", Some(json!({"percentage": (level * 100.0).round() as u8})))
             } else {
                 ("turn_on", Some(json!({"brightness": (level * 255.0).round().max(1.0) as u8})))
             }
         }
-        LevelAction::Set(_) | LevelAction::Auto => return None,
+        _ => return None,
     };
+    Some(service_command(id, domain, entity, service, data))
+}
+
+fn service_command(id: u64, domain: &str, entity: &str, service: &str, data: Option<Value>) -> Value {
     let mut command = json!({
         "id": id, "type": "call_service", "domain": domain, "service": service,
         "target": {"entity_id": entity}
@@ -406,20 +437,19 @@ fn level_command(state: &Snapshot, id: u64, request: &LevelCommand) -> Option<Va
     if let Some(data) = data {
         command["service_data"] = data;
     }
-    Some(command)
+    command
 }
 
 fn heater_command(id: u64, service: &str) -> Value {
-    json!({"id": id, "type": "call_service", "domain": "switch", "service": service, "target": {"entity_id": HEATER_SWITCH}})
+    service_command(id, "switch", HEATER_SWITCH, service, None)
 }
 
 async fn receive(socket: &mut Socket) -> io::Result<Value> {
-    let response = timeout(TIMEOUT, socket.text()).await??;
-    Ok(serde_json::from_str(&response)?)
+    timeout(TIMEOUT, socket.json()).await?
 }
 
 async fn send(socket: &mut Socket, value: Value) -> io::Result<()> {
-    timeout(TIMEOUT, socket.writer.frame(1, &serde_json::to_vec(&value)?)).await?
+    send_json(&mut socket.writer, &value).await
 }
 
 fn light(state: &Value) -> Light {
@@ -479,16 +509,24 @@ fn apply_state(snapshot: &mut Snapshot, entity: &str, state: &Value, heater_sinc
     if let Some(fan) = Purifier::from_entity(entity) {
         let auto = value == Some("on") && state["attributes"]["preset_mode"] == "auto";
         let level = match value {
-            Some("on") => state["attributes"]["percentage"]
-                .as_u64()
-                .map(|value| value.min(100) as f32 / 100.0)
-                .or_else(|| auto.then_some(0.0)),
+            Some("on") => state["attributes"]["percentage"].as_u64().map(|value| value.min(100) as f32 / 100.0),
             Some("off") => Some(0.0),
             _ => None,
         };
         let speed_changed = mem::replace(&mut snapshot.purifiers[fan as usize], level) != level;
         let preset_changed = mem::replace(&mut snapshot.purifier_auto[fan as usize], auto) != auto;
         return speed_changed || preset_changed;
+    }
+    for fan in Purifier::ALL {
+        let reading = &mut snapshot.particulates[fan as usize];
+        if entity == fan.pm_entity() {
+            let next = pm_reading(value);
+            return mem::replace(&mut reading.current, next) != next;
+        }
+        if entity == fan.filter_entity() {
+            let next = value == Some("on");
+            return mem::replace(&mut reading.replace_filter, next) != next;
+        }
     }
     let bin = match entity {
         "sensor.recycling_bin_days" => Some(&mut snapshot.bin_days.blue),
@@ -529,11 +567,12 @@ fn apply_state(snapshot: &mut Snapshot, entity: &str, state: &Value, heater_sinc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::{BinDays, EnergyReadings, Heater};
     use tokio::sync::oneshot;
 
     async fn snapshot(client: &mut Socket, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
         loop {
-            if let Packet::Snapshot(state) = serde_json::from_str(&client.text().await.unwrap()).unwrap()
+            if let Update::Snapshot(state) = client.json::<Update>().await.unwrap()
                 && state.connected
                 && ready(&state)
             {
@@ -543,14 +582,32 @@ mod tests {
     }
 
     async fn event(peer: &mut Socket, id: &str, state: Value) {
-        send(
-            peer,
-            json!({"id": 1, "type": "event", "event": {"data": {
-                "entity_id": id, "new_state": state
-            }}}),
-        )
-        .await
-        .unwrap();
+        let state = if state.is_string() { json!({"state": state}) } else { state };
+        send(peer, json!({"id": 1, "type": "event", "event": {"data": {"entity_id": id, "new_state": state}}}))
+            .await
+            .unwrap();
+    }
+
+    async fn result(peer: &mut Socket, id: u64, value: Value) {
+        let mut response = json!({"type": "result", "id": id, "success": true});
+        if !value.is_null() {
+            response["result"] = value;
+        }
+        send(peer, response).await.unwrap();
+    }
+
+    async fn fan_service(peer: &mut Socket, service: &str, data: Value) {
+        let command = receive(peer).await.unwrap();
+        assert_eq!(command["domain"], "fan");
+        assert_eq!(command["target"]["entity_id"], Purifier::Bedroom.entity());
+        assert_eq!(command["service"], service);
+        assert_eq!(command["service_data"], data);
+    }
+
+    async fn command(client: &mut Socket, group: &str, action: LevelAction) {
+        send_json(&mut client.writer, &Command::LevelCommand(LevelCommand { group: group.into(), action }))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -568,13 +625,16 @@ mod tests {
                 assert_eq!(receive(&mut peer).await.unwrap()["access_token"], "test-token");
                 send(&mut peer, json!({"type": "auth_ok"})).await.unwrap();
                 assert_eq!(receive(&mut peer).await.unwrap()["type"], "subscribe_events");
-                send(&mut peer, json!({"id": 1, "type": "result", "success": true})).await.unwrap();
+                result(&mut peer, 1, Value::Null).await;
                 assert_eq!(receive(&mut peer).await.unwrap()["type"], "get_states");
-                send(
+                result(
                     &mut peer,
-                    json!({"id": 2, "type": "result", "success": true, "result": [
+                    2,
+                    json!([
                         {"entity_id": "light.kitchen", "state": "off", "attributes": {"friendly_name": "Kitchen"}},
-                        {"entity_id": Purifier::Lounge.entity(), "state": "on", "attributes": {"percentage": 20}},
+                        {"entity_id": Purifier::Lounge.entity(), "state": "on", "attributes": {"percentage": 60, "preset_mode": "auto"}},
+                        {"entity_id": Purifier::Lounge.pm_entity(), "state": "0"},
+                        {"entity_id": Purifier::Lounge.filter_entity(), "state": "on"},
                         {"entity_id": Purifier::Bedroom.entity(), "state": "off", "attributes": {"percentage": 20}},
                         {"entity_id": "sensor.smart_meter_electricity_power", "state": "389"},
                         {"entity_id": "sensor.smart_meter_electricity_import_today", "state": "23.2"},
@@ -583,37 +643,38 @@ mod tests {
                         {"entity_id": "sensor.black_bin_days", "state": "9"},
                         {"entity_id": HEATER_METER, "state": "0.6"},
                         {"entity_id": HEATER_SWITCH, "state": "on"}
-                    ]}),
+                    ]),
                 )
-                .await
-                .unwrap();
+                .await;
 
                 let history = receive(&mut peer).await.unwrap();
                 assert_eq!(history["type"], "history/history_during_period");
-                assert_eq!(history["entity_ids"], json!([POWER_ENTITY]));
+                assert_eq!(history["entity_ids"], json!(HISTORY_ENTITIES));
                 let start = history["start_time"].as_str().unwrap().parse::<Timestamp>().unwrap().as_second();
-                send(
+                result(
                     &mut peer,
-                    json!({"id": 3, "type": "result", "success": true, "result": {
-                        (POWER_ENTITY): [{"s": "120", "lu": start}, {"s": "300", "lu": start + 300},
-                                       {"s": "unavailable", "lu": start + 600}]
-                    }}),
+                    3,
+                    json!({(POWER_ENTITY): [
+                        {"s": "120", "lu": start}, {"s": "300", "lu": start + 300},
+                        {"s": "unavailable", "lu": start + 600}
+                    ], (Purifier::Lounge.pm_entity()): [
+                        {"s": "0", "lu": start}, {"s": "unavailable", "lu": start + POWER_WINDOW / 2}
+                    ]}),
                 )
-                .await
-                .unwrap();
+                .await;
                 let command = receive(&mut peer).await.unwrap();
                 assert_eq!(
                     command,
                     json!({"id": 4, "type": "call_service", "domain": "light", "service": "turn_on",
                         "target": {"entity_id": "light.kitchen"}, "service_data": {"brightness": 128}})
                 );
-                send(&mut peer, json!({"type": "result", "id": 4, "success": true})).await.unwrap();
-                event(&mut peer, "light.kitchen", json!({"state": "on"})).await;
+                result(&mut peer, 4, Value::Null).await;
+                event(&mut peer, "light.kitchen", json!("on")).await;
                 pending_seen.await.unwrap();
-                event(&mut peer, "sensor.desk_heater_power_2", json!({"state": "861"})).await;
-                event(&mut peer, "sensor.recycling_bin_days", json!({"state": "0"})).await;
-                event(&mut peer, "sensor.black_bin_days", json!({"state": "unavailable"})).await;
-                event(&mut peer, POWER_ENTITY, json!({"state": "409"})).await;
+                event(&mut peer, HEATER_METER, json!("861")).await;
+                event(&mut peer, "sensor.recycling_bin_days", json!("0")).await;
+                event(&mut peer, "sensor.black_bin_days", json!("unavailable")).await;
+                event(&mut peer, POWER_ENTITY, json!("409")).await;
                 event(
                     &mut peer,
                     "light.kitchen",
@@ -629,21 +690,18 @@ mod tests {
                 let off = receive(&mut peer).await.unwrap();
                 let started = Instant::now();
                 assert_eq!(off, heater_command(off["id"].as_u64().unwrap(), "turn_off"));
-                event(&mut peer, HEATER_SWITCH, json!({"state": "off"})).await;
-                event(&mut peer, HEATER_METER, json!({"state": "861"})).await;
+                event(&mut peer, HEATER_SWITCH, json!("off")).await;
+                event(&mut peer, HEATER_METER, json!("861")).await;
                 let on = receive(&mut peer).await.unwrap();
                 assert!(started.elapsed() >= HEATER_CYCLE.saturating_sub(Duration::from_millis(50)));
                 assert_eq!(on, heater_command(on["id"].as_u64().unwrap(), "turn_on"));
-                send(&mut peer, json!({"type": "result", "id": on["id"], "success": true})).await.unwrap();
+                result(&mut peer, on["id"].as_u64().unwrap(), Value::Null).await;
                 event(&mut peer, HEATER_SWITCH, json!({"state": "on", "last_changed":"2026-12-06T12:00:01Z"})).await;
                 event(&mut peer, HEATER_METER, json!({"state": "861", "last_changed":"2026-12-06T12:00:00Z"})).await;
-                event(&mut peer, POWER_ENTITY, json!({"state": "410"})).await;
+                event(&mut peer, POWER_ENTITY, json!("410")).await;
                 stale_seen.await.unwrap();
                 event(&mut peer, HEATER_METER, json!({"state": "0.6", "last_changed":"2026-12-06T12:00:04Z"})).await;
-                let fan = receive(&mut peer).await.unwrap();
-                assert_eq!(fan["service"], "turn_on");
-                assert_eq!(fan["target"]["entity_id"], Purifier::Bedroom.entity());
-                assert_eq!(fan["service_data"]["preset_mode"], "auto");
+                fan_service(&mut peer, "turn_on", json!({"preset_mode": "auto"})).await;
                 event(
                     &mut peer,
                     Purifier::Bedroom.entity(),
@@ -652,16 +710,10 @@ mod tests {
                     }}),
                 )
                 .await;
-                let fan = receive(&mut peer).await.unwrap();
-                assert_eq!(fan["domain"], "fan");
-                assert_eq!(fan["target"]["entity_id"], Purifier::Bedroom.entity());
-                assert_eq!(fan["service"], "set_percentage");
-                assert_eq!(fan["service_data"]["percentage"], 70);
+                fan_service(&mut peer, "set_percentage", json!({"percentage": 70})).await;
                 event(&mut peer, Purifier::Bedroom.entity(), json!({"state": "on", "attributes": {"percentage": 70}}))
                     .await;
-                let fan = receive(&mut peer).await.unwrap();
-                assert_eq!(fan["service"], "set_preset_mode");
-                assert_eq!(fan["service_data"]["preset_mode"], "auto");
+                fan_service(&mut peer, "set_preset_mode", json!({"preset_mode": "auto"})).await;
                 event(
                     &mut peer,
                     Purifier::Bedroom.entity(),
@@ -695,11 +747,10 @@ mod tests {
                 ));
             }
             let mut client = Socket::connect_at(&authority, "/", Some("test-lares-token")).await.unwrap();
-            let Packet::Snapshot(initial) = serde_json::from_str(&client.text().await.unwrap()).unwrap() else {
+            let Update::Snapshot(initial) = client.json::<Update>().await.unwrap() else {
                 panic!("expected snapshot");
             };
-            let Packet::Presence { tracks } = serde_json::from_str::<Packet>(&client.text().await.unwrap()).unwrap()
-            else {
+            let Update::Presence { tracks } = client.json::<Update>().await.unwrap() else {
                 panic!("expected presence");
             };
             assert_eq!(tracks[0].id, 7);
@@ -710,23 +761,26 @@ mod tests {
                 snapshot(&mut client, |state| state.power_history.is_some()).await
             };
             assert_eq!(initial.lights["light.kitchen"].level.map(f32::to_bits), Some(0.0f32.to_bits()));
-            assert_eq!(initial.energy.watts.map(f32::to_bits), Some(389.0f32.to_bits()));
-            assert_eq!(initial.energy.today_kwh.map(f32::to_bits), Some(23.2f32.to_bits()));
-            assert_eq!(initial.energy.today_gbp.map(f32::to_bits), Some(7.71f32.to_bits()));
-            assert!(initial.heater.powered);
-            assert_eq!(initial.heater.watts.map(f32::to_bits), Some(0.6f32.to_bits()));
-            assert_eq!(initial.bin_days.blue, Some(2));
-            assert_eq!(initial.bin_days.black, Some(9));
-            assert_eq!(initial.purifiers, [Some(0.2), Some(0.0)]);
+            assert_eq!(initial.energy, EnergyReadings {
+                watts: Some(389.0),
+                today_kwh: Some(23.2),
+                today_gbp: Some(7.71)
+            });
+            assert_eq!(initial.heater, Heater { powered: true, watts: Some(0.6) });
+            assert_eq!(initial.bin_days, BinDays { blue: Some(2), black: Some(9) });
+            assert_eq!(initial.purifiers, [Some(0.6), Some(0.0)]);
+            assert!(initial.purifier_auto[0]);
+            assert_eq!(initial.particulates[0].current, Some(0.0));
+            assert!(initial.particulates[0].replace_filter);
+            assert_eq!(initial.particulates[0].history.as_deref(), Some([
+                ParticleSample { time: 0.0, value: Some(0.0) },
+                ParticleSample { time: 0.5, value: None },
+            ].as_slice()));
             let history = initial.power_history.unwrap();
             assert_eq!(history.len(), POWER_BUCKETS);
             assert_eq!(history[0].map(f32::to_bits), Some(210.0f32.to_bits()));
             assert!(history[1].is_none());
-            let command = Packet::LevelCommand(LevelCommand {
-                group: "light.local_kitchen".into(),
-                action: LevelAction::Set(0.5),
-            });
-            write_packet(&mut client.writer, &command).await.unwrap();
+            command(&mut client, "light.local_kitchen", LevelAction::Set(0.5)).await;
             let pending = snapshot(&mut client, |state| state.lights["light.kitchen"].awaiting_brightness).await;
             assert!(pending.lights["light.kitchen"].level.is_none());
             received_pending.send(()).unwrap();
@@ -736,28 +790,18 @@ mod tests {
             assert_eq!(changed.heater.watts.map(f32::to_bits), Some(861.0f32.to_bits()));
             assert_eq!(changed.bin_days.blue, Some(0));
             assert_eq!(changed.bin_days.black, None);
-            write_packet(
-                &mut client.writer,
-                &Packet::LevelCommand(LevelCommand {
-                    group: "light.local_kitchen".into(),
-                    action: LevelAction::Toggle,
-                }),
-            )
-            .await
-            .unwrap();
-            write_packet(&mut client.writer, &Packet::StopHeater).await.unwrap();
-            write_packet(&mut client.writer, &Packet::StopHeater).await.unwrap();
+            command(&mut client, "light.local_kitchen", LevelAction::Toggle).await;
+            send_json(&mut client.writer, &Command::StopHeater).await.unwrap();
+            send_json(&mut client.writer, &Command::StopHeater).await.unwrap();
             let stale = snapshot(&mut client, |state| state.energy.watts == Some(410.0)).await;
             assert!(stale.heater.powered && stale.heater.watts.is_none());
             received_stale.send(()).unwrap();
             snapshot(&mut client, |state| state.heater.powered && state.heater.watts == Some(0.6)).await;
-            let command =
-                |action| Packet::LevelCommand(LevelCommand { group: Purifier::Bedroom.entity().into(), action });
-            write_packet(&mut client.writer, &command(LevelAction::Toggle)).await.unwrap();
+            command(&mut client, Purifier::Bedroom.entity(), LevelAction::Toggle).await;
             snapshot(&mut client, |state| state.purifier_auto[1]).await;
-            write_packet(&mut client.writer, &command(LevelAction::Set(0.66))).await.unwrap();
+            command(&mut client, Purifier::Bedroom.entity(), LevelAction::Set(0.66)).await;
             snapshot(&mut client, |state| state.purifiers[Purifier::Bedroom as usize] == Some(0.7)).await;
-            write_packet(&mut client.writer, &command(LevelAction::Auto)).await.unwrap();
+            command(&mut client, Purifier::Bedroom.entity(), LevelAction::Auto).await;
             snapshot(&mut client, |state| state.purifier_auto[1]).await;
             received_restored.send(()).unwrap();
             home_assistant.await.unwrap();

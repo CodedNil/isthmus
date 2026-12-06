@@ -59,43 +59,40 @@ fn degrees(temperature: Option<f32>) -> String {
 
 impl From<Response> for Forecast {
     fn from(response: Response) -> Self {
+        let Response { current, hourly, daily } = response;
         let weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        let today = response.daily.time.first().map(String::as_str);
+        let today = daily.time.first().map(String::as_str);
         Self {
-            current: condition(response.current.weather_code.unwrap_or_default()),
+            current: condition(current.weather_code.unwrap_or_default()),
             today: array::from_fn(|slot| {
                 let label = format!("{:02}:00", slot * 4);
                 let index = today.and_then(|day| {
-                    response
-                        .hourly
+                    hourly
                         .time
                         .iter()
                         .position(|time| time.get(..10) == Some(day) && time.get(11..16) == Some(label.as_str()))
                 });
                 ForecastSlot {
                     label,
-                    temperature: degrees(index.and_then(|i| response.hourly.temperature_2m.get(i).copied().flatten())),
+                    temperature: degrees(index.and_then(|i| hourly.temperature_2m.get(i).copied().flatten())),
                     weather: condition(
-                        index.and_then(|i| response.hourly.weather_code.get(i).copied().flatten()).unwrap_or_default(),
+                        index.and_then(|i| hourly.weather_code.get(i).copied().flatten()).unwrap_or_default(),
                     ),
-                    daylight: f32::from(
-                        index.and_then(|i| response.hourly.is_day.get(i).copied().flatten()).unwrap_or(1),
-                    ),
+                    daylight: f32::from(index.and_then(|i| hourly.is_day.get(i).copied().flatten()).unwrap_or(1)),
                 }
             }),
             week: array::from_fn(|index| ForecastSlot {
-                label: response
-                    .daily
+                label: daily
                     .time
                     .get(index)
                     .and_then(|date| date.parse::<Date>().ok())
                     .map_or_else(|| "—".into(), |day| weekday[day.weekday().to_monday_zero_offset() as usize].into()),
                 temperature: format!(
                     "{}/{}",
-                    degrees(response.daily.temperature_2m_max.get(index).copied().flatten()),
-                    degrees(response.daily.temperature_2m_min.get(index).copied().flatten()),
+                    degrees(daily.temperature_2m_max.get(index).copied().flatten()),
+                    degrees(daily.temperature_2m_min.get(index).copied().flatten()),
                 ),
-                weather: condition(response.daily.weather_code.get(index).copied().flatten().unwrap_or_default()),
+                weather: condition(daily.weather_code.get(index).copied().flatten().unwrap_or_default()),
                 daylight: 1.0,
             }),
         }

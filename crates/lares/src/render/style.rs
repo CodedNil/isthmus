@@ -197,7 +197,6 @@ impl Mark {
         }]
     }
 
-    /// Match the exterior wall offset and seat the glass on the lowered sill.
     pub fn window(self) -> [Self; 2] {
         let q = self.quad;
         let center = q.center + q.axis.perp() * ((q.size.y - WALL_THICKNESS) * 0.5);
@@ -321,10 +320,6 @@ impl Mark {
         matches!(self.material, Material::Maple | Material::MapleHorizontal)
     }
 
-    pub const fn is_stone(self) -> bool {
-        matches!(self.material, Material::Stone)
-    }
-
     pub fn is_wood(self) -> bool {
         self.is_maple()
             || self.material == Material::Wood
@@ -388,7 +383,7 @@ pub fn wall_top(point: Vec2, pixel: f32, exterior: f32) -> Vec3 {
     plaster.lerp(stone, exterior)
 }
 
-fn band(x: f32, width: f32, pixel: f32) -> f32 {
+pub(super) fn band(x: f32, width: f32, pixel: f32) -> f32 {
     coverage(x.abs() - width, pixel)
 }
 
@@ -424,12 +419,8 @@ pub fn floor_sample(mark: Mark, p: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4,
     }
 }
 
-fn inset(point: Vec2, center: Vec2, size: Vec2, radius: f32, pixel: f32) -> f32 {
+pub(super) fn inset(point: Vec2, center: Vec2, size: Vec2, radius: f32, pixel: f32) -> f32 {
     coverage(Shape::rounded_rect(Quad::new(center, size, Vec2::X), radius).distance_at(point), pixel)
-}
-
-pub fn fixture(mark: Mark, distance: f32, pixel: f32) -> Vec3 {
-    fixture_lens(mark.radius, mark.emission, distance, pixel)
 }
 
 pub fn fixture_lens(radius: f32, emission: Vec3, distance: f32, pixel: f32) -> Vec3 {
@@ -449,6 +440,14 @@ pub fn radiator_flutes(along: f32, pixel: f32) -> f32 {
 pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f32) -> (Vec4, Vec4) {
     let q = mark.quad;
     let p = q.local(point);
+    if is_plant(mark.kind) {
+        let size = q.size.min_element();
+        let cap_sweep = lean * (WALL_TOP - mark.top);
+        let from = mark.plant_clearance.xy() - cap_sweep.max(Vec2::ZERO);
+        let to = mark.plant_clearance.zw() + cap_sweep.min(Vec2::ZERO);
+        let clearance = (from.extend(to.x).extend(to.y) / size).max(Vec4::splat(0.08));
+        return (paint_plant(mark.kind, mark.material, p / size, pixel / size, q.axis, clearance), Vec4::ZERO);
+    }
     let uv = p / q.size;
     let rim = band(distance + 0.018, 0.006, pixel);
     let bevel = (1.0 + distance / 0.034).clamp(0.0, 1.0);
@@ -468,9 +467,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let edge_light = p.normalize_or_zero().dot(vec2(-0.49, -0.87));
             color *= 1.0 + bevel * (edge_light * 0.25 - 0.13);
         }
-        Kind::Bed => {
-            color *= woven(p, pixel, 0.0072);
-        }
+        Kind::Bed => color *= woven(p, pixel, 0.0072),
         Kind::BedPillow => {
             let puff = (1.0 + distance / 0.070).clamp(0.0, 1.0);
             let piping = band(distance + 0.010, 0.0018, pixel);
@@ -485,9 +482,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let duvet = color * woven(p, pixel, 0.0082) * (1.0 - 0.10 * band(distance + 0.013, 0.0024, pixel));
             color = duvet.lerp(cream, coverage(edge, pixel)) * drape(uv);
         }
-        Kind::Headboard => {
-            color *= woven(p, pixel, 0.0095);
-        }
+        Kind::Headboard => color *= woven(p, pixel, 0.0095),
         Kind::Sofa => color *= woven(p, pixel, 0.0096),
         Kind::SofaCushion | Kind::Ottoman => {
             let bevel = (1.0 + distance / 0.052).clamp(0.0, 1.0);
@@ -556,9 +551,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let inset = coverage(distance + 0.014, pixel);
             color *= 1.0 - inset * radiator_flutes(p.x, pixel) * 0.23;
         }
-        Kind::Boiler => {
-            color += Vec3::splat(0.09) * band(distance + 0.018, 0.0036, pixel);
-        }
+        Kind::Boiler => color += Vec3::splat(0.09) * band(distance + 0.018, 0.0036, pixel),
         Kind::TowerFan => {
             let panel = inset(p, vec2(0.0, -0.018), vec2(0.075, 0.036), 0.013, pixel);
             let dial = Shape::circle(vec2(0.0, -0.018), 0.009).distance_at(p);
@@ -623,14 +616,6 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             if mat.max(stand) > 0.5 {
                 finish = Vec4::ZERO;
             }
-        }
-        _ if is_plant(mark.kind) => {
-            let size = q.size.min_element();
-            let cap_sweep = lean * (WALL_TOP - mark.top);
-            let from = mark.plant_clearance.xy() - cap_sweep.max(Vec2::ZERO);
-            let to = mark.plant_clearance.zw() + cap_sweep.min(Vec2::ZERO);
-            let clearance = (from.extend(to.x).extend(to.y) / size).max(Vec4::splat(0.08));
-            return (paint_plant(mark.kind, mark.material, p / size, pixel / size, q.axis, clearance), Vec4::ZERO);
         }
         _ => {}
     }

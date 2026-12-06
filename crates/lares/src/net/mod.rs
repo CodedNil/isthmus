@@ -35,11 +35,25 @@ pub struct Snapshot {
     pub bin_days: BinDays,
     pub purifiers: [Option<f32>; 2],
     pub purifier_auto: [bool; 2],
+    pub particulates: [Particulates; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_history: Option<Vec<Option<f32>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Particulates {
+    pub current: Option<f32>,
+    pub replace_filter: bool,
+    pub history: Option<Vec<ParticleSample>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ParticleSample {
+    pub time: f32,
+    pub value: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purifier {
     Lounge,
     Bedroom,
@@ -52,6 +66,22 @@ impl Purifier {
         match self {
             Self::Lounge => "fan.lounge_starkvind_purifier_table_fan",
             Self::Bedroom => "fan.bedroom_starkvind_purifier_fan",
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) const fn pm_entity(self) -> &'static str {
+        match self {
+            Self::Lounge => "sensor.lounge_starkvind_purifier_table_pm2_5",
+            Self::Bedroom => "sensor.bedroom_starkvind_purifier_pm2_5",
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) const fn filter_entity(self) -> &'static str {
+        match self {
+            Self::Lounge => "binary_sensor.lounge_starkvind_purifier_table_replace_filter",
+            Self::Bedroom => "binary_sensor.bedroom_starkvind_purifier_replace_filter",
         }
     }
 
@@ -93,7 +123,7 @@ impl Snapshot {
     pub(crate) fn adjustable(&self, entity: &str) -> bool {
         Purifier::from_entity(entity).map_or_else(
             || self.light(entity).is_some(),
-            |fan| self.connected && self.purifiers[fan as usize].is_some(),
+            |fan| self.connected && (self.purifier_auto[fan as usize] || self.purifiers[fan as usize].is_some()),
         )
     }
 
@@ -110,9 +140,14 @@ impl Snapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum Packet {
-    Snapshot(Snapshot),
-    Presence { tracks: Vec<tracks::Track> },
+pub(crate) enum Update<State = Snapshot, Tracks = Vec<tracks::Track>> {
+    Snapshot(State),
+    Presence { tracks: Tracks },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Command {
     LevelCommand(LevelCommand),
     StopHeater,
 }

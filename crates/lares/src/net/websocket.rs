@@ -1,4 +1,7 @@
 //! Native RFC 6455 text connections for the Home Assistant and Lares links.
+use serde::Serialize;
+#[cfg(feature = "server")]
+use serde::de::DeserializeOwned;
 use std::{
     fs::File,
     io::{self, Read},
@@ -36,11 +39,13 @@ pub(super) struct Reader {
     stream: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     expect_mask: bool,
     partial: Option<Vec<u8>>,
+    frame: Vec<u8>,
 }
 
 pub(super) struct Writer {
     stream: Box<dyn AsyncWrite + Send + Unpin>,
     entropy: Option<File>,
+    buffer: Vec<u8>,
 }
 
 pub(super) enum Message {
@@ -64,8 +69,13 @@ impl Socket {
     ) -> io::Result<Self> {
         let entropy = client.then(|| File::open("/dev/urandom")).transpose()?;
         Ok(Self {
-            reader: Reader { stream: BufReader::new(Box::new(read)), expect_mask: !client, partial: None },
-            writer: Writer { stream: Box::new(write), entropy },
+            reader: Reader {
+                stream: BufReader::new(Box::new(read)),
+                expect_mask: !client,
+                partial: None,
+                frame: Vec::new(),
+            },
+            writer: Writer { stream: Box::new(write), entropy, buffer: Vec::new() },
         })
     }
 
@@ -164,10 +174,10 @@ impl Socket {
     }
 
     #[cfg(feature = "server")]
-    pub async fn text(&mut self) -> io::Result<String> {
+    pub async fn json<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         loop {
             match self.reader.message().await? {
-                Message::Text(text) => return Ok(text),
+                Message::Text(text) => return Ok(serde_json::from_str(&text)?),
                 Message::Ping(data) => self.writer.frame(10, &data).await?,
                 Message::Pong => {}
                 Message::Close(data) => {
@@ -182,52 +192,63 @@ impl Socket {
 impl Reader {
     async fn header(&mut self) -> io::Result<String> {
         let mut bytes = Vec::new();
-        while bytes.len() < MAX_HEADER {
-            let available = self.stream.fill_buf().await?;
-            if available.is_empty() {
-                return Err(invalid("incomplete WebSocket handshake"));
-            }
-            let length = available.iter().position(|&b| b == b'\n').map_or(available.len(), |at| at + 1);
-            if bytes.len() + length > MAX_HEADER {
-                break;
-            }
-            bytes.extend_from_slice(&available[..length]);
-            self.stream.consume(length);
+        let mut stream = (&mut self.stream).take(MAX_HEADER as u64);
+        while stream.read_until(b'\n', &mut bytes).await? > 0 {
             if bytes.ends_with(b"\r\n\r\n") {
                 return String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
             }
         }
-        Err(invalid("WebSocket handshake too large"))
+        Err(invalid(if stream.limit() == 0 {
+            "WebSocket handshake too large"
+        } else {
+            "incomplete WebSocket handshake"
+        }))
+    }
+
+    // Every byte consumed from the stream is kept across a cancelled read.
+    async fn fill(&mut self, length: usize) -> io::Result<()> {
+        while self.frame.len() < length {
+            let bytes = self.stream.fill_buf().await?;
+            if bytes.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let count = bytes.len().min(length - self.frame.len());
+            self.frame.extend_from_slice(&bytes[..count]);
+            self.stream.consume(count);
+        }
+        Ok(())
     }
 
     pub async fn message(&mut self) -> io::Result<Message> {
         loop {
-            let flags = self.stream.read_u8().await?;
-            let size = self.stream.read_u8().await?;
+            self.fill(2).await?;
+            let flags = self.frame[0];
+            let size = self.frame[1];
             let finished = flags & 0x80 != 0;
             let opcode = flags & 0x0f;
             let masked = size & 0x80 != 0;
             if flags & 0x70 != 0 || masked != self.expect_mask || (opcode >= 8 && (!finished || size & 127 > 125)) {
                 return Err(invalid("invalid WebSocket frame"));
             }
-            let length = match size & 127 {
-                126 => u64::from(self.stream.read_u16().await?),
-                127 => self.stream.read_u64().await?,
-                small => u64::from(small),
+            let (header, inline_length) = match size & 127 {
+                126 => (4, 0),
+                127 => (10, 0),
+                small => (2, u64::from(small)),
             };
+            self.fill(header).await?;
+            let length =
+                self.frame[2..header].iter().fold(inline_length, |value, &byte| (value << 8) | u64::from(byte));
             let partial_len = self.partial.as_ref().map_or(0, Vec::len);
             if length > MAX_MESSAGE as u64 || opcode < 8 && partial_len + length as usize > MAX_MESSAGE {
                 return Err(invalid("WebSocket message too large"));
             }
-            let mut mask = [0; 4];
+            let payload_start = header + if masked { 4 } else { 0 };
+            self.fill(payload_start + length as usize).await?;
+            let mut payload = self.frame.split_off(payload_start);
             if masked {
-                self.stream.read_exact(&mut mask).await?;
+                mask_bytes(&mut payload, self.frame[header..payload_start].try_into().expect("frame mask"));
             }
-            let mut payload = vec![0; length as usize];
-            self.stream.read_exact(&mut payload).await?;
-            if masked {
-                mask_bytes(&mut payload, mask);
-            }
+            self.frame.clear();
             match opcode {
                 0 => {
                     let partial = self.partial.as_mut().ok_or_else(|| invalid("unexpected WebSocket continuation"))?;
@@ -252,9 +273,15 @@ impl Reader {
 }
 
 impl Writer {
+    pub async fn json(&mut self, value: &(impl Serialize + Sync)) -> io::Result<()> {
+        self.frame(1, &serde_json::to_vec(value)?).await
+    }
+
     pub async fn frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let masked = if self.entropy.is_some() { 0x80 } else { 0 };
-        let mut bytes = Vec::with_capacity(14 + payload.len());
+        let bytes = &mut self.buffer;
+        bytes.clear();
+        bytes.reserve(14 + payload.len());
         bytes.push(0x80 | opcode);
         match payload.len() {
             length @ 0..=125 => bytes.push(masked | length as u8),
@@ -277,7 +304,7 @@ impl Writer {
         } else {
             bytes.extend(payload);
         }
-        self.stream.write_all(&bytes).await?;
+        self.stream.write_all(bytes).await?;
         self.stream.flush().await
     }
 }
@@ -366,6 +393,25 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
+    use tokio::io::{duplex, split};
+
+    #[tokio::test]
+    async fn partial_frame() {
+        let (mut peer, stream) = duplex(256);
+        let (read, write) = split(stream);
+        let mut reader = Socket::from_halves(read, write, true).unwrap().reader;
+        let payload = "a".repeat(126);
+        peer.write_all(&[0x81, 126, 0]).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = reader.message() => panic!("incomplete header"),
+            () = ready(()) => {}
+        }
+        peer.write_all(&[126]).await.unwrap();
+        peer.write_all(payload.as_bytes()).await.unwrap();
+        assert!(matches!(reader.message().await.unwrap(), Message::Text(text) if text == payload));
+    }
 
     #[test]
     fn websocket_handshake() {

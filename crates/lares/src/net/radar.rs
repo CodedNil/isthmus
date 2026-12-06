@@ -35,25 +35,23 @@ async fn stream(authority: &str, latest: &watch::Sender<Vec<RadarTrack>>) {
     let mut last_message = Instant::now();
     let mut last_track = last_message;
     loop {
-        let next = reader.message();
-        tokio::pin!(next);
-        let packet = loop {
-            tokio::select! {
-                _ = renew.tick() => {
-                    if writer.frame(1, LIVE_TRACK).await.is_err() {
-                        return;
-                    }
+        let packet = tokio::select! {
+            _ = renew.tick() => {
+                if writer.frame(1, LIVE_TRACK).await.is_err() {
+                    return;
                 }
-                _ = watchdog.tick() => {
-                    if last_message.elapsed() >= Duration::from_secs(50) {
-                        return;
-                    }
-                    if last_track.elapsed() >= STALE && !latest.borrow().is_empty() {
-                        latest.send_replace(Vec::new());
-                    }
-                }
-                message = &mut next => break message,
+                continue;
             }
+            _ = watchdog.tick() => {
+                if last_message.elapsed() >= Duration::from_secs(50) {
+                    return;
+                }
+                if last_track.elapsed() >= STALE && !latest.borrow().is_empty() {
+                    latest.send_replace(Vec::new());
+                }
+                continue;
+            }
+            message = reader.message() => message,
         };
         match packet {
             Ok(Message::Text(text)) => {

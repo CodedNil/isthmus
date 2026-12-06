@@ -2,7 +2,7 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{BinDays, EnergyReadings, Heater, Purifier, Snapshot, outdoor::Forecast},
+    net::{BinDays, EnergyReadings, Heater, Particulates, Purifier, Snapshot, outdoor::Forecast},
     render::{
         Perspective, Sun, SunSettings,
         light::photometry,
@@ -24,7 +24,6 @@ struct ControlledLight {
 
 pub struct Scene {
     pub(crate) room_regions: Vec<RoomRegion>,
-    pub(crate) room_glows: Vec<f32>,
     pub(crate) floors: Vec<Object>,
     pub(crate) walls: Vec<Object>,
     pub(crate) wall_faces: Vec<Object>,
@@ -38,9 +37,11 @@ pub struct Scene {
     pub(crate) purifiers: [Option<usize>; 2],
     purifier_levels: [Option<f32>; 2],
     purifier_auto: [bool; 2],
+    pub(crate) particulates: [Particulates; 2],
     pub(crate) bin_days: BinDays,
     pub(crate) power_meter: Option<(Vec2, usize)>,
     pub energy: EnergyReadings,
+    pub(crate) power_revision: u64,
     pub(crate) power_history: Option<Vec<Option<f32>>>,
     light_entities: Vec<ControlledLight>,
     movers: Vec<Mover>,
@@ -54,6 +55,7 @@ pub struct Scene {
 pub struct RoomRegion {
     pub outline: Vec<Vec2>,
     pub bounds: Rect,
+    pub glow: f32,
 }
 
 impl RoomRegion {
@@ -92,7 +94,7 @@ impl Scene {
                     .fold(Rect::new(Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |bounds, point| {
                         Rect::new(bounds.min.min(point), bounds.max.max(point))
                     });
-                RoomRegion { outline, bounds }
+                RoomRegion { outline, bounds, glow: 0.0 }
             })
             .collect();
         let (floors, walls, wall_faces) = layout::compile(rooms, origin);
@@ -151,7 +153,6 @@ impl Scene {
             room_regions.iter().position(|room| room.contains(anchor)).map(|index| (anchor, index))
         });
         Self {
-            room_glows: vec![0.0; room_regions.len()],
             room_regions,
             bounds: if floors.is_empty() { (-Vec2::ONE, Vec2::ONE) } else { bounds },
             entrance,
@@ -161,6 +162,7 @@ impl Scene {
             purifiers,
             purifier_levels: [None; 2],
             purifier_auto: [false; 2],
+            particulates: Default::default(),
             bin_days: BinDays::default(),
             floors,
             walls,
@@ -169,6 +171,7 @@ impl Scene {
             objects,
             power_meter,
             energy: EnergyReadings::default(),
+            power_revision: 0,
             power_history: None,
             movers,
             light_entities,
@@ -226,8 +229,12 @@ impl Scene {
     pub(crate) fn control_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
         let lights = self.light_entities.iter().filter_map(|light| Some((light.index, light.entity, light.dimmable?)));
         let fans = Purifier::ALL.into_iter().filter_map(|fan| {
-            self.purifier_levels[fan as usize]?;
-            Some((self.purifiers[fan as usize]?, fan.entity(), true))
+            let slot = fan as usize;
+            (self.purifier_auto[slot] || self.purifier_levels[slot].is_some()).then_some((
+                self.purifiers[slot]?,
+                fan.entity(),
+                true,
+            ))
         });
         lights
             .chain(fans)
@@ -256,6 +263,10 @@ impl Scene {
         self.purifier_auto[fan as usize]
     }
 
+    pub(crate) const fn purifier_speed(&self, fan: Purifier) -> Option<f32> {
+        self.purifier_levels[fan as usize]
+    }
+
     pub(crate) fn airflow(&self) -> Vec3 {
         Vec3::new(
             f32::from(u8::from(self.heater_active())),
@@ -282,9 +293,19 @@ impl Scene {
         self.heater_state = snapshot.connected.then_some(snapshot.heater);
         self.purifier_levels = if snapshot.connected { snapshot.purifiers } else { [None; 2] };
         self.purifier_auto = if snapshot.connected { snapshot.purifier_auto } else { [false; 2] };
+        for (reading, next) in self.particulates.iter_mut().zip(&snapshot.particulates) {
+            reading.current = next.current;
+            reading.replace_filter = next.replace_filter;
+            if reading.history != next.history {
+                reading.history.clone_from(&next.history);
+            }
+        }
         self.bin_days = snapshot.bin_days;
         self.energy = snapshot.energy;
-        self.power_history.clone_from(&snapshot.power_history);
+        if self.power_history != snapshot.power_history {
+            self.power_history.clone_from(&snapshot.power_history);
+            self.power_revision = self.power_revision.wrapping_add(1);
+        }
         let mut changed = false;
         for control in &mut self.light_entities {
             let light = snapshot.light(control.entity);

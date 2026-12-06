@@ -8,8 +8,8 @@ use isthmus_2d::Rect;
 
 pub fn origin(rooms: &[Room]) -> Vec2 {
     let vertices = rooms.iter().flat_map(|r| r.outline.iter().map(|p| r.position + *p));
-    let min = vertices.clone().fold(Vec2::splat(f32::MAX), Vec2::min);
-    let max = vertices.fold(Vec2::splat(f32::MIN), Vec2::max);
+    let (min, max) =
+        vertices.fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(min, max), p| (min.min(p), max.max(p)));
     if min.x <= max.x { (min + max) * 0.5 } else { Vec2::ZERO }
 }
 
@@ -40,10 +40,6 @@ pub fn plant_clearance(center: Vec2, radius: f32, obstacles: impl IntoIterator<I
         }
     }
     clearance
-}
-
-const fn solid(center: Vec3, size: Vec3, material: Material) -> Object {
-    Object::new(Kind::Box, center, size, material)
 }
 
 /// Resolve the footprint once. Rectangles cover its area, while only its boundary gets side faces.
@@ -171,6 +167,7 @@ pub fn inward_turn(room: &Room, door: Object, origin: Vec2) -> f32 {
     if contains(room, probe) { 1.0 } else { -1.0 }
 }
 
+#[expect(clippy::float_cmp, reason = "Room edges are authored axis-aligned")]
 pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>, Vec<Object>) {
     let cuts: Vec<_> = rooms
         .iter()
@@ -180,16 +177,14 @@ pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>, Vec<O
         .collect();
     let (mut floors, mut interior_walls, mut exterior_walls) = (Vec::new(), Vec::new(), Vec::new());
     for room in rooms {
-        footprint(room, |min, max, side| {
-            let authored_center = room.position + (min + max) * 0.5;
+        for (a, b) in edges(&room.outline) {
+            assert!((a.x == b.x) != (a.y == b.y), "room edges must be horizontal or vertical and nonzero");
+            let side = edge_side(a, b);
+            let authored_center = room.position + (a + b) * 0.5;
             let center = world(authored_center, origin);
-            let size = (max - min).abs();
-            let Some(side) = side else {
-                floors.push(solid(center.extend(0.0), size.extend(0.0), room.floor));
-                return;
-            };
+            let size = (b - a).abs();
             if !room.walls.contains(Walls::from_bits_retain(1 << side)) {
-                return;
+                continue;
             }
             let inward = [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y][side as usize];
             let outside = authored_center - inward * vec2(1.0, -1.0) * (WALL_THICKNESS + 0.01);
@@ -199,7 +194,22 @@ pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>, Vec<O
             let rect = Rect::from_center_size(center - inward * extra * 0.5, size);
             let walls = if exterior { &mut exterior_walls } else { &mut interior_walls };
             walls.push(rect);
-        });
+        }
+        let mut ys: Vec<_> = room.outline.iter().map(|p| p.y).collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup();
+        let mut xs = Vec::new();
+        for band in ys.windows(2) {
+            xs.clear();
+            xs.extend(crossings(&room.outline, f32::midpoint(band[0], band[1])));
+            xs.sort_by(f32::total_cmp);
+            for span in xs.as_chunks::<2>().0 {
+                let min = vec2(span[0], band[0]);
+                let max = vec2(span[1], band[1]);
+                let center = world(room.position + (min + max) * 0.5, origin);
+                floors.push(Object::new(Kind::Box, center.extend(0.0), (max - min).extend(0.0), room.floor));
+            }
+        }
     }
     exterior_walls.extend(rooms.iter().flat_map(|room| corner_blocks(room, rooms, origin)));
     let (walls, faces) = wall_runs(&interior_walls, &exterior_walls, &cuts);
@@ -272,27 +282,6 @@ fn edges(outline: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + Clone + '_ {
     vertices.clone().zip(vertices.cycle().skip(1))
 }
 
-/// Floors are horizontal strips of the polygon and walls follow its edges; outlines must be orthogonal.
-#[expect(clippy::float_cmp, reason = "Axis alignment is an exact authoring invariant")]
-fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
-    for (a, b) in edges(&room.outline) {
-        assert!((a.x == b.x) != (a.y == b.y), "room edges must be horizontal or vertical and nonzero");
-        let side = edge_side(a, b);
-        emit(a, b, Some(side));
-    }
-    let mut ys: Vec<_> = room.outline.iter().map(|p| p.y).collect();
-    ys.sort_by(f32::total_cmp);
-    ys.dedup();
-    for band in ys.windows(2) {
-        let y = f32::midpoint(band[0], band[1]);
-        let mut xs: Vec<_> = crossings(&room.outline, y).collect();
-        xs.sort_by(f32::total_cmp);
-        for span in xs.as_chunks::<2>().0 {
-            emit(vec2(span[0], band[0]), vec2(span[1], band[1]), None);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,8 +308,8 @@ mod tests {
     #[test]
     fn plant_corner() {
         let walls = [
-            solid(vec2(-0.25, 0.0).extend(0.0), vec2(0.10, 1.0).extend(WALL_HEIGHT), Material::Paint),
-            solid(vec2(0.0, 0.43).extend(0.0), vec2(1.0, 0.10).extend(WALL_HEIGHT), Material::Paint),
+            Object::new(Kind::Box, vec2(-0.25, 0.0).extend(0.0), vec2(0.10, 1.0).extend(WALL_HEIGHT), Material::Paint),
+            Object::new(Kind::Box, vec2(0.0, 0.43).extend(0.0), vec2(1.0, 0.10).extend(WALL_HEIGHT), Material::Paint),
         ];
         let clearance = plant_clearance(
             Vec2::ZERO,

@@ -1,7 +1,7 @@
 //! The perspective floor plan and its world-space 2D light field.
 pub use geometry::scene::Scene;
 use isthmus::prelude::*;
-use isthmus_2d::Text;
+use isthmus_2d::{Line, Text};
 pub use light::sun::{self, Sun, SunSettings};
 pub use perspective::Perspective;
 pub use plan::View;
@@ -19,6 +19,7 @@ pub(crate) mod light {
     pub mod sun;
 }
 
+pub(crate) mod air_quality;
 pub(crate) mod airflow;
 mod cloth;
 mod dimmer;
@@ -77,13 +78,20 @@ pub struct Globals {
     pub(crate) dimmer: LightDimmer,
     pub(crate) power_hover: f32,
     pub(crate) power_probe: f32,
+    pub(crate) air_quality: air_quality::Hover,
     pub(crate) weather: WeatherCondition,
     pub(crate) weather_time: f32,
     pub(crate) airflow: Vec3,
+    pub(crate) airflow_phase: Vec2,
 }
 
 isthmus::program!(Globals);
 
 fn draw_text(frame: &mut Frame<'_>, text: Text<'_>, color: Vec4) {
     frame.shader("plan text").with((text, color)).shape(|_| text).paint(|_, _| color);
+}
+
+fn fit_line(text: &str, size: f32, weight: f32, width: f32) -> Line {
+    let line = Line::new(text, size, weight);
+    if line.text.width > width { Line::new(text, size * width / line.text.width, weight) } else { line }
 }

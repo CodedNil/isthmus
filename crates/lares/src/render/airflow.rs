@@ -33,7 +33,7 @@ fn jets(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> imp
             (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top))
         };
         let outlet = object.pos.truncate() + forward * offset;
-        let reach = if warm { 0.55 } else { 0.36 + level * 0.29 };
+        let reach = if warm { 0.55 } else { 0.65 };
         let mouth = camera.project_at(outlet, height).0 + viewport * 0.5;
         let tip = camera.project_at(outlet + forward * reach, height + 0.10 * HEIGHT_SCALE).0 + viewport * 0.5;
         let flow = tip - mouth;
@@ -44,24 +44,33 @@ fn jets(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> imp
     })
 }
 
-pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) {
-    for (_, jet) in jets(scene, camera, viewport, levels) {
+pub(super) fn draw(
+    frame: &mut Frame<'_>,
+    scene: &Scene,
+    camera: Perspective,
+    viewport: Vec2,
+    levels: Vec3,
+    phases: Vec2,
+) {
+    for (index, jet) in jets(scene, camera, viewport, levels) {
         let Jet { mouth, flow, bounds, strength, warm } = jet;
         let mouth: Vec2 = mouth;
         let flow: Vec2 = flow;
         let strength: f32 = strength;
         let warm: bool = warm;
-        frame.shader("airflow").with((mouth, flow, strength, warm)).bounds(bounds).paint(|frame, surface| {
+        let phase: f32 = if warm { 0.0 } else { phases[index - 1] };
+        frame.shader("airflow").with((mouth, flow, strength, warm, phase)).bounds(bounds).paint(|frame, surface| {
             let local = surface.pixel - mouth;
             let length = flow.length().max(1.0);
             let along = local.dot(flow) / (length * length);
             let across = flow.perp_dot(local) / length;
-            let taper = along.smoothstep(0.0, 0.13) * (1.0 - along.smoothstep(0.36, 1.0));
+            let extent = if warm { 1.0 } else { (0.36 + strength * 0.29) / 0.65 };
+            let taper = (along / extent).smoothstep(0.0, 0.13) * (1.0 - (along / extent).smoothstep(0.36, 1.0));
+            let travel = if warm { frame.time * 13.0 } else { phase };
             let mut air = 0.0;
-            let speed = if warm { 13.0 } else { 7.0 + strength * 16.0 };
             for index in -1..=1 {
                 let lane = index as f32;
-                let phase = along * 14.0 - frame.time * speed + lane * 2.1;
+                let phase = along * 14.0 - travel + lane * 2.1;
                 let wave = phase.sin() * (0.012 + along * 0.038);
                 let center = length * (lane * (0.038 + along * 0.13) + wave);
                 let width = (length * (0.027 + along * 0.028)).max(0.8);
