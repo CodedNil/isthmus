@@ -10,7 +10,16 @@ use ash::{
     util::read_spv,
     vk::{self, TaggedStructure as _},
 };
-use std::{env, ffi::CStr, fs, io::Cursor, path::PathBuf, rc::Rc, thread, time::Instant};
+use std::{
+    env,
+    ffi::CStr,
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+    rc::Rc,
+    thread,
+    time::Instant,
+};
 
 pub struct Pipelines {
     device: Rc<Device>,
@@ -18,13 +27,18 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new<P: Program>(device: &Rc<Device>, format: TextureFormat) -> Result<Self, RenderError> {
+    pub fn new<P: Program>(
+        device: &Rc<Device>,
+        format: TextureFormat,
+        pipeline_cache: Option<&Path>,
+    ) -> Result<Self, RenderError> {
         let mut pipelines = Self { device: Rc::clone(device), shaders: Vec::new() };
         let mappings = device.heap.as_ref().map(|(_, properties)| Layout::new(properties).mappings());
         let layout = device.classic.as_ref().map_or(vk::PipelineLayout::null(), |classic| classic.layout);
         // A cache kept on disk, where `ISTHMUS_PIPELINE_CACHE` names it, so drivers compile each shader once.
-        let path = env::var_os("ISTHMUS_PIPELINE_CACHE").map(PathBuf::from);
-        let initial = path.as_ref().and_then(|path| fs::read(path).ok()).unwrap_or_default();
+        let configured = env::var_os("ISTHMUS_PIPELINE_CACHE").map(PathBuf::from);
+        let path = pipeline_cache.or(configured.as_deref());
+        let initial = path.and_then(|path| fs::read(path).ok()).unwrap_or_default();
         // SAFETY: the device is live; drivers validate the initial data and ignore data they cannot use.
         let cache = unsafe {
             device.raw.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
@@ -78,7 +92,7 @@ impl Pipelines {
             // SAFETY: the cache is live and no longer in use.
             && let Ok(data) = unsafe { device.raw.get_pipeline_cache_data(cache) }
             && data.len() != initial.len()
-            && let Err(error) = fs::write(&path, data)
+            && let Err(error) = fs::write(path, data)
         {
             tracing::warn!(%error, "could not save the pipeline cache");
         }
@@ -235,8 +249,7 @@ fn blend(mode: Blend) -> vk::PipelineColorBlendAttachmentState {
 fn report(device: &Device, pipeline: vk::Pipeline, name: &str) {
     let Some(statistics) = &device.statistics else { return };
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
-    // SAFETY: the pipeline was created with statistics capture on this device.
-    // SAFETY: the pipeline was created with statistics capture on this device.
+    // SAFETY: This pipeline was created on this device with statistics capture enabled.
     let Ok(count) = (unsafe { statistics.get_pipeline_executable_properties_len(&info) }) else { return };
     let mut executables = vec![vk::PipelineExecutablePropertiesKHR::default(); count];
     // SAFETY: the output holds exactly the reported number of executables.
@@ -277,13 +290,11 @@ fn report(device: &Device, pipeline: vk::Pipeline, name: &str) {
     }
 }
 
-/// The device and heap mappings every compiling thread reads. The mappings hold raw pointers, so Rust cannot see
-/// that sharing them is sound.
+/// Device and descriptor mappings shared by pipeline workers.
 struct Shared<'device> {
     device: &'device ash::Device,
     mappings: Option<&'device [vk::DescriptorSetAndBindingMappingEXT<'device>]>,
 }
 
-// SAFETY: the device may be used from any thread (Vulkan synchronises pipeline creation and pipeline caches
-// internally), and the mappings are only read, while the scope that borrows them is alive.
+// SAFETY: Vulkan synchronizes pipeline creation, and scoped workers only read live mappings.
 unsafe impl Sync for Shared<'_> {}

@@ -3,7 +3,7 @@ use isthmus::prelude::*;
 
 const FOCAL_FACTOR: f32 = 1.35;
 
-#[derive(Clone, Copy, ShaderData)]
+#[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Perspective {
     target: Vec2,
     metres_per_pixel: f32,
@@ -40,7 +40,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn floor_projection_has_even_scale_and_a_vertical_centre_ray() {
+    fn floor_projection() {
         let viewport = vec2(1200.0, 900.0);
         let view = Perspective::new(vec2(1.2, -1.0), 0.009, viewport);
         let screen = vec2(120.0, -310.0);

@@ -316,7 +316,7 @@ mod tests {
     use super::LrclibRecord;
 
     #[test]
-    fn search_accepts_results_with_unknown_duration() {
+    fn unknown_duration() {
         let records = serde_json::from_str::<Vec<LrclibRecord>>(
             r#"[
                 {"trackName":"Baby Steps","artistName":"Olivia Dean","duration":null},

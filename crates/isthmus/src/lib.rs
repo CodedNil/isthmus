@@ -1,9 +1,4 @@
-//! Immediate-mode drawing with Rust shaders: write shader code inline, run it on the GPU.
-//!
-//! This is the bridge between host and GPU, with no drawing vocabulary of its own: the word codec, the
-//! stage contract, the build-time program/shader macros and the Vulkan renderer. Shapes, text and painting
-//! live in `isthmus_2d`. Shader-side modules (`codec`, `stage`, `frame`, `gpu`, `image`) compile for SPIR-V as well
-//! as the host; the `host` that records and presents draws is host-only.
+//! Vulkan rendering and the Rust shader ABI.
 #![cfg_attr(target_arch = "spirv", no_std, feature(asm_experimental_arch))]
 #![feature(trait_alias)]
 

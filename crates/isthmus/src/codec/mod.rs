@@ -32,9 +32,7 @@ pub trait ShaderData: Copy {
         // SAFETY: The complete encoded record was checked above.
         unsafe { Self::read_unchecked(words, offset) }
     }
-    /// Decodes a complete record without checking its bounds.
-    /// # Safety
-    /// The buffer must contain `Self::WORDS` words starting at offset.
+    #[doc = concat!("Decodes a record without bounds checks.\n\n# Safety\n", "The buffer must contain `Self::WORDS` words starting at the offset.")]
     unsafe fn read_unchecked(words: &[u32], offset: usize) -> Self;
     /// Writes a complete record at a word offset; the destination must have room for `Self::WORDS`.
     fn write(self, words: &mut [u32], offset: usize);
@@ -136,10 +134,7 @@ impl<T: ShaderData, const N: usize> ShaderData for [T; N] {
     }
 }
 
-/// A value a shader's code receives, and the record it is sent as.
-///
-/// Most values are their own record. Handles into the frame's words, such as text, are sent as the handle and restored
-/// on the GPU as the view they resolve to.
+/// A shader value and its encoded record.
 pub trait Sent {
     /// What travels in the draw's record.
     type Record: ShaderData;

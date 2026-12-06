@@ -61,8 +61,7 @@ impl Image {
         )
     }
 
-    /// Texels in any texture format, uploaded as given: for data the GPU filters, such as half-float fields.
-    /// Only RGBA8 images can also be sampled on the CPU.
+    /// Uploads raw texels. CPU sampling supports RGBA8 only.
     pub fn data(size: [u32; 2], format: TextureFormat, texels: impl Into<Arc<[u8]>>) -> Self {
         let texels = texels.into();
         assert!(size[0] > 0 && size[1] > 0, "image dimensions must be non-zero");
@@ -98,14 +97,10 @@ impl Image {
 mod tests {
     use super::*;
     #[test]
-    fn data_texture_channels_are_independent_of_alpha() {
+    fn rgba_sampling() {
         let image = Image::raw_rgba8([1, 1], vec![128, 64, 255, 0]);
         assert_eq!(image.sample_raw(glam::Vec2::splat(0.5)), Vec4::new(128.0, 64.0, 255.0, 0.0) / 255.0);
-    }
-    #[test]
-    fn rgba_images_still_filter_premultiplied_colour() {
-        let image = Image::rgba8([2, 1], vec![255, 0, 0, 255, 0, 0, 255, 0]);
-        let value = image.sample(glam::Vec2::splat(0.5));
-        assert_eq!(value, Vec4::new(1.0, 0.0, 0.0, 0.5));
+        let image = Image::rgba8([2, 1], vec![255, 0, 0, 255, 0, 255, 0, 0]);
+        assert_eq!(image.sample(glam::Vec2::splat(0.5)), Vec4::new(1.0, 0.0, 0.0, 0.5));
     }
 }

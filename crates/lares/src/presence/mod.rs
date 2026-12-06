@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn the_posture_silhouette_uses_both_return_height_and_span() {
+    fn posture_profiles() {
         let standing = posture_profile(vec2(0.8, 1.75));
         let sitting = posture_profile(vec2(0.49, 0.75));
         let lying = posture_profile(vec2(0.12, 0.46));
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_tracks_merge_once_and_either_sensor_can_supply_the_position() {
+    fn radar_fusion() {
         let first = [Track { id: 1, x: -1.62, y: 1.07, minz: Some(0.7), maxz: Some(1.5), ..Track::default() }];
         let lounge = [Track { id: 1, x: -0.10, y: 5.97, minz: Some(0.8), maxz: Some(1.7), ..Track::default() }];
         let merged = tracks::fuse([&first, &lounge, &[]]);
@@ -205,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn bedroom_tracks_use_the_headboard_mount_and_have_separate_ids() {
+    fn bedroom_tracks() {
         let track = [Track { id: 1, y: 1.0, ..Track::default() }];
         let merged = tracks::fuse([&track, &[], &track]);
         assert_eq!(merged.len(), 2);
@@ -215,13 +215,12 @@ mod tests {
     }
 
     #[test]
-    fn people_glide_linearly_between_samples_instead_of_stopping_after_each_one() {
+    fn ghost_glide() {
         let track = |x: f32| [Track { id: 1, x, y: 4.0, ..Track::default() }];
         let ago = |seconds: f32| Instant::now().checked_sub(Duration::from_secs_f32(seconds)).unwrap();
         let mut presence = Presence::default();
         presence.ingest(&track(0.0));
         let start = presence.detections[0].point;
-        // The next sample arrives one second later, so the glide takes one second.
         presence.received = Some(ago(1.0));
         presence.ingest(&track(0.3));
         let end = room_position(0.3, 4.0);
@@ -238,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ghost_eases_between_reported_heights() {
+    fn ghost_height() {
         let mut presence = Presence::default();
         let track = |maxz| [Track { id: 1, x: 0.5, y: 4.0, minz: Some(0.5), maxz: Some(maxz), ..Track::default() }];
         presence.ingest(&track(0.75));
@@ -252,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn alignment_preserves_all_three_post_tilt_correspondences() {
+    fn radar_alignment() {
         assert!(room_position(1.49, 5.19).distance(vec2(-0.52, 1.98)) < 0.00001);
         let rooms = home::rooms();
         let vertices = rooms.iter().flat_map(|room| room.outline.iter().map(|point| room.position + *point));

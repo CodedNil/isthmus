@@ -15,6 +15,7 @@ use std::{
     env,
     fmt::Result as FmtResult,
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,6 +49,14 @@ fn log_time(writer: &mut Writer<'_>) -> FmtResult {
 }
 
 pub fn run() {
+    start(None).expect("default Cantus startup cannot fail to load configuration");
+}
+
+pub fn run_with_config(path: &Path) -> io::Result<()> {
+    start(Some(path))
+}
+
+fn start(path: Option<&Path>) -> io::Result<()> {
     // `RUST_LOG=isthmus=debug` shows renderer diagnostics.
     let mut filter = env::var("RUST_LOG")
         .ok()
@@ -66,7 +75,9 @@ pub fn run() {
         )
         .init();
 
-    platform::run();
+    let config = path.map_or_else(|| Ok(config::load()), config::load_file)?;
+    platform::run_config(config);
+    Ok(())
 }
 
 impl Background {
@@ -101,10 +112,9 @@ pub struct CantusApp {
 }
 
 impl CantusApp {
-    pub(crate) fn new(updater: AppUpdater) -> Self {
+    pub(crate) fn new(updater: AppUpdater, config: Config) -> Self {
         let http = Client::builder().timeout(Duration::from_secs(15));
         let background = Background { updater, http: http.build().expect("failed to construct HTTP client") };
-        let config = config::load();
         platform::start_launcher_listener(&background.updater);
         let bar = Bar::new(&config, &background);
         let local_playback =

@@ -1,12 +1,7 @@
-#![expect(clippy::print_stderr, reason = "Timing measurements are printed for humans")]
 use super::*;
 use isthmus::Arena;
-use std::{
-    env, fs,
-    time::{Duration, Instant},
-};
 #[test]
-fn text_is_shaped_with_kerning_and_marks() {
+fn text_shaping() {
     install_fonts();
     let width = |text: &str| Line::new(text, 20.0, 400.0).text.width;
     assert!(width("AV") < width("A") + width("V"), "kerning pairs tighten");
@@ -14,7 +9,7 @@ fn text_is_shaped_with_kerning_and_marks() {
 }
 
 #[test]
-fn animated_font_axes_reclaim_residency_without_invalidating_live_runs() {
+fn font_residency() {
     install_fonts();
     let mut arena = Arena::default();
     let held = Line::new("Held lyric", 14.0, 700.0).cached_distance();
@@ -34,74 +29,12 @@ fn animated_font_axes_reclaim_residency_without_invalidating_live_runs() {
     arena.begin_frame();
     assert_eq!(sample(&mut arena, &held), reference);
     assert_eq!(sample(&mut Arena::default(), &held), reference);
-    // Evicting the source run must keep shared fields reusable by later tracks.
     let reused = Line::new("Held lyric", 14.0, 700.0).cached_distance();
     let before = arena.shared.len();
     held.placed(&mut arena, Vec2::ZERO);
-    // A line placed twice in a frame is written once, and an equal one reuses the fields and writes only its records.
     assert_eq!(arena.shared.len(), before, "a line already placed this frame was written again");
     reused.placed(&mut arena, Vec2::ZERO);
     let records = reused.text.count as usize * 5 + 4;
     assert!(arena.shared.len() - before <= records, "live fields were rebuilt after source-run eviction");
     assert!(peak < 64 * 1024, "obsolete font axes accumulated {peak} words");
-}
-
-#[test]
-#[ignore = "manual release-mode rendering profile"]
-fn profile_rendering() {
-    install_fonts();
-    let mut renderer = Renderer::headless(TextureFormat::Rgba8Unorm).unwrap();
-    let (target, _) = renderer.add_image([1920, 96]);
-    let config = Config::default();
-    let mut interaction = Interaction::default();
-    interaction.enabled = false;
-    let mut status = status::StatusPanel::default();
-    let frames = env::var("CANTUS_PROFILE_FRAMES").map_or(1000, |value| value.parse::<u32>().unwrap());
-    let mut recording = Duration::ZERO;
-    let mut completion = Duration::ZERO;
-    for index in 0..frames + 100 {
-        let started = Instant::now();
-        renderer
-            .render(|render| {
-                render.time = index as f32 / 60.0;
-                render.delta_time = 1.0 / 60.0;
-                render.surface(
-                    "bar",
-                    target,
-                    vec2(1920.0, 96.0),
-                    Globals { bar_height: config.height, ..Globals::default() },
-                    |frame| {
-                        let mut ui = UiContext { frame, config: &config, interaction: &mut interaction };
-                        status.show(&mut ui, weathertime::StatusSky::default());
-                        for column in 0..12 {
-                            let line = Line::new("Cantus • Music and lyrics ♪", 14.0, 700.0).cached_distance();
-                            let text = line.at(vec2(column as f32 * 120.0, 32.0));
-                            ui.paint_text(Rect::new(Vec2::ZERO, vec2(1440.0, 96.0)), 0.0, text, Vec4::ONE);
-                        }
-                    },
-                );
-            })
-            .unwrap();
-        let submitted = Instant::now();
-        renderer.wait(Duration::from_secs(5)).unwrap();
-        if index >= 100 {
-            recording += submitted - started;
-            completion += submitted.elapsed();
-        }
-    }
-    eprintln!(
-        "adapter={}, frames={frames}, recording={:?}/frame, completion={:?}/frame",
-        renderer.device_name(),
-        recording / frames,
-        completion / frames
-    );
-    eprintln!(
-        "{}",
-        fs::read_to_string("/proc/self/status")
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
 }

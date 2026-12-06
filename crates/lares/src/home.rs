@@ -84,10 +84,13 @@ pub enum Kind {
     Rug,
     Workstation,
     DeskMonitor,
+    DeskHeater,
     DiningChair,
     DiningChairBack,
     ShoeStorage,
     DisplayShelf,
+    BlueBin,
+    BlackBin,
     Palm,
     DeskSillPlant,
     KitchenPlant,
@@ -95,7 +98,10 @@ pub enum Kind {
     DresserSucculent,
     SillGrass,
     Alocasia,
-    SideTable,
+    PurifierTable,
+    PurifierDrum,
+    PurifierLeg,
+    StandingPurifier,
     Blossom,
     Window,
     SillArrangement,
@@ -213,14 +219,7 @@ impl Room {
         }
     }
 
-    /// Makes the furniture just placed slide by `offset` and turn to `rotation` degrees while `trigger` holds,
-    /// and slide back when it stops. The trigger sees whatever `Inputs` offers, so it need not involve people:
-    ///
-    /// ```ignore
-    /// .furniture(Kind::Chair, (1.83, -0.43, 0.0), (0.72, 0.72, 1.3), 115.0)
-    /// .moves("desk_chair", (0.40, 0.0, 0.0), -90.0, |at| at.occupied(0.45))
-    /// .after(1.5)
-    /// ```
+    /// Moves the last piece of furniture while its trigger holds.
     pub fn moves(
         mut self,
         entity_id: &'static str,
@@ -435,8 +434,14 @@ fn lounge() -> Room {
         .cut_wall(vec2(-2.2, 1.35), vec2(1.6, 0.3))
         .cut_wall(vec2(-0.15, 1.8), vec2(0.2, 1.0))
         .outline(&[
-            (-3.05, -1.35), (3.05, -1.35), (3.05, 1.35), (1.85, 1.35),
-            (1.85, 2.25), (-0.15, 2.25), (-0.15, 1.35), (-3.05, 1.35),
+            (-3.05, -1.35),
+            (3.05, -1.35),
+            (3.05, 1.35),
+            (1.85, 1.35),
+            (1.85, 2.25),
+            (-0.15, 2.25),
+            (-0.15, 1.35),
+            (-3.05, 1.35),
         ])
         .window_width(vec2(-1.15, -1.35), 0.0, 1.4)
         .window_width(vec2(1.75, -1.35), 0.0, 0.70)
@@ -448,7 +453,7 @@ fn lounge() -> Room {
         .furniture(Kind::Ottoman, (-1.65, 0.64, 0.02), (0.78, 0.70, 0.43), -90.0)
         .furniture(Kind::Rug, (-1.50, 0.17, 0.0), (1.65, 2.54, 0.012), 0.0)
         .furniture(Kind::Plant, (-2.60, -1.075, 0.0), (0.90, 0.90, 1.9), 0.0)
-        .furniture(Kind::SideTable, (-1.63, -0.82, 0.02), (0.54, 0.54, 0.55), 0.0)
+        .furniture(Kind::PurifierTable, (-1.63, -0.82, 0.02), (0.54, 0.54, 0.55), 0.0)
         .lamp((-1.73, -0.905, 0.57))
         .furniture(Kind::Blossom, (-2.65, 1.50, 0.0), (0.72, 0.60, 1.30), 0.0)
         .furniture(Kind::Table, (0.35, -0.70, 0.0), (1.2, 0.8, 0.75), 90.0)
@@ -457,24 +462,23 @@ fn lounge() -> Room {
         .furniture(Kind::DiningChair, (-0.16, -0.39, 0.0), dining_chair, -90.0)
         .furniture(Kind::DiningChair, (0.86, -0.98, 0.0), dining_chair, 90.0)
         .furniture(Kind::DiningChair, (0.86, -0.39, 0.0), dining_chair, 90.0)
-        // The lower return sits under the drawer desk and runs along the window wall.
         .furniture(Kind::Table, (2.19, -1.04, 0.59), (1.16, 0.44, 0.045), 0.0)
         .furniture(Kind::Table, (2.57, -1.04, 0.0), (0.39, 0.42, 0.59), 0.0)
         .furniture(Kind::Table, (1.65, -1.04, 0.0), (0.045, 0.42, 0.59), 0.0)
         .furniture(Kind::Workstation, (2.65, -0.46, 0.65), (1.42, 0.66, 0.11), 90.0)
         .furniture(Kind::DeskMonitor, (2.90, -0.36, 0.80), (0.92, 0.036, 0.48), 90.0)
         .furniture(Kind::DeskMonitor, (2.79, -0.93, 0.77), (0.25, 0.032, 0.16), 127.0)
+        .furniture_material(Kind::DeskHeater, (2.18, 0.16, 0.0), (0.22, 0.22, 0.33), 90.0, Material::Paint)
         .furniture(Kind::Table, (2.39, 0.14, 0.0), (0.055, 0.055, 0.65), 0.0)
         .furniture(Kind::Table, (2.89, 0.14, 0.0), (0.055, 0.055, 0.65), 0.0)
         .furniture(Kind::Palm, (2.61, 0.83, 0.0), (1.30, 1.30, 1.15), 0.0)
         .furniture(Kind::DeskSillPlant, (1.78, -1.33, 0.945), (0.24, 0.24, 0.42), 0.0)
-        // Pulled up to the desk, square on, while someone sits there.
         .furniture(Kind::Chair, (2.18, -0.37, 0.0), (0.62, 0.66, 1.30), -86.0)
         .moves("desk_chair", (0.08, 0.0, 0.0), -90.0, |at| at.occupied(0.45))
         .after(1.5)
-
-        // Display wall on the storage side of the kitchen/hall junction.
-        .furniture(Kind::DisplayShelf, (0.85, 2.04, 0.0), (0.64, 0.32, 1.90), 0.0)
+        .furniture_material(Kind::DisplayShelf, (0.85, 2.04, 0.0), (0.64, 0.32, 1.90), 0.0, Material::Paint)
+        .furniture_material(Kind::BlueBin, (-0.12, 2.08, 0.0), (0.205, 0.28, 0.57), 0.0, Material::Paint)
+        .furniture_material(Kind::BlackBin, (0.107, 2.08, 0.0), (0.205, 0.28, 0.57), 0.0, Material::Paint)
 }
 
 fn kitchen() -> Room {
@@ -491,15 +495,18 @@ fn kitchen() -> Room {
     let upper_height = KITCHEN_JOINERY_TOP - upper_base;
     let left_wall = -1.55;
     let right_wall = 1.75;
+    let window_x = 0.3;
+    let window_width = 1.4;
+    let window_clearance = window_width * 0.5 + 0.03;
     let upper_end = back_edge - cabinet_depth;
     let left_center = f32::midpoint(-1.25, back_edge);
     let left_worktop = (back_edge + 1.25, 0.55, 0.9);
-    Room::new(vec2(-4.2, 1.5), vec2(3.2, 3.1), Material::Floorboards)
+    let mut room = Room::new(vec2(-4.2, 1.5), vec2(3.2, 3.1), Material::Floorboards)
         .walls(Walls::LEFT | Walls::RIGHT | Walls::TOP)
         .downlights("light.kitchen_downlights", &[(-0.5, 0.0), (0.7, 0.0)])
         .cut_wall(vec2(1.35, -1.10), vec2(0.42, 1.02))
         .outline(&[(-1.6, -1.55), (1.3, -1.55), (1.3, -0.65), (1.8, -0.65), (1.8, 1.55), (-1.6, 1.55)])
-        .window_frame(vec2(0.3, 1.55), 180.0, 1.4, 1.02, WINDOW_HEAD)
+        .window_frame(vec2(window_x, 1.55), 180.0, window_width, 1.02, WINDOW_HEAD)
         .furniture_material(Kind::Counter, (-1.275, left_center, 0.0), left_worktop, -90.0, Material::Stone)
         .furniture_material(Kind::Counter, (1.475, right_center, 0.0), (right_length, 0.55, 0.9), 90.0, Material::Stone)
         .furniture_material(Kind::KitchenSink, (0.1, 1.225, 0.0), (2.2, 0.55, 0.9), 0.0, Material::Stone)
@@ -508,13 +515,6 @@ fn kitchen() -> Room {
             (KITCHEN_LEFT_UPPER_X, f32::midpoint(KITCHEN_LEFT_UPPER_END, upper_end), upper_base),
             (upper_end - KITCHEN_LEFT_UPPER_END, cabinet_depth, upper_height),
             -90.0,
-            Material::Maple,
-        )
-        .furniture_material(
-            Kind::KitchenUpper,
-            (f32::midpoint(left_wall, right_wall), back_edge - cabinet_depth * 0.5, upper_base),
-            (right_wall - left_wall, cabinet_depth, upper_height),
-            0.0,
             Material::Maple,
         )
         .furniture_material(
@@ -536,7 +536,17 @@ fn kitchen() -> Room {
         .furniture(Kind::Microwave, (1.38, 1.08, 0.905), (0.46, 0.33, 0.30), 45.0)
         .furniture(Kind::KitchenPlant, (-0.66, 1.12, 0.90), (0.29, 0.29, 0.48), 0.0)
         .furniture(Kind::AirFryer, (-1.18, -0.75, 0.905), (0.415, 0.27, 0.325), -90.0)
-        .furniture(Kind::Toaster, (1.36, 0.13, 0.905), (0.28, 0.18, 0.18), 90.0)
+        .furniture(Kind::Toaster, (1.36, 0.13, 0.905), (0.28, 0.18, 0.18), 90.0);
+    for (left, right) in [(left_wall, window_x - window_clearance), (window_x + window_clearance, right_wall)] {
+        room = room.furniture_material(
+            Kind::KitchenUpper,
+            (f32::midpoint(left, right), back_edge - cabinet_depth * 0.5, upper_base),
+            (right - left, cabinet_depth, upper_height),
+            0.0,
+            Material::Maple,
+        );
+    }
+    room
 }
 
 fn storage(pos: Vec2) -> Room {
@@ -557,6 +567,7 @@ fn bedroom() -> Room {
         .furniture(Kind::Radiator, (0.0, -1.7, 0.0), (1.4, 0.1, 0.6), 0.0)
         .furniture(Kind::DresserPlant, (-1.64, 0.42, 0.80), (0.30, 0.30, 0.36), 0.0)
         .furniture(Kind::DresserSucculent, (-1.64, -0.35, 0.80), (0.23, 0.23, 0.29), 0.0)
+        .furniture_material(Kind::StandingPurifier, (-1.67, 0.035, 0.80), (0.19, 0.46, 0.53), 0.0, Material::Paint)
         .furniture_material(Kind::Blossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0, Material::Ceramic)
         .furniture(Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
 }
@@ -608,6 +619,5 @@ fn bathroom() -> Room {
         .furniture(Kind::Radiator, (1.1, -0.375, 0.0), (0.7, 0.1, 0.6), 90.0)
         .furniture(Kind::GlassPane, (0.85, 0.12, SHOWER_TRAY_HEIGHT), (0.55, 0.006, SHOWER_GLASS_HEIGHT), 0.0)
         .furniture(Kind::GlassPane, (0.575, 0.525, SHOWER_TRAY_HEIGHT), (0.006, 0.80, SHOWER_GLASS_HEIGHT), 0.0)
-        // The wall at the end of the bath.
         .furniture_material(Kind::Box, (-0.775, 0.88, 0.0), (0.85, 0.24, WALL_HEIGHT), 0.0, Material::Paint)
 }

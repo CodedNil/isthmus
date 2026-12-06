@@ -100,9 +100,9 @@ rec {
 
       formatter.${system} = pkgs.nixfmt;
 
-      homeManagerModules = rec {
+      nixosModules = rec {
         default = cantus;
-        cantus = import ./crates/cantus/home-manager.nix { inherit self description; };
+        cantus = import ./crates/cantus/nixos.nix { inherit self; };
       };
     };
 }

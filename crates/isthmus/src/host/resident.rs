@@ -61,8 +61,7 @@ impl ResidentStore {
         self.log.clear();
     }
 
-    /// Records copies of everything written since the last frame. Retired buffers and staging go to `keep`, which
-    /// the frame holds until its fence signals.
+    /// Copies dirty words and retains retired buffers until the frame fence signals.
     pub fn record(
         &mut self,
         memory: &Rc<Memory>,
@@ -88,19 +87,19 @@ impl ResidentStore {
         let buffer = self.buffer.as_ref().unwrap();
         if !self.log.is_empty() {
             self.log.sort_unstable_by_key(|range| range.start);
-            let mut merged: Vec<Range<usize>> = Vec::new();
-            for range in self.log.drain(..) {
-                match merged.last_mut() {
-                    Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-                    _ => merged.push(range),
+            self.log.dedup_by(|next, previous| {
+                if next.start > previous.end {
+                    return false;
                 }
-            }
-            let staged: usize = merged.iter().map(ExactSizeIterator::len).sum();
+                previous.end = previous.end.max(next.end);
+                true
+            });
+            let staged: usize = self.log.iter().map(ExactSizeIterator::len).sum();
             if staged > 0 {
                 let mut staging = Buffer::new(memory, (staged * 4) as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-                let mut regions = Vec::with_capacity(merged.len());
+                let mut regions = Vec::with_capacity(self.log.len());
                 let mut at = 0;
-                for range in &merged {
+                for range in &self.log {
                     staging.write(at * 4, bytemuck::cast_slice(&self.words[range.clone()]));
                     regions.push(
                         vk::BufferCopy::default()
@@ -144,13 +143,13 @@ impl ResidentStore {
                 );
                 keep.push(staging);
             }
+            self.log.clear();
         }
         Ok(super::heap::BufferBinding { raw: buffer.raw, range: buffer.address_range() })
     }
 }
 
-/// Elements kept on the GPU between frames. Sending a slice of it, such as `&resident[..]`, to a draw references the
-/// GPU copy instead of copying it into the frame.
+/// GPU-resident elements referenced directly by captured slices.
 pub struct Resident<T: ShaderData> {
     data: Vec<T>,
     offset: u32,

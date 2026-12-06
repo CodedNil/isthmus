@@ -191,7 +191,7 @@ fn android_main(app: AndroidApp) {
             }) {}
         }
         if Instant::now() >= active.next_frame
-            && let Err(error) = active.draw(surface, size)
+            && let Err(error) = active.draw(surface, size, || {})
         {
             error!(%error, "Lares stopped");
             return;

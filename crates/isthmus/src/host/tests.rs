@@ -21,7 +21,7 @@ fn headless() -> Renderer<EmptyProgram> {
 }
 
 #[test]
-fn storage_growth_stops_at_the_binding_limit_without_poisoning_the_device() {
+fn storage_limit() {
     let renderer = headless();
     let memory = Memory::new(Rc::clone(&renderer.gpu.device)).unwrap();
     let mut buffer = UploadBuffer::new(&memory, "bounded storage regression", true).unwrap();
@@ -34,7 +34,7 @@ fn storage_growth_stops_at_the_binding_limit_without_poisoning_the_device() {
 }
 
 #[test]
-fn failed_device_stops_recording_until_recovery() {
+fn device_recovery() {
     let mut renderer = headless();
     renderer.gpu.error = Some(RenderError::DeviceLost("test device loss".into()));
     let error = renderer.render(|_| panic!("lost device must not record another frame")).unwrap_err();
@@ -45,7 +45,7 @@ fn failed_device_stops_recording_until_recovery() {
 }
 
 #[test]
-fn foreign_images_fail_without_poisoning_later_passes_or_recovery() {
+fn foreign_images() {
     let mut owner = headless();
     let (_, foreign) = owner.add_image([1, 1]);
     let mut renderer = headless();

@@ -1,7 +1,4 @@
-//! Shaping text: fonts, cached lines, and sending a line to a draw.
-//!
-//! Shaping needs no renderer. A [`Line`] is shaped and cached on first use, and [`Line::at`] gives the [`Text`] to
-//! draw it with, whose glyphs are written to the frame when it is sent to a shader.
+//! Font shaping, cached lines and shader placement.
 use super::{
     Text, TextRecord,
     glyph::PlacedGlyph,
@@ -56,10 +53,7 @@ const MIN_SWEEP: usize = 256;
 
 static SHAPER: parking_lot::Mutex<Option<Shaper>> = parking_lot::Mutex::new(None);
 
-/// Installs the fonts that lines are shaped with, replacing any installed before.
-///
-/// The first font's metrics are used, and later fonts supply characters it lacks. Static font bytes are borrowed;
-/// dynamic buffers can be moved in.
+/// Replaces fonts. The first supplies metrics and later fonts fill missing glyphs.
 pub fn install_fonts(fonts: impl IntoIterator<Item = impl Into<Cow<'static, [u8]>>>) {
     let fonts: Vec<Font> = fonts
         .into_iter()
@@ -118,14 +112,12 @@ pub struct Line {
 }
 
 impl Line {
-    /// Shapes text at an ascent-to-descent pixel size and font-axis weight, using the installed fonts. Shaped lines
-    /// are cached for as long as they keep being used.
+    /// Shapes and caches a line using the installed fonts.
     pub fn new(text: &str, size: f32, weight: f32) -> Self {
         Self::fitted(text, size, weight, 100.0)
     }
 
-    /// Like [`new`](Self::new), at a font width axis value. Text is shaped with `HarfRust`, so kerning, ligatures and
-    /// complex scripts work; text runs left to right or right to left by its script, without mixed-direction reordering.
+    /// Shapes text left to right by script at the requested font width.
     pub fn fitted(text: &str, size: f32, weight: f32, width: f32) -> Self {
         with_shaper(|shaper| shaper.shape(text, size, weight, width))
     }
@@ -136,8 +128,7 @@ impl Line {
         self
     }
 
-    /// The text to draw, with its left advance edge and vertical center at the position. Send it to a shader with
-    /// `.with(..)` and it is written to the frame then.
+    /// Places text at its left edge and vertical center.
     pub fn at(&self, position: Vec2) -> Text<'_> {
         Text::of(self, self.text).translated(position)
     }
@@ -148,8 +139,7 @@ impl Line {
         Text::on(TextRecord { first, ..self.text }, &[]).translated(position).line
     }
 
-    /// Writes the line's glyphs into the frame's shared words, once however many draws use the line and once for each
-    /// outline however many lines share it, and returns the index of the line's first placed glyph.
+    /// Writes glyph data once per frame and returns the first glyph index.
     pub(super) fn place(&self, arena: &mut Arena) -> u32 {
         arena.resident((self.id, self.field), |arena| {
             let outline = |arena: &mut Arena, outline: &Outline| {

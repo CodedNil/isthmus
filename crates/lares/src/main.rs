@@ -2,12 +2,15 @@ use std::{error::Error, process::ExitCode};
 #[cfg(any(feature = "client", feature = "server"))]
 use tokio::runtime::Builder;
 use tracing::error;
-#[cfg(feature = "client")]
-use {lares::net::client::list_lights, std::env::args};
 #[cfg(feature = "server")]
 use {
     lares::net::{server::serve, server_address},
     tokio::net::TcpListener,
+};
+#[cfg(feature = "client")]
+use {
+    lares::{app::run_with_background, net::client::list_lights},
+    std::env::args,
 };
 
 fn main() -> ExitCode {
@@ -38,7 +41,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if args().nth(1).as_deref() == Some("--list-lights") {
         runtime.block_on(list_lights())?;
     } else {
-        lares::run()?;
+        run_with_background(runtime.handle())?;
     }
     Ok(())
 }

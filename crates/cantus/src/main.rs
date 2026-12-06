@@ -1,12 +1,30 @@
-use cantus::{platform, run};
-use std::{env, io};
+use cantus::{platform, run, run_with_config};
+use std::{env, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
-    if env::args().any(|arg| arg == "--generate-nix-options") {
+    let mut args = env::args_os().skip(1);
+    let (mut generate, mut launcher, mut config) = (false, false, None);
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            let path = args
+                .next()
+                .filter(|path| !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--config requires a file path"))?;
+            config = Some(PathBuf::from(path));
+        } else if arg == "--generate-nix-options" {
+            generate = true;
+        } else if arg == "--launcher" {
+            launcher = true;
+        }
+    }
+    if generate {
         return cantus::generate_nix_options();
     }
-    if env::args().any(|arg| arg == "--launcher") {
+    if launcher {
         return platform::trigger_launcher();
+    }
+    if let Some(path) = config {
+        return run_with_config(&path);
     }
     run();
     Ok(())

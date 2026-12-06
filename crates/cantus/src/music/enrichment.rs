@@ -25,7 +25,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 #[test]
-fn fresh_fetch_starts_immediately_and_failed_fetch_waits() {
+fn fetch_backoff() {
     let now = Instant::now();
     assert!(Fetch::<()>::default().request(now));
 

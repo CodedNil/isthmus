@@ -5,20 +5,16 @@ name = "paries"
 version = "0.1.0"
 
 [dependencies]
-# Workspace crates
 isthmus = { workspace = true, features = ["wayland"] }
 isthmus_2d.workspace = true
 
-# Wayland
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 
-# Enum derives
 strum_macros.workspace = true
 
 [build-dependencies]
-# Shader compilation
 isthmus_build.workspace = true
 
 [lints]

@@ -54,7 +54,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_vectors_bound_decoded_lengths_and_round_trip_active_items() {
+    fn inline_vector() {
         let mut value = InlineVec::<u32, 2>::new();
         value.push(7);
         let mut words = Vec::new();

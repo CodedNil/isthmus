@@ -25,7 +25,7 @@ fn assert_bounds(name: &str, shape: impl Sdf, exact: bool) {
 }
 
 #[test]
-fn primitive_bounds_hug_their_shapes_and_combinators_enclose_them() {
+fn primitive_bounds() {
     let rect = Rect::new(vec2(-40.0, -20.0), vec2(60.0, 30.0));
     let (a, b) = (Shape::rounded_rect(rect, 12.0), Shape::circle(vec2(30.0, 10.0), 25.0));
     assert_bounds("rounded_rect", a, true);
@@ -47,7 +47,7 @@ fn primitive_bounds_hug_their_shapes_and_combinators_enclose_them() {
 }
 
 #[test]
-fn scaling_keeps_the_field_a_distance_and_unions_keep_the_larger_outline() {
+fn scaled_distance() {
     let shape = Shape::rounded_rect(Rect::new(vec2(10.0, -20.0), vec2(90.0, 30.0)), 12.0);
     let uniform = shape.scaled(Vec2::splat(2.0)).distance_at(vec2(200.0, 0.0));
     assert!((uniform - 2.0 * shape.distance_at(vec2(100.0, 0.0))).abs() < 1e-3);

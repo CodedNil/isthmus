@@ -1,8 +1,5 @@
 #![no_std]
-//! The binding layout shared by the host runtime and the generated shader entry points.
-//!
-//! Both sides must agree on these numbers, but only one of them may depend on the other's
-//! crate graph (shaders compile for SPIR-V, code generation needs `syn`), so they live here.
+//! Binding layout shared by the host and generated shaders.
 
 /// Descriptor set holding the frame and shared storage buffers.
 pub const FRAME_SET: u32 = 0;

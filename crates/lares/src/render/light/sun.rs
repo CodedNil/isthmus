@@ -1,5 +1,4 @@
-//! Geographic sun direction from NOAA's approximate solar equations.
-//! <https://gml.noaa.gov/grad/solcalc/solareqns.PDF>
+//! Solar direction from NOAA's equations (<https://gml.noaa.gov/grad/solcalc/solareqns.PDF>).
 use crate::render::light::photometry;
 use core::{f32::consts::PI, f64::consts::TAU};
 use isthmus::{
@@ -8,7 +7,7 @@ use isthmus::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, ShaderData)]
+#[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Sun {
     /// Direction toward the sun in the renderer's z-up world.
     pub direction: Vec3,
@@ -97,7 +96,7 @@ mod tests {
     const EQUINOX: f64 = 1_773_964_800.0; // 2026-03-20 00:00 UTC
 
     #[test]
-    fn solar_position_tracks_time_and_location() {
+    fn sun_position() {
         let settings = SunSettings { latitude: 0.0, longitude: 0.0, north_degrees: 0.0 };
         let morning = Sun::at_utc(EQUINOX + 8.0 * 3600.0, settings);
         let noon = Sun::at_utc(EQUINOX + 12.0 * 3600.0, settings);

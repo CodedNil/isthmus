@@ -6,9 +6,7 @@ use core::ops::Deref;
 pub trait Primitive: Copy {
     /// Prepared input supplied to the fragment closure.
     type Sample;
-    /// Corners of the screen region to rasterize in triangle-strip order (min, +x, +y, max), or `None` to draw
-    /// nothing. `pixel_size` is the logical size of a framebuffer pixel, for antialiasing margins.
-    /// Evaluated on the host; the GPU only ever samples.
+    /// Returns raster corners in strip order, or `None` to skip the draw.
     fn region(self, pixel_size: f32) -> Option<[Vec2; 4]>;
     /// Prepares shading data and antialiased coverage before the fragment closure runs.
     fn sample(self, fragment: Fragment) -> (Self::Sample, f32);

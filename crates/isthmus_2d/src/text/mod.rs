@@ -35,10 +35,7 @@ pub struct TextRecord {
     first: u32,
 }
 
-/// Text ready to send to a shader and sample there as a signed distance field: a [`Line`] placed on screen.
-///
-/// Make one with [`Line::at`]. On the CPU it carries only its placement, and its glyphs are written to the frame
-/// when it is sent with `.with(..)`. On the GPU it is read from the frame's words.
+/// A positioned line rendered as a signed distance field.
 #[derive(Clone, Copy, Default)]
 pub struct Text<'frame> {
     pub line: TextRecord,
@@ -72,9 +69,7 @@ impl<'frame> Text<'frame> {
         Self { line, words: &[], shaped: Some(shaped) }
     }
 
-    /// Chooses this run, or `other` when `second` is set. Both must come from the same frame. Only the plain
-    /// run data is selected, since a shader cannot select between buffer references, so this is what lets
-    /// a shader loop over several runs and keep one copy of the glyph code.
+    /// Selects between lines from the same frame, sharing their glyph buffer.
     pub const fn either(self, other: Self, second: bool) -> Self {
         Self { line: if second { other.line } else { self.line }, ..self }
     }

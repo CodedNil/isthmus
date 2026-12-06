@@ -1,5 +1,4 @@
-//! Build-script support: extracts shader draws (`frame.shader("name")…paint(..)`) from a crate's source, compiles them
-//! with Rust-GPU and emits SPIR-V plus the manifest the `program!` macro includes.
+//! Extracts inline Rust shaders and builds their SPIR-V manifest.
 #![expect(clippy::wildcard_enum_match_arm, reason = "syn's syntax enums are non-exhaustive")]
 use anyhow::{Context as _, Result, bail};
 use cargo::{Consumer, directive, write_if_changed};

@@ -316,7 +316,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn rejected_refresh_signals_expiry_even_if_caller_is_cancelled() -> MusicResult<()> {
+    async fn refresh_rejection() -> MusicResult<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let auth = Authorization::default();
@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn oauth_callback_requires_matching_state() {
+    fn oauth_state() {
         let request = "GET /login?code=a%2Bb&state=expected HTTP/1.1\r\n";
         assert_eq!(callback_code(request, "expected"), Some(Ok("a+b".into())));
         let denied = "GET /login?error=access_denied&state=expected HTTP/1.1\r\n";

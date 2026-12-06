@@ -1,6 +1,6 @@
 //! Two map-anchored forecast rows above the entry.
 use super::{
-    Frame, Globals, Scene,
+    Frame, Globals, Scene, draw_text,
     style::WALL_TOP,
     weather::{self, WeatherCondition},
 };
@@ -61,13 +61,8 @@ fn draw_row(frame: &mut Frame<'_>, pill: Rect, slots: &[ForecastSlot]) {
             }
             let text: Text = line.at(Vec2::ZERO).centered(vec2(x, pill.min.y + size.y * y));
             let shadow: Text = line.at(Vec2::ZERO).centered(vec2(x, pill.min.y + size.y * y + 1.0));
-            frame
-                .shader("forecast text shadow")
-                .with((shadow,))
-                .shape(|_| shadow)
-                .paint(|_, _| vec4(0.0, 0.0, 0.0, 0.75));
-            let color: Vec4 = color;
-            frame.shader("forecast text").with((text, color)).shape(|_| text).paint(|_, _| color);
+            draw_text(frame, shadow, vec4(0.0, 0.0, 0.0, 0.75));
+            draw_text(frame, text, color);
         }
     }
 }

@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readout_reports_text_and_expiration_from_one_timer_snapshot() {
+    fn timer_readout() {
         let mut timer = Timer::default();
         assert_eq!(timer.readout(), (None, false));
         timer.apply(Request::Start(Duration::ZERO));
@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_commands() {
+    fn timer_commands() {
         for (query, expected) in [
             ("timer 30m", Some(Request::Start(Duration::from_mins(30)))),
             ("set a 30m timer", Some(Request::Start(Duration::from_mins(30)))),
@@ -159,12 +159,10 @@ mod tests {
             ("timer 30", Some(Request::Start(Duration::from_mins(30)))),
             ("TIMER 5 MINS", Some(Request::Start(Duration::from_mins(5)))),
             ("timer 9000 hours", Some(Request::Start(Duration::from_hours(24)))),
-            // Loose match: a misspelled trigger still starts a timer.
             ("30m time", Some(Request::Start(Duration::from_mins(30)))),
             ("set a 2 hour timr", Some(Request::Start(Duration::from_hours(2)))),
             ("cancel timer", Some(Request::Cancel)),
             ("stop the timer", Some(Request::Cancel)),
-            // No duration or no trigger: not a timer command.
             ("", None),
             ("timer", None),
             ("what time is it", None),

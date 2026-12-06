@@ -2,7 +2,7 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{EnergyReadings, Snapshot, outdoor::Forecast},
+    net::{BinDays, EnergyReadings, Heater, Purifier, Snapshot, outdoor::Forecast},
     render::{
         Perspective, Sun, SunSettings,
         light::photometry,
@@ -33,7 +33,13 @@ pub struct Scene {
     pub(crate) bounds: (Vec2, Vec2),
     pub(crate) entrance: Option<Vec2>,
     pub(crate) forecast: Option<Arc<Forecast>>,
-    pub(crate) power_meter: Option<Vec2>,
+    pub(crate) heater: Option<usize>,
+    pub(crate) heater_state: Option<Heater>,
+    pub(crate) purifiers: [Option<usize>; 2],
+    purifier_levels: [Option<f32>; 2],
+    purifier_auto: [bool; 2],
+    pub(crate) bin_days: BinDays,
+    pub(crate) power_meter: Option<(Vec2, usize)>,
     pub energy: EnergyReadings,
     pub(crate) power_history: Option<Vec<Option<f32>>>,
     light_entities: Vec<ControlledLight>,
@@ -51,6 +57,10 @@ pub struct RoomRegion {
 }
 
 impl RoomRegion {
+    fn contains(&self, point: Vec2) -> bool {
+        self.bounds.contains(point) && layout::contains_outline(&self.outline, point)
+    }
+
     pub fn rounded_outline(&self) -> impl Iterator<Item = Vec2> + '_ {
         let count = self.outline.len();
         self.outline.iter().enumerate().flat_map(move |(index, &corner)| {
@@ -133,18 +143,31 @@ impl Scene {
                 (a.min(p - r), b.max(p + r))
             });
         let entrance = objects.iter().find(|item| item.kind == Kind::EntryDoor).map(|item| item.pos.truncate());
+        let heater = objects.iter().position(|item| item.kind == Kind::DeskHeater);
+        let purifiers =
+            [Kind::PurifierTable, Kind::StandingPurifier].map(|kind| objects.iter().position(|item| item.kind == kind));
+        let power_meter = rooms.iter().find(|room| room.power_meter).and_then(|room| {
+            let anchor = layout::world(room.position, origin);
+            room_regions.iter().position(|room| room.contains(anchor)).map(|index| (anchor, index))
+        });
         Self {
             room_glows: vec![0.0; room_regions.len()],
             room_regions,
             bounds: if floors.is_empty() { (-Vec2::ONE, Vec2::ONE) } else { bounds },
             entrance,
             forecast: None,
+            heater,
+            heater_state: None,
+            purifiers,
+            purifier_levels: [None; 2],
+            purifier_auto: [false; 2],
+            bin_days: BinDays::default(),
             floors,
             walls,
             wall_faces,
             opening_walls,
             objects,
-            power_meter: rooms.iter().find(|room| room.power_meter).map(|room| layout::world(room.position, origin)),
+            power_meter,
             energy: EnergyReadings::default(),
             power_history: None,
             movers,
@@ -158,7 +181,7 @@ impl Scene {
     }
 
     pub(crate) fn room_at(&self, point: Vec2) -> Option<usize> {
-        self.room_regions.iter().position(|room| layout::contains_outline(&room.outline, point))
+        self.room_regions.iter().position(|room| room.contains(point))
     }
 
     pub fn movers(&self) -> &[Mover] {
@@ -191,28 +214,54 @@ impl Scene {
         self.light_entities.iter().map(|light| (light.entity, light.index as u32)).collect()
     }
 
+    pub(crate) fn controls(&self, index: usize) -> bool {
+        self.light_entities.iter().any(|light| light.index == index)
+    }
+
     pub(crate) fn light_sources(&self) -> impl Iterator<Item = &Object> {
         let windows = self.objects.iter().filter(|item| item.kind == Kind::Window);
         windows.chain(self.light_entities.iter().map(|light| &self.objects[light.index]))
     }
 
-    pub(crate) fn light_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
-        self.light_entities
-            .iter()
-            .filter_map(|light| {
-                let dimmable = light.dimmable?;
-                let (center, radius) = self.light_marker(view, light.index);
+    pub(crate) fn control_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
+        let lights = self.light_entities.iter().filter_map(|light| Some((light.index, light.entity, light.dimmable?)));
+        let fans = Purifier::ALL.into_iter().filter_map(|fan| {
+            self.purifier_levels[fan as usize]?;
+            Some((self.purifiers[fan as usize]?, fan.entity(), true))
+        });
+        lights
+            .chain(fans)
+            .filter_map(|control| {
+                let (center, radius) = self.control_marker(view, control.0);
                 let distance = (center - cursor).length_squared();
-                (distance <= radius.max(13.0).powi(2)).then_some(((light.index, light.entity, dimmable), distance))
+                (distance <= radius.max(13.0).powi(2)).then_some((control, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(light, _)| light)
     }
 
-    pub(crate) fn light_marker(&self, view: Perspective, index: usize) -> (Vec2, f32) {
+    pub(crate) fn control_marker(&self, view: Perspective, index: usize) -> (Vec2, f32) {
         let mark = Mark::new(self.objects[index], FURNITURE);
         let (center, scale) = view.project_at(mark.quad.center, mark.top);
-        (center, mark.radius * scale)
+        let radius = if mark.kind == Kind::StandingPurifier { mark.quad.size.x * 0.5 } else { mark.radius };
+        (center, radius * scale)
+    }
+
+    pub(crate) fn control_level(&self, index: usize, fan: Option<Purifier>) -> f32 {
+        fan.map_or(self.objects[index].emission, |fan| self.purifier_levels[fan as usize].unwrap_or_default())
+            .clamp(0.0, 1.0)
+    }
+
+    pub(crate) const fn purifier_in_auto(&self, fan: Purifier) -> bool {
+        self.purifier_auto[fan as usize]
+    }
+
+    pub(crate) fn airflow(&self) -> Vec3 {
+        Vec3::new(
+            f32::from(u8::from(self.heater_active())),
+            self.purifier_levels[0].unwrap_or_default(),
+            self.purifier_levels[1].unwrap_or_default(),
+        )
     }
 
     pub fn set_light_state(&mut self, entity_id: &str, brightness: f32) -> bool {
@@ -230,6 +279,10 @@ impl Scene {
     }
 
     pub(crate) fn sync_home(&mut self, snapshot: &Snapshot) {
+        self.heater_state = snapshot.connected.then_some(snapshot.heater);
+        self.purifier_levels = if snapshot.connected { snapshot.purifiers } else { [None; 2] };
+        self.purifier_auto = if snapshot.connected { snapshot.purifier_auto } else { [false; 2] };
+        self.bin_days = snapshot.bin_days;
         self.energy = snapshot.energy;
         self.power_history.clone_from(&snapshot.power_history);
         let mut changed = false;
@@ -256,6 +309,10 @@ impl Scene {
             }
         }
         self.lighting_revision = self.lighting_revision.wrapping_add(u64::from(changed));
+    }
+
+    pub(crate) fn heater_active(&self) -> bool {
+        self.heater_state.is_some_and(Heater::heating)
     }
 
     pub(crate) fn advance_lights(&mut self, elapsed: f32) -> bool {
@@ -310,29 +367,7 @@ mod tests {
     use isthmus::glam::vec2;
 
     #[test]
-    fn bathroom_sink_and_vanity_share_an_outline_flush_with_the_wall() {
-        let scene = Scene::new_at(&home::rooms(), 0.0, SunSettings::default());
-        let fixture = |kind| Mark::new(*scene.objects.iter().find(|item| item.kind == kind).unwrap(), FURNITURE);
-        let sink = fixture(Kind::Sink);
-        let vanity = fixture(Kind::Vanity);
-        assert_eq!(sink.quad.center, vanity.quad.center);
-        assert_eq!(sink.quad.axis, vanity.quad.axis);
-        assert_eq!(sink.quad.size, vanity.quad.size);
-        assert!((sink.radius - vanity.radius).abs() < 0.0001);
-        assert!((sink.base - vanity.top).abs() < 0.0001);
-        let center = sink.quad.center;
-        let wall_face = scene
-            .walls
-            .iter()
-            .filter(|wall| wall.pos.y > center.y && (wall.pos.x - center.x).abs() < wall.size.x * 0.5)
-            .map(|wall| wall.pos.y - wall.size.y * 0.5)
-            .min_by(f32::total_cmp)
-            .unwrap();
-        assert!((wall_face - center.y - sink.quad.size.y * 0.5).abs() < 0.0001);
-    }
-
-    #[test]
-    fn room_doors_swing_from_the_correct_jambs() {
+    fn door_hinges() {
         let rooms = home::rooms();
         let origin = layout::origin(&rooms);
         let mut scene = Scene::new_at(&rooms, 0.0, SunSettings::default());

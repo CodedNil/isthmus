@@ -50,7 +50,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn panning_keeps_the_grabbed_floor_point_under_the_pointer() {
+    fn pan_anchor() {
         let mut camera = Camera::default();
         let viewport = Vec2::new(820.0, 1280.0);
         let from = Vec2::new(250.0, 890.0);

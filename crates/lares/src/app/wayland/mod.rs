@@ -7,14 +7,11 @@ use isthmus::{
     rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle},
 };
 use std::{
-    env,
     error::Error,
-    fs,
-    path::{Path, PathBuf},
     sync::{Arc, mpsc::TrySendError},
     time::{Duration, Instant},
 };
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Handle};
 use wayland_client::{
     Connection, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
@@ -66,23 +63,13 @@ macro_rules! dispatch {
 mod input;
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    // Drivers compile each shader once, then reuse the result from this cache.
-    if env::var_os("ISTHMUS_PIPELINE_CACHE").is_none() {
-        let cache = env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cache")))
-            .map(|root| root.join("lares"));
-        if let Some(cache) = cache
-            && fs::create_dir_all(&cache).is_ok()
-        {
-            // SAFETY: no other thread has started yet to read the environment concurrently.
-            unsafe {
-                env::set_var("ISTHMUS_PIPELINE_CACHE", cache.join("pipelines.bin"));
-            }
-        }
-    }
     let background = Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-    let _background = background.enter();
+    run_with_background(background.handle())
+}
+
+/// Runs the client on the calling thread using a background Tokio executor for network I/O.
+pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
+    let _entered = background.enter();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init::<Wayland>(&connection)?;
     let queue = events.handle();
@@ -227,6 +214,20 @@ impl Wayland {
         }
     }
 
+    fn request_reconfigure(&mut self) {
+        if self.fractional_scale.is_some()
+            && let Some((viewport, _)) = &self.window.scaling
+        {
+            viewport.set_destination(self.logical[0], self.logical[1]);
+            self.window.native.wl.set_buffer_scale(1);
+        } else {
+            self.window.native.wl.set_buffer_scale(self.integer_scale);
+        }
+        if let Some(runtime) = &mut self.runtime {
+            runtime.reconfigure();
+        }
+    }
+
     fn pixel_size(&self) -> [u32; 2] {
         self.logical.map(|size| {
             self.fractional_scale.map_or_else(
@@ -239,14 +240,6 @@ impl Wayland {
     fn draw(&mut self, queue: &QueueHandle<Self>) -> Result<(), Box<dyn Error>> {
         let size = self.pixel_size();
         let window = &self.window;
-        if self.fractional_scale.is_some()
-            && let Some((viewport, _)) = &window.scaling
-        {
-            viewport.set_destination(self.logical[0], self.logical[1]);
-            window.native.wl.set_buffer_scale(1);
-        } else {
-            window.native.wl.set_buffer_scale(self.integer_scale);
-        }
         if self.runtime.is_none() {
             let runtime = Runtime::new(Arc::clone(window), size)?;
             let mut updates = runtime.light_updates();
@@ -260,13 +253,15 @@ impl Wayland {
             });
             self.runtime = Some(runtime);
         }
-        self.frame_callback = Some(window.native.wl.frame(queue, ()));
-        if !self.runtime.as_mut().expect("runtime initialized").draw(window, size)? {
+        let presented = self.runtime.as_mut().expect("runtime initialized").draw(window, size, || {
+            self.frame_callback = Some(window.native.wl.frame(queue, ()));
+        })?;
+        if !presented {
             // A recovered surface can be unmapped until the next frame is presented.
             self.frame_callback = None;
+        } else if self.frame_callback.is_some() {
+            window.native.wl.commit();
         }
-        // Also submit the callback when Vulkan skipped a presentation.
-        window.native.wl.commit();
         self.update_cursor();
         Ok(())
     }
@@ -310,7 +305,7 @@ dispatch!(XdgSurface, |state, proxy, event, _queue| {
         }
         state.activated = state.pending.activated;
         state.status = if state.pending.suspended { WindowStatus::Suspended } else { WindowStatus::Visible };
-        state.request_redraw();
+        state.request_reconfigure();
     }
 });
 
@@ -327,7 +322,7 @@ dispatch!(WlSurface, |state, _proxy, event, _queue| {
     {
         state.integer_scale = factor;
         if state.fractional_scale.is_none() {
-            state.request_redraw();
+            state.request_reconfigure();
         }
     }
 });
@@ -338,7 +333,7 @@ dispatch!(WpFractionalScaleV1, |state, _proxy, event, _queue| {
         && state.fractional_scale != Some(scale)
     {
         state.fractional_scale = Some(scale);
-        state.request_redraw();
+        state.request_reconfigure();
     }
 });
 

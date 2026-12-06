@@ -25,10 +25,7 @@ impl Hasher for KeyHasher {
 /// Identifies a set of shared words: the number of the thing they describe, and which of its forms they hold.
 pub type Key = (usize, bool);
 
-/// Words addressed by the draws of a frame, which are uploaded to the GPU together.
-///
-/// Draw records and slices change every frame. Shared words, such as text outlines, are written once per frame by
-/// whichever draw first needs them, and mostly come out the same from frame to frame, so uploading them is skipped.
+/// Per-frame draw words and reusable shared data.
 #[derive(Default)]
 pub struct Arena {
     /// Draw records and uploaded slices.
@@ -46,8 +43,7 @@ impl Arena {
         self.resident.clear();
     }
 
-    /// Writes shared words once per frame for a `key`, returning what `write` returned the first time. `write`
-    /// appends to [`shared`](Self::shared), and may itself call this for other keys.
+    /// Writes shared data once per key per frame.
     pub fn resident(&mut self, key: Key, write: impl FnOnce(&mut Self) -> u32) -> u32 {
         if let Some(&at) = self.resident.get(&key) {
             return at;

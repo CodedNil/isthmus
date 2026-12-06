@@ -16,7 +16,7 @@ use ash::vk;
 use isthmus_abi as abi;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
-use std::{cell::RefCell, collections::HashMap, mem, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, mem, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 struct Submission {
     device: Rc<Device>,
@@ -127,9 +127,13 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new<P: Program>(device: Rc<Device>, format: TextureFormat) -> Result<Self, RenderError> {
+    pub fn new<P: Program>(
+        device: Rc<Device>,
+        format: TextureFormat,
+        pipeline_cache: Option<&Path>,
+    ) -> Result<Self, RenderError> {
         let memory = Memory::new(Rc::clone(&device))?;
-        let pipelines = Pipelines::new::<P>(&device, format)?;
+        let pipelines = Pipelines::new::<P>(&device, format, pipeline_cache)?;
         let frames = [Submission::new(&memory)?, Submission::new(&memory)?];
         Ok(Self {
             timings: Timings::new(&device),

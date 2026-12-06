@@ -727,7 +727,7 @@ mod tests {
     const PLAYBACK: &str = "spotify:track:3OIgsG6duyvwodGPoFYVzJ";
 
     #[test]
-    fn queue_jump_resolves_duplicate_tracks_by_occurrence() {
+    fn duplicate_tracks() {
         let track = |uid: &str| ProvidedTrack {
             uri: PLAYBACK.into(),
             uid: uid.into(),
@@ -747,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_clock_only_advances_when_playing_and_ready() {
+    fn playback_clock() {
         let mut player = PlayerState {
             position_as_of_timestamp: 4_000,
             timestamp: 1_000,
@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trackless_cluster_does_not_clear_known_playback() {
+    async fn trackless_playback() {
         let (updater, _updates) = channel::channel();
         let mut worker = SpotifyWorker {
             active_device: Some("playing-device".into()),
@@ -787,7 +787,7 @@ mod tests {
     }
 
     #[test]
-    fn mpris_replaces_a_track_when_its_title_arrives() {
+    fn mpris_title() {
         let (updater, _updates) = channel::channel();
         let (mpris, playback) = watch::channel(None);
         let mut worker = SpotifyWorker {
@@ -820,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn relinked_playback_keeps_rating_artwork_and_queue_occurrence() {
+    fn relinked_playback() {
         let mut provided = ProvidedTrack {
             uri: REQUESTED.into(),
             uid: "921086112294dced".into(),
@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_invalid_requested_uri_uses_reported_identity() {
+    fn reported_identity() {
         let mut provided = ProvidedTrack { uri: PLAYBACK.into(), ..Default::default() };
         for requested in ["", "invalid", "spotify:episode:6vWfZZyIlODYPMEbsrOK3G"] {
             provided.metadata.insert("requested_uri".into(), requested.into());

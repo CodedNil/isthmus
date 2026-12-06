@@ -21,14 +21,16 @@ https://github.com/user-attachments/assets/86c0bc3c-8e50-49bc-a955-86975910b7ae
 ## Installing with Nix
 Available in nixpkgs.
 
-As a flake for home manager:
-Add to flake.nix inputs `cantus.url = "github:CodedNil/cantus";`
-Enable it as a systemd module with home-manager:
-```
-imports = [ inputs.cantus.homeManagerModules.default ];
+To configure Cantus on NixOS, import the flake's NixOS module into your system configuration.
+
+```nix
+imports = [ inputs.cantus.nixosModules.default ];
 programs.cantus = {
   enable = true;
-  package = pkgs.cantus;
+  settings = {
+    height = 50;
+    timezones = [ "Europe/London" ];
+  };
 };
 ```
 

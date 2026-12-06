@@ -184,8 +184,7 @@ impl FrameHeap {
         }
         mem::swap(&mut self.sampled, sampled);
         sampled.clear();
-        // SAFETY: the recording command buffer and both addressable heaps belong to this device.
-        // The frame owns the heaps and referenced resources until its fence signals.
+        // SAFETY: The frame keeps both device heaps and their resources live until its fence signals.
         unsafe {
             loader.cmd_bind_resource_heap(cmd, &self.resources.binding);
         }

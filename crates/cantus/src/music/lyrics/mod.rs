@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_beats_provider_order_and_ties_keep_first() {
+    fn lyrics_priority() {
         for (first, second, expected) in [
             (Timing::Line, Timing::Word, "second"),
             (Timing::Word, Timing::Syllable, "second"),
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn joint_artist_credit_matches_the_recording() {
+    fn joint_credit() {
         let track = track();
         let mut result = json!({"track_name":"Lego Bricks", "artist_name":"Euan Allison, Lily Williams",
             "duration":236,"isrc":"NL2VN2000027"});
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn spotify_uses_silence_markers_and_track_end_as_boundaries() {
+    fn spotify_gaps() {
         let lines = vec![
             Line { start_time_ms: 1000, words: "First".into(), ..Default::default() },
             Line { start_time_ms: 2000, words: "♪".into(), ..Default::default() },
@@ -287,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn spotify_syllables_use_utf16_counts_and_keep_word_spaces() {
+    fn spotify_utf16() {
         let mut line = Line {
             start_time_ms: 1000,
             end_time_ms: 4000,
@@ -310,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn ttml_distinguishes_syllables_from_words() {
+    fn ttml_word_timing() {
         for (source, expected) in [
             (r#"<tt><body><p begin="1s" end="3s">Hello world</p></body></tt>"#, Timing::Line),
             (

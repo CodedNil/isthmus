@@ -1,7 +1,10 @@
 use arrayvec::ArrayVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{env, fs, io, path::PathBuf};
+use std::{
+    env, fs, io, iter,
+    path::{Path, PathBuf},
+};
 use tracing::warn;
 
 pub const MAX_PLAYLIST_TARGETS: usize = 8;
@@ -98,14 +101,32 @@ pub fn directory() -> PathBuf {
 }
 
 pub fn load() -> Config {
-    let path = directory().join("cantus.toml");
-    fs::read_to_string(&path)
-        .map_err(|error| error.to_string())
-        .and_then(|contents| toml::from_str(&contents).map_err(|error| error.to_string()))
-        .unwrap_or_else(|error| {
-            warn!("Falling back to default config for {path:?}: {error}");
-            Config::default()
+    let system = env::var_os("XDG_CONFIG_DIRS").filter(|paths| !paths.is_empty()).unwrap_or_else(|| "/etc/xdg".into());
+    let paths = iter::once(directory())
+        .chain(env::split_paths(&system).filter(|path| path.is_absolute()).map(|path| path.join("cantus")));
+    load_from(paths)
+}
+
+fn load_from(paths: impl Iterator<Item = PathBuf>) -> Config {
+    for path in paths.map(|directory| directory.join("cantus.toml")) {
+        match load_file(&path) {
+            Ok(config) => return config,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!("Falling back to default config: {error}");
+                break;
+            }
+        }
+    }
+    Config::default()
+}
+
+pub fn load_file(path: &Path) -> io::Result<Config> {
+    fs::read_to_string(path)
+        .and_then(|contents| {
+            toml::from_str(&contents).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
+        .map_err(|error| io::Error::new(error.kind(), format!("Cantus config {}: {error}", path.display())))
 }
 
 /// Writes `generated-options.nix` from the configuration schema and defaults.
@@ -173,4 +194,37 @@ pub fn generate_nix_options() -> io::Result<()> {
         fs::write(path, output)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn config_precedence() {
+        let root = tempdir().unwrap();
+        let user = root.path().join("user");
+        let system = root.path().join("system");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("cantus.toml"), "monitor = 'system'").unwrap();
+        let load = || load_from([user.clone(), system.clone()].into_iter()).monitor;
+        assert_eq!(load().as_deref(), Some("system"));
+        fs::create_dir_all(&user).unwrap();
+        fs::write(user.join("cantus.toml"), "monitor = 'user'").unwrap();
+        assert_eq!(load().as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn explicit_config() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("custom.toml");
+        let missing = load_file(&path).err().unwrap();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(missing.to_string().contains("custom.toml"));
+        fs::write(&path, "monitor = 'explicit'").unwrap();
+        assert_eq!(load_file(&path).unwrap().monitor.as_deref(), Some("explicit"));
+        fs::write(&path, "monitor = [").unwrap();
+        assert_eq!(load_file(&path).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    }
 }

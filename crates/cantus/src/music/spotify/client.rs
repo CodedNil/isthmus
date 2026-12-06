@@ -301,7 +301,7 @@ mod tests {
     };
 
     #[test]
-    fn list_batch_preserves_results_around_failed_lists() {
+    fn partial_list_batch() {
         let success = |revision| GetListResponse {
             entity: Some(ListEntity::default()),
             info: Some(ResponseInfo { revision: vec![revision], ..Default::default() }),

@@ -6,6 +6,7 @@ pub use desktop::{
 use std::thread;
 pub use system::{STATUS_SAMPLE_INTERVAL, monitor_audio, set_volume, start_status_monitor};
 pub use wayland::run;
+pub(crate) use wayland::run_config;
 
 mod catalog;
 mod desktop;

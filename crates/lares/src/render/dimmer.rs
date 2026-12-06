@@ -1,4 +1,4 @@
-//! The dimmer unfolds from its bulb, reacts to drag momentum, and folds back into the plan.
+//! An animated slider shared by lights and purifiers.
 use super::{LightDimmer, style};
 use core::f32::consts::PI;
 use isthmus::prelude::*;
@@ -14,34 +14,40 @@ pub(super) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     let closing = dimmer.closing;
     let reveal = (1.0 - (1.0 - opening).powi(4)) * (1.0 - closing * closing * (3.0 - 2.0 * closing));
     let recoil = (opening * PI).sin() * (1.0 - opening) * (1.0 - closing);
-    let home = 1.0 - (1.0 - closing).powi(3);
-    let center = dimmer.handle.lerp(dimmer.anchor, home);
+    let center = dimmer.anchor.lerp(dimmer.handle, reveal * (1.0 - closing));
     let momentum = dimmer.momentum * reveal;
     let activity = momentum.abs();
-    let radius = dimmer.marker_radius.lerp(dimmer.radius, reveal) * (1.0 + recoil * 0.29);
     let cap = dimmer.radius;
-    let gold = vec3(1.0, 0.72, 0.37);
-    let ivory = vec3(1.0, 0.93, 0.76);
-    let bronze = vec3(0.65, 0.32, 0.12);
+    let radius = cap * (0.72 + reveal * 0.28 + recoil * 0.29);
+    let (gold, ivory, bronze) = if dimmer.fan() {
+        (vec3(0.46, 0.87, 1.0), vec3(0.87, 0.98, 1.0), vec3(0.15, 0.43, 0.57))
+    } else {
+        (vec3(1.0, 0.72, 0.37), vec3(1.0, 0.93, 0.76), vec3(0.65, 0.32, 0.12))
+    };
     let relative = point - center;
     let reach = relative.y / cap;
     let wave = (reach.abs() * -0.30).exp();
     let ripple = (reach * 1.85 - dimmer.phase * 9.0).sin();
     let bow = (momentum * 4.5 * ripple + recoil * 6.0) * wave;
     let rail_point = point - vec2(bow, 0.0);
-    let top = vec2(center.x, center.y.lerp(dimmer.track.x, reveal));
-    let bottom = vec2(center.x, center.y.lerp(dimmer.track.y, reveal));
+    let rail_x = center.x.lerp(dimmer.rail_x, reveal);
+    let top = vec2(rail_x, center.y.lerp(dimmer.track.x, reveal));
+    let bottom = vec2(rail_x, center.y.lerp(dimmer.track.y, reveal));
     let width = cap * (1.52 + recoil * 0.42 - activity * 0.11) * reveal.sqrt();
-    let rail = Shape::segment(top, bottom, width).distance_at(rail_point);
+    let stem = Shape::segment(top, bottom, width);
+    let notch_end = bottom - Vec2::X * dimmer.auto_left * reveal;
+    let notch = Shape::segment(bottom, notch_end, width * 0.80);
+    let outline = |p| stem.distance_at(p).min(notch.distance_at(p));
+    let rail = outline(rail_point);
     let hot_edge = (reach.abs() * -0.45).exp();
 
     // Long shadows and a warm fringe separate the glass from the floor plan.
-    let shadow = Shape::segment(top, bottom, width).distance_at(rail_point - vec2(0.0, 4.0));
+    let shadow = outline(rail_point - vec2(0.0, 4.0));
     let mut color = layer(Vec4::ZERO, vec3(0.06, 0.037, 0.026), 0.52 * reveal * (-shadow.max(0.0) * 0.18).exp());
     let halo = (-rail.max(0.0) / (cap * 0.69)).exp() * reveal;
     color = layer(color, gold, halo * (0.057 + activity * hot_edge * 0.16));
 
-    let cross = (rail_point.x - center.x) / (width * 0.5).max(1.0);
+    let cross = (rail_point.x - rail_x) / (width * 0.5).max(1.0);
     let glass = vec3(0.096, 0.108, 0.104) + Vec3::splat(0.044 * (1.0 - cross.abs()).max(0.0));
     let cover = style::coverage(rail, 1.0) * reveal;
     color = layer(color, glass, cover * 0.96);
@@ -50,7 +56,7 @@ pub(super) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     color = layer(color, bronze.lerp(ivory, reflection), rim * 0.67);
 
     // The lit portion has a moving meniscus, depth and a reflected stripe.
-    let inside = style::coverage(rail + 2.3, 1.0) * reveal;
+    let inside = if dimmer.auto { 0.0 } else { style::coverage(stem.distance_at(rail_point) + 2.3, 1.0) * reveal };
     let meniscus = relative.y - cap * 0.13 * (cross * cross - 0.40) - momentum * ripple * 2.5 * wave;
     let fill = style::coverage(-meniscus, 1.3) * inside;
     let flowing = (1.0 - (reach * 0.17 + cross * 0.33 - dimmer.phase * 0.64).fract_gl() * 2.0).abs();
@@ -59,11 +65,17 @@ pub(super) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     color = layer(color, bronze.lerp(gold, depth + glass_stripe), fill * 0.95);
     let lip = style::coverage(meniscus.abs() - 0.68, 1.4) * inside;
     color = layer(color, ivory, lip * 0.66);
+    if dimmer.fan() {
+        let track = style::coverage(notch.distance_at(rail_point) + 2.0, 1.0) * reveal;
+        let node = style::coverage((point.distance(notch_end) - width * 0.21).abs() - 0.65, 1.0);
+        color = layer(color, gold, track * if dimmer.auto { 0.55 } else { 0.12 } + node * reveal * 0.28);
+    }
 
-    let gauge = ((point.y - top.y) / (bottom.y - top.y).max(1.0) * 4.0).clamp(0.0, 4.0);
-    let gauge_y = top.y + gauge.round() * (bottom.y - top.y) * 0.25;
+    let ticks = if dimmer.fan() { 10.0 } else { 4.0 };
+    let gauge = ((point.y - top.y) / (bottom.y - top.y).max(1.0) * ticks).clamp(0.0, ticks);
+    let gauge_y = top.y + gauge.round() * (bottom.y - top.y) / ticks;
     let tick = style::coverage((point.y - gauge_y).abs() - 0.65, 1.0)
-        * style::coverage((relative.x.abs() - width * 0.5 - 3.9).abs() - 1.4, 1.0);
+        * style::coverage(((point.x - rail_x).abs() - width * 0.5 - 3.9).abs() - 1.4, 1.0);
     color = layer(color, ivory, tick * reveal * reveal * 0.52);
 
     // A few directionally biased sparks trail the bulb and fade as it settles.
@@ -84,8 +96,6 @@ pub(super) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     color = layer(color, gold, pulse * recoil * 1.6);
     let thumb_point = relative * vec2(1.0 + activity * 0.13, 1.0 - activity * 0.19);
     let thumb = thumb_point.length() - radius;
-    let lens = style::fixture_lens(radius, dimmer.emission, thumb, 1.0);
-    let base = (lens / (Vec3::ONE + lens * 0.72)).sqrt();
     let local = thumb_point / radius.max(0.5);
     let bevel = style::coverage((thumb + 1.3).abs() - 0.76, 1.2);
     let facing = (0.46 - local.x * 0.38 - local.y * 0.43).clamp(0.0, 1.0);
@@ -93,10 +103,9 @@ pub(super) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     let glaze = (-((local - vec2(-0.34, -0.42)) * vec2(2.9, 4.3)).length_squared()).exp();
     let tint = (0.65 + dimmer.emission.max_element() * 0.25).clamp(0.65, 0.95);
     let glint = tint * ivory * (glaze * 0.36 + facing * bevel * 0.49);
-    let thumb_color =
-        base.lerp(bronze.lerp(ivory * tint, facing * 0.29 + 0.43), inner * reveal * 0.72) + glint * reveal;
+    let thumb_color = bronze.lerp(ivory * tint, inner * (facing * 0.29 + 0.43)) + glint;
     let aura = (-thumb.max(0.0) * 0.19).exp() * reveal;
     color = layer(color, gold, aura * (0.14 + activity * 0.17));
-    color = layer(color, thumb_color, style::coverage(thumb, 1.0));
+    color = layer(color, thumb_color, style::coverage(thumb, 1.0) * reveal);
     (color.truncate() / color.w.max(0.001)).extend(color.w)
 }

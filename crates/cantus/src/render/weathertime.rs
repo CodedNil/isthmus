@@ -564,7 +564,7 @@ mod monitor {
         use super::{timezone_coordinates, weather};
 
         #[test]
-        fn timezone_coordinates_support_aliases_and_optional_seconds() {
+        fn timezone_aliases() {
             let table = "GB\t+513030-0000730\tEurope/London\nUS\t+3403-11815\tAmerica/Los_Angeles\n";
             let links = "L America/Los_Angeles US/Pacific";
             let [latitude, longitude] = timezone_coordinates(table, links, "Europe/London").unwrap();
@@ -575,7 +575,7 @@ mod monitor {
         }
 
         #[test]
-        fn weather_codes_preserve_clear_fog_and_precipitation_conditions() {
+        fn weather_codes() {
             for code in [51, 61, 71, 80, 85, 95] {
                 let (_, scene) = weather(code);
                 assert!(scene.cloud >= 0.5, "precipitation without clouds: {code}");

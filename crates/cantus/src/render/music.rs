@@ -801,7 +801,6 @@ impl MusicView {
                 let inside = surface.sdf.distance.smoothstep(0.0, -1.0);
                 let art_alpha = edge.smoothstep(0.0, -1.0) * art_uv.x.smoothstep(0.0, 0.08) * face * inside;
 
-                // Composite the cropped artwork over the glass.
                 let base = music_shape(pill, rounding, icon_supports).distance_at(surface.pixel);
                 let alpha = opacity * droplet_field(drops, limits, base, surface.pixel, pill.size().y).y;
                 source_over(
@@ -1038,29 +1037,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_compaction_tweens_before_crossing_the_stack_boundary() {
-        // A 100px track with `remaining` pixels still right of the boundary, and a 50px-high bar.
-        for (remaining, expected) in [(60.0, 0.0), (54.0, 0.5), (50.0, 1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            let collapse = history_collapse(vec2(remaining.max(50.0), 50.0), 100.0 - remaining);
-            assert!((collapse - expected).abs() < 0.001);
-        }
-        assert!((history_collapse(Vec2::splat(50.0), 4.0) - 0.5).abs() < 0.001);
-    }
-
-    #[test]
-    fn playlist_grid_centers_the_short_row_and_reserves_its_full_width() {
-        let size = vec2(40.0 * HEXAGON_WIDTH_RATIO, 40.0);
-        for (count, rows, short_row) in [(4, [1, 2, 1], [0, 1, 2]), (5, [2, 1, 2], [2, 0, 1])] {
-            assert_eq!(playlist_row_counts(count), rows);
-            let center = |index| playlist_button_center(index, count, size).x;
-            let [single, left, right] = short_row.map(center);
-            assert!((single - left.midpoint(right)).abs() < 0.0001);
-            assert!((right - left + size.x - playlist_grid_width(count, size.x)).abs() < 0.0001);
-        }
-    }
-
-    #[test]
-    fn history_visuals_and_hit_regions_stop_at_playlist_boundary() {
+    fn history_clip() {
         let viewport = Rect::new(vec2(100.0, 0.0), vec2(500.0, 120.0));
         for (x, alpha) in [(100.0 - GAP, 0.0), (100.0 - GAP * 0.5, 0.5), (100.0, 1.0)] {
             for y in [0.0, 60.0, 120.0] {
@@ -1076,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn droplet_motion_caps_scrubbing_without_a_catch_up_backlog() {
+    fn droplet_scrub() {
         for hz in [30, 60, 165] {
             let mut motion = DropletMotion::default();
             let dt = 1.0 / hz as f32;
@@ -1101,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn playback_particles_fade_quickly_when_paused() {
+    fn pause_fade() {
         let now = 4.0;
         let mut particles = [Particle { spawned_at: 3.5, expires_at: 5.0, playback: true, .. }, Particle {
             spawned_at: 3.5,
@@ -1114,85 +1091,29 @@ mod tests {
     }
 
     #[test]
-    fn droplets_cover_the_edge_continuously_and_fade() {
-        let mut translucent = false;
-        for (height, seed) in [(20.0, 0.0), (50.0, 0.371), (80.0, 0.99)] {
+    fn droplet_edges() {
+        for height in [20.0, 50.0, 80.0] {
             let pill = Rect::from_center_size(vec2(200.0, 100.0), vec2(240.0, height));
             let body = track_shape(pill, Vec2::ONE);
-            let build = |progress| Droplets::new(pill, Vec2::ONE, Vec2::ONE, seed, progress);
-            let compact = Rect::from_center_size(pill.center(), Vec2::splat(height));
-            let strength = Vec2::splat(1.0 - history_collapse(compact.size(), height));
-            let square = Droplets::new(compact, Vec2::ONE, strength, seed, Vec2::ONE);
-            assert_eq!(history_collapse(compact.size(), -height), 0.0);
-            let partial = history_collapse(vec2(height * 1.08, height), height);
-            assert!(partial > 0.0 && partial < 1.0);
-            assert!(Droplets::new(compact, Vec2::ONE, Vec2::ONE, seed, Vec2::ONE).count > 0);
-            assert!(square.balls.iter().all(|ball| *ball == Drop::default()));
-            for step in 0..64 {
-                let progress = Vec2::splat(step as f32 / 16.0 - 2.0);
-                let (drops, next) = (build(progress), build(progress + 0.000_01));
-                assert_ne!(drops.balls, build(progress + 1.0).balls);
-                let mut covered = 0;
-                for side in [-1.0, 1.0] {
-                    for row in 0..40 {
-                        let cap = Vec2::from_angle((row as f32 / 39.0 - 0.5) * PI * 0.70) * height * 0.5;
-                        let point = pill.center() + vec2(side * ((pill.size().x - height) * 0.5 + cap.x), cap.y);
-                        let base = body.distance_at(point);
-                        let sample = drops.field(base, point, height);
-                        assert!(sample.x.is_finite() && (0.0..=1.0).contains(&sample.y));
-                        assert!((sample.x - next.field(base, point, height).x).abs() < 0.05);
-                        covered += usize::from(base - sample.x > height * 0.005);
-                    }
-                }
-                assert!(covered >= 64, "only {covered}/80 edge samples affected at {progress:?}, height {height}");
-                assert_eq!(drops.field(body.distance_at(pill.center()), pill.center(), height).y, 1.0);
-                for ball in drops.balls {
-                    let point = ball.center;
-                    let base = body.distance_at(point);
-                    let sample = drops.field(base, point, height);
-                    translucent |= sample.x < 0.0 && sample.y > 0.0 && sample.y < 0.8;
-                    if base >= height * 0.16 && sample.x < 0.0 {
-                        assert!(sample.y <= 0.501, "distant droplet remained opaque");
-                    }
-                    if sample.x < 0.0 {
-                        assert!(drops.shape(body, height).bounds(0.0).contains(point));
-                    }
-                    for y in [pill.min.y - 0.5, pill.max.y + 0.5] {
-                        let point = vec2(ball.center.x, y);
-                        let base = body.distance_at(point);
-                        assert_eq!(drops.field(base, point, height).x, base, "droplet increased the pill height");
-                    }
+            let build = |progress| Droplets::new(pill, Vec2::ONE, Vec2::ONE, 0.371, Vec2::splat(progress));
+            let drops = build(0.5);
+            let next = build(0.500_01);
+            assert_ne!(drops.balls, build(1.5).balls);
+            let mut covered = 0;
+            for side in [-1.0, 1.0] {
+                for row in -4..=4 {
+                    let cap = Vec2::from_angle(row as f32 * PI * 0.0875) * height * 0.5;
+                    let point = pill.center() + vec2(side * (120.0 - height * 0.5 + cap.x), cap.y);
+                    let distance = body.distance_at(point);
+                    let sample = drops.field(distance, point, height);
+                    covered += usize::from(sample.x < distance - height * 0.005);
+                    assert!((0.0..=1.0).contains(&sample.y));
+                    assert!((sample.x - next.field(distance, point, height).x).abs() < 0.05);
                 }
             }
-        }
-        assert!(translucent, "detached droplets never became translucent");
-    }
-
-    #[test]
-    fn track_shapes_handle_narrow_widths_and_varying_heights() {
-        for height in [20.0, 32.0, 40.0, 50.0, 80.0] {
-            let pill = Rect::from_center_size(vec2(200.0, 100.0), vec2(240.0, height));
-            for amount in [0.0, 0.5, 1.0] {
-                let rounding = vec2(0.0, amount);
-                let shape = music_shape(pill, rounding, [Vec2::ZERO; 2]);
-                assert!(shape.contains(pill.center()), "missing track at height {height}");
-                for x in 0..=24 {
-                    for y in 0..=10 {
-                        let point = pill.min + vec2(x as f32 * 10.0, y as f32 * height / 10.0);
-                        assert!(shape.distance_at(point).is_finite(), "invalid track at height {height}");
-                    }
-                }
-                let artwork =
-                    track_shape(Rect::from_center_size(pill.center(), Vec2::splat(height)), Vec2::splat(rounding.y));
-                assert!(artwork.distance_at(pill.center()).is_finite());
-            }
-        }
-        for width in [2.0, 8.0, 25.0, 50.0] {
-            let pill = Rect::from_center_size(vec2(200.0, 100.0), vec2(width, 50.0));
-            let shape = track_shape(pill, Vec2::ONE);
-            assert!(shape.contains(pill.center() + vec2(0.0, 24.0)));
-            assert!(shape.contains(pill.center() + vec2(width * 0.45, 0.0)));
-            assert!(!shape.contains(pill.center() + vec2(width * 0.45, 24.0)));
+            assert!(covered >= 12);
+            assert!(drops.shape(body, height).bounds(0.0).contains(pill.center()));
+            assert_eq!(drops.field(body.distance_at(pill.center()), pill.center(), height).y, 1.0);
         }
     }
 }

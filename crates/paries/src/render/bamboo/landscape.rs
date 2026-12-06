@@ -46,7 +46,6 @@ pub(super) fn draw(frame: &mut Frame<'_>) {
                     .lerp(vec3(0.97, 0.95, 0.78), glow * 0.65);
                 color += (clouds - 0.5) * vec3(0.1, 0.08, 0.03);
 
-                // Paint the mountain ridges over the sky.
                 for ridge in 0..2 {
                     let layer = ridge as f32;
                     let slope = uv.x - 0.72 + layer * 0.085;
@@ -65,7 +64,6 @@ pub(super) fn draw(frame: &mut Frame<'_>) {
                     color = color.lerp(mountain, (uv.y - summit).smoothstep(-0.0015, 0.002));
                 }
 
-                // Layer the forest silhouettes in front of the ridges.
                 for layer in 0..4 {
                     let depth = layer as f32;
                     let crown = wash(vec2(point.x * (5.0 + depth * 2.0), depth * 13.0));
@@ -157,7 +155,6 @@ pub(super) fn water(frame: &mut Frame<'_>) {
             let broken = strokes.smoothstep(0.55, 0.7) * broad.smoothstep(0.38, 0.65);
             let opening = (1.0 - (flow.x + broad * 0.35 - 0.12).abs()).saturate();
 
-            // Add near-water caustics and glints to the broad ripples.
             let detail = point.y.smoothstep(0.39, 0.64);
             let lace = (noise(ripples * vec2(18.0, 53.0)) - 0.52).abs().smoothstep(0.07, 0.018);
             let shallows = flow.x.abs().smoothstep(0.4, 0.95);
@@ -187,7 +184,6 @@ pub(super) fn haze(frame: &mut Frame<'_>, layer: f32) {
                 let shaft = wash(vec2((point.x + point.y * 0.24) * 3.0, frame.time * 0.012 + layer * 4.0));
                 let light = shaft.smoothstep(0.35, 0.75) * (-offset.length_squared() * 2.0).exp();
 
-                // Scatter drifting specks through the light shaft.
                 let drift = point * 65.0 + vec2(wind(point, frame.time) * 0.3, frame.time * 0.1);
                 let cell = drift.floor();
                 let speck = (drift.fract() - vec2(hash(cell.x), hash(cell.y))).length().smoothstep(0.09, 0.015)

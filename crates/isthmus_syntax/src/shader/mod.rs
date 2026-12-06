@@ -44,8 +44,7 @@ impl Shader {
         Ok(Self { name, uploads, shape, paint, blend, format, depth, entry })
     }
 
-    /// The uploads as typed parameters around the closures, which the build script walks for references. `program`
-    /// is the path of the program the shader belongs to, which keeps it reachable.
+    /// Typed capture parameters keep the shader's program reachable.
     pub fn declaration(&self, program: &Path) -> ExprClosure {
         let (shape, paint) = (&self.shape, &self.paint);
         let inputs = self.uploads.iter().map(|Upload { name, ty, .. }| quote!(#name: #ty));
@@ -90,8 +89,7 @@ impl Shader {
         })
     }
 
-    /// The draw record's struct: the region to rasterize, then non-image uploads followed by the image table indices
-    /// in capture order. Each data field is generic because a struct type cannot name an elided lifetime.
+    /// Generates the region, value captures and image indices in ABI order.
     fn payload(&self, isthmus: &TokenStream, name: &Ident) -> TokenStream {
         let sent = self.uploads.iter().enumerate().filter(|(_, upload)| !upload.kind.is_image());
         let images = self.images();
@@ -134,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_names_its_variables_and_options() {
+    fn shader_chain() {
         let chain = find(&quote! {
             context.frame.shader("Track text").blend(Blend::Add).format(TextureFormat::Rgba16Float)
                 .with((center, image)).shape(|_| bounds).paint(|_, fragment| image.sample(fragment.uv))
@@ -155,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_values_may_be_one_variable_or_none() {
+    fn shader_captures() {
         let sent = |chain: &TokenStream| find(chain).unwrap().unwrap().with.len();
         assert_eq!(sent(&quote!(frame.shader("a").with(x).shape(|_| r).paint(|_, _| c))), 1);
         assert_eq!(sent(&quote!(frame.shader("a").with((x,)).shape(|_| r).paint(|_, _| c))), 1);
@@ -163,13 +161,13 @@ mod tests {
     }
 
     #[test]
-    fn other_paint_calls_are_not_shaders() {
+    fn non_shader_paint() {
         assert!(find(&quote!(sample.paint(fill, outline))).unwrap().is_none());
         assert!(find(&quote!(x.shape(|_| r).paint(|_, _| c))).unwrap().is_none());
     }
 
     #[test]
-    fn mistakes_are_reported_where_the_build_can_see_them() {
+    fn shader_diagnostics() {
         let error = |chain: &TokenStream| find(chain).err().map(|error| error.to_string()).unwrap_or_default();
         assert!(error(&quote!(frame.shader(name).shape(|_| r).paint(|_, _| c))).contains("string literal"));
         assert!(

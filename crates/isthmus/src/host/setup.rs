@@ -120,8 +120,7 @@ impl Drop for NativeSurface {
     }
 }
 
-/// Descriptor sets for devices without descriptor heaps, such as phones: one set of storage buffers, and one with the
-/// sampler and a partially bound image table, at the same set and binding numbers the shaders use.
+/// Classic storage-buffer and sampled-image descriptor sets.
 pub struct Classic {
     pub sets: [vk::DescriptorSetLayout; 2],
     pub layout: vk::PipelineLayout,

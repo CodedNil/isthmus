@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Builds and signs the Lares APK for phones (arm64) and emulators (x86_64). Run inside `nix develop .#android`;
-# the result is target/lares.apk.
+# Build and sign target/lares.apk in the Android dev shell.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 cd "$root"

@@ -167,8 +167,7 @@ impl<'ast> Visit<'ast> for References {
 }
 
 impl References {
-    /// The type an initializer provably has, without an annotation: a cast, a suffixed literal, a struct literal,
-    /// or a typed local or reference to one. Anything else needs the `let` to say.
+    /// Infers types from casts, literals, struct expressions and typed locals.
     fn infer(&self, expr: &syn::Expr) -> Option<syn::Type> {
         use syn::{Expr, Lit};
         match expr {
@@ -200,8 +199,7 @@ impl References {
         }
     }
 
-    /// Declares the variables of a pattern with the types its annotation gives them, for a plain name or a
-    /// tuple of names and a tuple type. Returns whether the pattern had that form.
+    /// Binds a typed name or tuple pattern.
     fn bind_typed(&mut self, pattern: &syn::Pat, ty: &syn::Type) -> bool {
         match (pattern, ty) {
             (syn::Pat::Ident(name), _) => {
@@ -227,7 +225,7 @@ mod tests {
     use quote::ToTokens as _;
 
     #[test]
-    fn types_are_inferred_only_when_provable() {
+    fn initializer_types() {
         let mut references = References::default();
         references.locals.push(("known".into(), Some(syn::parse_quote!(f32))));
         references.locals.push(("unknown".into(), None));

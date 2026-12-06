@@ -17,8 +17,7 @@ pub const FLOOR: u32 = 0;
 pub const RUG: u32 = 1;
 pub const FURNITURE: u32 = 2;
 pub const WALL: u32 = 3;
-/// Compress all authored elevations equally for the fixed overhead cutaway.
-/// Compresses authored heights for the top-down cutaway.
+/// Compresses authored heights for the overhead cutaway.
 pub const HEIGHT_SCALE: f32 = 0.195;
 pub const WALL_TOP: f32 = WALL_HEIGHT * HEIGHT_SCALE;
 
@@ -45,7 +44,7 @@ impl Mark {
         let size = match kind {
             Kind::Downlight => Vec2::splat(0.116),
             Kind::Lamp => Vec2::splat(item.size.truncate().min_element() * 1.26),
-            Kind::Boiler | Kind::SideTable | Kind::TowerFan => Vec2::splat(item.size.truncate().min_element()),
+            Kind::Boiler | Kind::PurifierTable | Kind::TowerFan => Vec2::splat(item.size.truncate().min_element()),
             Kind::GlassPane => item.size.truncate().max(Vec2::splat(0.014)),
             _ => item.size.truncate().max(Vec2::splat(0.007)),
         };
@@ -66,13 +65,17 @@ impl Mark {
             Kind::Pillow => (vec3(0.38, 0.54, 0.62), 0.054, false),
             Kind::Rug => (vec3(0.82, 0.80, 0.73), edge, false),
             Kind::Chair => (charcoal, 0.095, true),
-            Kind::DisplayShelf => (charcoal, edge, true),
-            Kind::SideTable => (charcoal, round, true),
+            Kind::DisplayShelf => (vec3(0.34, 0.26, 0.20), 0.018, true),
+            Kind::BlueBin => (vec3(0.25, 0.49, 0.66), 0.020, true),
+            Kind::BlackBin => (vec3(0.25, 0.27, 0.28), 0.020, true),
+            Kind::PurifierTable => (vec3(0.40, 0.33, 0.27), round, true),
+            Kind::StandingPurifier => (vec3(0.96, 0.96, 0.93), 0.034, true),
             Kind::TowerFan => (vec3(0.91, 0.91, 0.87), round, true),
             Kind::PresenceSensor => (vec3(0.96, 0.96, 0.94), 0.025, true),
             Kind::Dresser | Kind::Nightstand => (vec3(0.22, 0.19, 0.17), edge, kind == Kind::Dresser),
             Kind::ShoeStorage => (vec3(0.27, 0.31, 0.35), edge, false),
             Kind::DeskMonitor => (vec3(0.15, 0.20, 0.26), 0.006, true),
+            Kind::DeskHeater => (vec3(0.055, 0.061, 0.069), round, true),
             Kind::DiningChair => (oak, 0.095, true),
             Kind::Workstation | Kind::Table => (oak, edge, true),
             Kind::Shower | Kind::Toilet => (ceramic, edge, true),
@@ -261,6 +264,24 @@ impl Mark {
         [Self { top: rim.base + 0.003, ..self.part(Kind::SinkPedestal, offset, vec2(0.36, 0.44), 0.079) }, rim]
     }
 
+    fn purifier_table(self) -> [Self; 2] {
+        let lid = Self { base: self.top - 0.043 * HEIGHT_SCALE, ..self };
+        let drum = Self {
+            color: vec3(0.078, 0.081, 0.076),
+            top: lid.base,
+            ..self.part(Kind::PurifierDrum, Vec2::ZERO, Vec2::splat(0.96), self.radius * 0.96)
+        };
+        [drum, lid]
+    }
+
+    fn upright_purifier(self) -> [Self; 3] {
+        let foot = |side| Self {
+            top: self.base + 0.11 * HEIGHT_SCALE,
+            ..self.part(Kind::PurifierLeg, vec2(0.0, side), vec2(1.24, 0.105), 0.010)
+        };
+        [foot(-0.38), foot(0.38), Self { base: self.base + 0.07 * HEIGHT_SCALE, ..self }]
+    }
+
     pub fn parts(self) -> impl Iterator<Item = Self> {
         let parts: &[Self] = match self.kind {
             Kind::Bed => &self.bed(),
@@ -271,6 +292,8 @@ impl Mark {
             Kind::PedestalSink => &self.pedestal_sink(),
             Kind::Toilet => &self.toilet(),
             Kind::Window => &self.window(),
+            Kind::PurifierTable => &self.purifier_table(),
+            Kind::StandingPurifier => &self.upright_purifier(),
             _ => &[self],
         };
         let mut storage = [self; 6];
@@ -320,6 +343,8 @@ impl Mark {
                         | Kind::ShoeStorage
                         | Kind::Nightstand
                         | Kind::Dresser
+                        | Kind::PurifierTable
+                        | Kind::PurifierLeg
                 )
     }
 
@@ -438,6 +463,11 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
         Vec4::ZERO
     };
     match mark.kind {
+        Kind::PurifierTable => {
+            let bevel = 1.0 - coverage(distance + 0.014, pixel);
+            let edge_light = p.normalize_or_zero().dot(vec2(-0.49, -0.87));
+            color *= 1.0 + bevel * (edge_light * 0.25 - 0.13);
+        }
         Kind::Bed => {
             color *= woven(p, pixel, 0.0072);
         }
@@ -536,6 +566,44 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color = color.lerp(vec3(0.30, 0.34, 0.36), panel);
             color = color.lerp(vec3(0.69, 0.70, 0.69), coverage(dial, pixel));
             color = color.lerp(vec3(0.19, 0.42, 0.32), coverage(indicator, pixel));
+        }
+        Kind::DeskHeater => {
+            let rim = band(distance + 0.009, 0.002, pixel);
+            color += vec3(0.17, 0.18, 0.20) * rim;
+        }
+        Kind::DisplayShelf => {
+            let recess = inset(p, Vec2::ZERO, q.size - vec2(0.039, 0.045), 0.009, pixel);
+            let (grain, _) = furniture(p + q.center, q.axis, false, pixel);
+            let shelf = vec3(0.22, 0.125, 0.069) * grain * (1.0 - 0.24 * (uv.y + 0.5));
+            color = (color * grain * 1.48).lerp(shelf, recess);
+            let divider = inset(p, vec2(0.048, 0.0), vec2(0.020, q.size.y - 0.046), 0.003, pixel);
+            color = color.lerp(vec3(0.15, 0.083, 0.046), divider);
+            let slot = ((p.x + 0.274) / 0.058).floor();
+            if (0.0..5.0).contains(&slot) {
+                let tint = match slot as u32 {
+                    0 => vec3(0.17, 0.31, 0.29),
+                    1 => vec3(0.42, 0.23, 0.14),
+                    2 => vec3(0.53, 0.44, 0.29),
+                    3 => vec3(0.19, 0.26, 0.35),
+                    _ => vec3(0.36, 0.18, 0.20),
+                };
+                let x = (slot + 0.5) * 0.058 - 0.274;
+                let length = 0.18 + 0.041 * hash(vec2(slot, 6.0));
+                let book = inset(p, vec2(x, 0.111 - length * 0.5), vec2(0.051, length), 0.004, pixel);
+                let headband = band(p.y - 0.088, 0.004, pixel);
+                let paper = coverage(0.011 - (p.x - x), pixel) * coverage(p.y - 0.077, pixel);
+                color = color.lerp(tint.lerp(vec3(0.58, 0.49, 0.37), (headband * 0.20 + paper * 0.65).min(1.0)), book);
+            }
+            let tray = inset(p, vec2(0.181, 0.007), vec2(0.165, 0.215), 0.025, pixel);
+            let tray_inner = inset(p, vec2(0.181, 0.007), vec2(0.139, 0.189), 0.018, pixel);
+            color = color.lerp(vec3(0.33, 0.22, 0.12).lerp(vec3(0.16, 0.103, 0.061), tray_inner), tray);
+        }
+        Kind::BlueBin | Kind::BlackBin => {
+            let lip = band(distance + 0.006, 0.0028, pixel);
+            let lid = inset(p, vec2(0.0, 0.003), q.size - vec2(0.026, 0.047), 0.020, pixel);
+            let hinge = inset(p, vec2(0.0, -0.112), vec2(0.117, 0.027), 0.006, pixel);
+            let grip = inset(p, vec2(0.0, 0.106), vec2(0.080, 0.024), 0.008, pixel);
+            color = (color * (1.12 + 0.21 * lid + 0.64 * lip)).lerp(mark.color * 0.42, hinge.max(grip));
         }
         Kind::Oven => {
             let d = (p.abs() - q.size * 0.22).length();

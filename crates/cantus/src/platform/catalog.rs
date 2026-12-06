@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn follows_and_rearms_profile_symlink_replacements() {
+    fn profile_symlinks() {
         let directory = tempfile::tempdir().unwrap();
         let profiles = directory.path().join("profiles");
         fs::create_dir_all(&profiles).unwrap();

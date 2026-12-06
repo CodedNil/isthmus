@@ -1,5 +1,4 @@
-//! Lower integer ranges before Rust-GPU legalization. `Range::next` carries
-//! unchecked-step assertions that force even unrelated SDF callers to inline.
+//! Lowers integer ranges before iterator assertions force shader inlining.
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens as _, format_ident};
 use std::collections::HashSet;
@@ -57,8 +56,7 @@ impl VisitMut for Ranges {
         let (Some(start), Some(end)) = (&range.start, &range.end) else {
             return;
         };
-        // Integer literals constrain the range to builtin integer types. Leave
-        // char/custom iterator ranges and non-range iterators untouched.
+        // Integer literals identify ranges safe to lower.
         if !integer_literal(start) && !integer_literal(end) {
             return;
         }
@@ -81,8 +79,7 @@ impl VisitMut for Ranges {
             }
         };
         let (pattern, body, label, attrs) = (&loop_.pat, &loop_.body, &loop_.label, &loop_.attrs);
-        // Advance before entering the body, just like Iterator::next, so
-        // continue and labelled continue cannot skip the increment.
+        // Advance before the loop body so continue still moves the cursor.
         *i = match range.limits {
             RangeLimits::HalfOpen(_) => parse_quote!({
                 let mut #cursor = #start;
@@ -116,7 +113,7 @@ mod tests {
     };
 
     #[test]
-    fn lowered_ranges_preserve_bounds_side_effects_labels_continues_and_integer_limits() {
+    fn range_lowering() {
         let original: File = syn::parse_quote! {
             pub fn scenario(start: i16, end: i16) -> (Vec<i16>, usize) {
                 let mut values = Vec::new();

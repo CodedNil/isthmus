@@ -107,8 +107,7 @@ pub trait Sdf: Copy {
             distance: move |point| self.distance_at(point).abs() - width,
         }
     }
-    /// Scales about the origin by positive per-axis factors. Exact for equal factors; otherwise the
-    /// field stays a conservative distance (never larger than the true one) rather than an exact one.
+    /// Positive scaling preserves exact distance only for equal factors.
     fn scaled(self, factor: Vec2) -> Shape<impl Fn(Vec2) -> f32 + Copy> {
         let factor = factor.max(Vec2::splat(f32::MIN_POSITIVE));
         let (inverse, shrink) = (factor.recip(), factor.min_element());

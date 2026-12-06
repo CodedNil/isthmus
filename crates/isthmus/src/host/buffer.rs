@@ -17,8 +17,7 @@ impl Memory {
     pub fn new(device: Rc<Device>) -> Result<Rc<Self>, RenderError> {
         // SAFETY: this loader is held until after the allocator is destroyed.
         let loader = unsafe { ash_allocator::Entry::load() }.map_err(|error| RenderError::Gpu(error.to_string()))?;
-        // SAFETY: both ash versions wrap the same Vulkan handles. These borrowed dispatch tables
-        // never destroy the underlying instance or device, which the retained Device owns.
+        // SAFETY: Both ash dispatch tables borrow handles owned by the retained device.
         let instance = unsafe {
             ash_allocator::Instance::load(
                 loader.static_fn(),
@@ -72,10 +71,7 @@ impl Memory {
     }
 }
 
-/// Returns a live native memory handle from the allocator's bindings.
-///
-/// # Safety
-/// The allocation must remain alive throughout the Vulkan operation.
+#[doc = concat!("Returns the allocation's native memory handle.\n\n# Safety\n", "Keep the allocation alive throughout the Vulkan operation.")]
 pub unsafe fn allocation_memory(allocation: &Allocation) -> vk::DeviceMemory {
     // SAFETY: the caller retains this allocation.
     vk::DeviceMemory::from_raw(unsafe { allocation.memory() }.as_raw())

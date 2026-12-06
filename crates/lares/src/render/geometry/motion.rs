@@ -123,8 +123,7 @@ impl Mover {
         self.duration
     }
 
-    /// Places the object `progress` of the way from its authored pose to the moved one, easing at both ends,
-    /// and returns whether that changed anything.
+    /// Eases between poses and reports whether the object moved.
     pub fn apply(&mut self, objects: &mut [Object], progress: f32) -> bool {
         let t = progress.clamp(0.0, 1.0);
         if self.progress.to_bits() == t.to_bits() {
@@ -163,14 +162,16 @@ mod tests {
     }
 
     #[test]
-    fn objects_slide_to_their_moved_pose_by_name_and_back() {
+    fn furniture_motion() {
         let mut scene = scene();
         let chair = scene.movers()[0].index();
         let rest = scene.objects[chair];
         assert!(!scene.set_motion("missing", 1.0));
+        scene.set_motion("chair", 0.5);
+        let angle = scene.objects[chair].rotation.x.atan2(scene.objects[chair].rotation.y).to_degrees();
+        assert!(angle.abs() > 175.0, "halfway is {angle}°");
         assert!(scene.set_motion("chair", 1.0));
         let moved = scene.objects[chair];
-        // Authored room offsets flip Y, like positions do.
         assert!((moved.pos - rest.pos - vec3(0.4, 0.2, 0.0)).length() < 1.0e-5);
         assert!(
             (moved.rotation - vec2((-170.0f32).to_radians().sin(), (-170.0f32).to_radians().cos())).length() < 1.0e-5
@@ -179,15 +180,5 @@ mod tests {
         scene.set_motion("chair", 0.0);
         assert!((scene.objects[chair].pos - rest.pos).length() < 1.0e-6);
         assert!((scene.objects[chair].rotation - rest.rotation).length() < 1.0e-5);
-    }
-
-    #[test]
-    fn turns_take_the_short_way() {
-        let mut scene = scene();
-        let chair = scene.movers()[0].index();
-        // 170° to -170° is a 20° turn through 180°, not 340° back through zero.
-        scene.set_motion("chair", 0.5);
-        let angle = scene.objects[chair].rotation.x.atan2(scene.objects[chair].rotation.y).to_degrees();
-        assert!(angle.abs() > 175.0, "halfway is {angle}°");
     }
 }

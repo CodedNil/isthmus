@@ -1,5 +1,4 @@
-//! Diffuse transport through the extruded plan. Floors and ceilings are planes,
-//! and each opaque footprint is a vertical prism shared with direct shadows.
+//! Diffuse lighting through the extruded floor plan.
 use super::{
     Sun, WALL_HEIGHT, shadows,
     style::{FLOOR, Mark},
@@ -18,6 +17,7 @@ pub struct Map {
     pub origin: Vec2,
     pub size: Vec2,
     pub tiles: UVec2,
+    pub probes: UVec2,
 }
 
 impl Map {
@@ -26,7 +26,10 @@ impl Map {
     }
 
     pub fn tile(self, point: Vec2) -> u32 {
-        let offset = (point - self.origin) / TILE;
+        self.tile_at((point - self.origin) / TILE)
+    }
+
+    fn tile_at(self, offset: Vec2) -> u32 {
         if offset.min_element() < 0.0 || offset.x >= self.tiles.x as f32 || offset.y >= self.tiles.y as f32 {
             u32::MAX
         } else {
@@ -39,9 +42,18 @@ impl Map {
         let tile = self.tile(point);
         if tile == u32::MAX { UVec2::ZERO } else { bins[tile as usize] }
     }
+
+    fn probe_height(self, heights: &Image, point: Vec2) -> f32 {
+        let cell = ((point - self.origin) / TEXEL).floor().as_ivec2();
+        if cell.cmpge(IVec2::ZERO).all() && cell.cmplt(self.probes.as_ivec2()).all() {
+            heights.texel(cell).x
+        } else {
+            0.0
+        }
+    }
 }
 
-#[derive(Clone, Copy, ShaderData)]
+#[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Source {
     pub center: Vec2,
     /// Exterior normal for window apertures; zero for electric fixtures.
@@ -63,8 +75,7 @@ pub struct Blocker {
     pub albedo: Vec3,
 }
 
-/// The drawn palette includes stylised contrast. Use a softer linear
-/// reflectance for surfaces that exchange diffuse light.
+/// Softens material reflectance for indirect light.
 pub fn reflectance(color: Vec3) -> Vec3 {
     color.lerp(color.sqrt(), 0.45)
 }
@@ -90,6 +101,16 @@ fn box_span(point: Vec2, direction: Vec2, half: Vec2) -> Vec2 {
 }
 
 pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
+    if core == Vec2::ZERO {
+        let across = point.perp_dot(direction);
+        let remainder = radius * radius - across * across;
+        if remainder < 0.0 {
+            return vec2(f32::MAX, f32::MIN);
+        }
+        let center = point.dot(direction);
+        let reach = remainder.sqrt();
+        return vec2(center - reach, center + reach);
+    }
     // A round rectangle is the union of two crossed strips and four corner circles.
     let x = box_span(point, direction, core + Vec2::X * radius);
     let y = box_span(point, direction, core + Vec2::Y * radius);
@@ -109,7 +130,7 @@ pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32
     span
 }
 
-pub(super) fn intersect(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
+pub(super) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
     let q = blocker.quad;
     let point = q.local(start.truncate());
     let xy = vec2(ray.truncate().dot(q.axis), ray.truncate().dot(q.axis.perp()));
@@ -135,7 +156,9 @@ pub(super) fn intersect(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3)
     if enter < 0.0 || enter >= span.y.min(z.y) {
         return (f32::MAX, Vec3::ZERO);
     }
-    let normal = if z.x >= span.x {
+    let normal = if ANY_HIT {
+        Vec3::ZERO
+    } else if z.x >= span.x {
         Vec3::Z * -ray.z.signum()
     } else {
         let hit = point + xy * enter;
@@ -152,7 +175,7 @@ pub(super) fn intersect(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3)
 }
 
 /// Traverse tiles in ray order and stop as soon as the closest prism is resolved.
-fn trace(
+fn trace<const ANY_HIT: bool>(
     map: Map,
     blockers: &[Blocker],
     bins: &[UVec2],
@@ -166,16 +189,25 @@ fn trace(
     let mut albedo = Vec3::ZERO;
     let xy = ray.truncate();
     let step = Vec2::select(xy.cmpgt(Vec2::ZERO), Vec2::ONE, Vec2::ZERO);
-    let inverse = Vec2::select(xy.abs().cmpgt(Vec2::splat(0.000_001)), xy, Vec2::splat(0.000_001)).recip();
+    let travels = xy.abs().cmpgt(Vec2::splat(0.000_001));
+    let inverse = Vec2::select(travels, xy, Vec2::splat(0.000_001)).recip();
     let mut travel = 0.0;
     for _ in 0..20 {
         let point = start.truncate() + xy * (travel + 0.000_2);
         let cell = ((point - map.origin) / TILE).floor();
-        let range = map.indices(bins, point);
+        let tile = map.tile_at(cell);
+        let range = if tile == u32::MAX { UVec2::ZERO } else { bins[tile as usize] };
         for index in range.x..range.y {
             let blocker = blockers[indices[index as usize] as usize];
-            let (distance, facing) = intersect(blocker, start, ray);
+            let end = start.z + ray.z * best;
+            if blocker.heights.x > start.z.max(end) || blocker.heights.y < start.z.min(end) {
+                continue;
+            }
+            let (distance, facing) = intersect::<ANY_HIT>(blocker, start, ray);
             if distance < best {
+                if ANY_HIT {
+                    return (distance, facing, blocker.albedo);
+                }
                 best = distance;
                 normal = facing;
                 albedo = blocker.albedo;
@@ -183,7 +215,7 @@ fn trace(
         }
         let edge = map.origin + (cell + step) * TILE;
         let crossing = (edge - start.truncate()) * inverse;
-        let next = Vec2::select(xy.abs().cmpgt(Vec2::splat(0.000_001)), crossing, Vec2::splat(f32::MAX)).min_element();
+        let next = Vec2::select(travels, crossing, Vec2::splat(f32::MAX)).min_element();
         if next >= best {
             break;
         }
@@ -197,7 +229,7 @@ pub(super) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
     edge.max(Vec2::ZERO).length() + edge.max_element().min(0.0) - blocker.radius
 }
 
-fn probe_height(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], point: Vec2) -> f32 {
+pub(super) fn probe_height(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], point: Vec2) -> f32 {
     let range = map.indices(bins, point);
     let mut height: f32 = 0.0;
     for index in range.x..range.y {
@@ -230,8 +262,7 @@ fn hemisphere_ray(normal: Vec3, sample: Vec2) -> Vec3 {
     tangent * azimuth.x + bitangent * azimuth.y + normal * sample.x
 }
 
-/// Estimate diffuse irradiance by tracing paths to lit surfaces. The same first
-/// intersection supplies near-field occlusion for the remaining ambient term.
+/// Traces bounce lighting and near-field occlusion together.
 pub fn transport(
     map: Map,
     blockers: &[Blocker],
@@ -240,14 +271,18 @@ pub fn transport(
     marks: &[Mark],
     bins: &[UVec2],
     indices: &[u32],
-    paths: &[UVec3],
+    paths: &[u32],
     sources: &[Source],
+    heights: &Image,
     sun: Sun,
     point: Vec2,
 ) -> Vec4 {
     const PATHS: u32 = 24;
-    let height = probe_height(map, blockers, blocker_bins, blocker_indices, point);
-    if height >= WALL_HEIGHT - RAY_BIAS || floor_albedo(map, marks, bins, indices, point) == Vec3::ZERO {
+    if floor_albedo(map, marks, bins, indices, point) == Vec3::ZERO {
+        return Vec4::ZERO;
+    }
+    let height = map.probe_height(heights, point);
+    if height >= WALL_HEIGHT - RAY_BIAS {
         return Vec4::ZERO;
     }
     let start = point.extend(height + RAY_BIAS);
@@ -256,8 +291,7 @@ pub fn transport(
     let rotation = super::style::hash(((point - map.origin) / TEXEL).floor());
     for i in 0..PATHS {
         let seed = i as f32 + 0.5;
-        // Stratify the full hemisphere so shallow paths through openings are
-        // represented, then weight by the receiver's projected area.
+        // Stratify rays over the hemisphere and weight by projected area.
         let elevation = seed / PATHS as f32;
         let mut direction = hemisphere_ray(Vec3::Z, vec2(elevation, (seed * 0.618_034 + rotation).fract_gl()));
         let mut from = start;
@@ -265,8 +299,15 @@ pub fn transport(
         for bounce in 0..3 {
             let plane = if direction.z > 0.0 { WALL_HEIGHT } else { 0.0 };
             let plane_distance = (plane - from.z) / direction.z;
-            let (distance, mut normal, mut albedo) =
-                trace(map, blockers, blocker_bins, blocker_indices, from, direction, plane_distance.min(RAY_RANGE));
+            let (distance, mut normal, mut albedo) = trace::<false>(
+                map,
+                blockers,
+                blocker_bins,
+                blocker_indices,
+                from,
+                direction,
+                plane_distance.min(RAY_RANGE),
+            );
             if bounce == 0 {
                 occlusion += 2.0 * elevation * (1.0 - distance / 0.48).max(0.0).powi(2);
             }
@@ -299,14 +340,21 @@ pub fn transport(
     (irradiance * (1.65 / PATHS as f32)).extend(1.0 - occlusion / PATHS as f32)
 }
 
-/// Smooth undersampled paths along surfaces, with the same visibility test used
-/// for transport. Filtering cannot turn a dark room into its bright neighbour.
-pub fn filter(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], cache: &Image, point: Vec2) -> Vec4 {
+/// Filters nearby probes across visible surfaces.
+pub fn filter(
+    map: Map,
+    blockers: &[Blocker],
+    bins: &[UVec2],
+    indices: &[u32],
+    heights: &Image,
+    cache: &Image,
+    point: Vec2,
+) -> Vec4 {
     let center = cache.sample_raw(map.uv(point));
     if center.w == 0.0 {
         return center;
     }
-    let height = probe_height(map, blockers, bins, indices, point);
+    let height = map.probe_height(heights, point);
     let from = point.extend(height + RAY_BIAS);
     let mut value = center;
     let mut weight = 1.0;
@@ -319,10 +367,12 @@ pub fn filter(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], c
             let delta = vec2(x as f32, y as f32) * TEXEL;
             let target = point + delta;
             let sample = cache.sample_raw(map.uv(target));
-            let difference = probe_height(map, blockers, bins, indices, target) - height;
-            if sample.w <= 0.0
-                || difference.abs() > 0.09
-                || trace(map, blockers, bins, indices, from, delta.extend(difference), 1.0).1 != Vec3::ZERO
+            if sample.w <= 0.0 {
+                continue;
+            }
+            let difference = map.probe_height(heights, target) - height;
+            if difference.abs() > 0.09
+                || trace::<true>(map, blockers, bins, indices, from, delta.extend(difference), 1.0).0 < 1.0
             {
                 continue;
             }
@@ -334,17 +384,23 @@ pub fn filter(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], c
     value / weight
 }
 
-/// Reconstruct the smooth incident field using only samples visible from the
-/// receiver. A texel on the other side of an outline contributes no light.
-pub fn sample(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], cache: &Image, point: Vec3) -> Vec4 {
+/// Interpolates probes visible from the receiver.
+pub fn sample(
+    map: Map,
+    blockers: &[Blocker],
+    bins: &[UVec2],
+    indices: &[u32],
+    heights: &Image,
+    cache: &Image,
+    point: Vec3,
+) -> Vec4 {
     let range = map.indices(bins, point.truncate());
     let mut edge = 1.42 * TEXEL;
     for index in range.x..range.y {
         let block = blockers[indices[index as usize] as usize];
-        let xy = footprint_distance(block, point.truncate());
         let z = (block.heights.x - point.z).max(point.z - block.heights.y);
         if z < 0.11 {
-            edge = edge.min(xy);
+            edge = edge.min(footprint_distance(block, point.truncate()));
         }
     }
     let smooth = cache.sample_raw(map.uv(point.truncate()));
@@ -365,11 +421,10 @@ pub fn sample(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], c
             if irradiance.w <= 0.0 {
                 continue;
             }
-            // Trace to the height each probe actually represents. Otherwise a
-            // raised probe can cast a grid-shaped patch of light below a curved edge.
-            let height = probe_height(map, blockers, bins, indices, center) + RAY_BIAS;
+            // Trace to the stored probe height to avoid contact artifacts.
+            let height = map.probe_height(heights, center) + RAY_BIAS;
             let dz = height - point.z;
-            if trace(map, blockers, bins, indices, point, delta.extend(dz), 1.0).1 != Vec3::ZERO {
+            if trace::<true>(map, blockers, bins, indices, point, delta.extend(dz), 1.0).0 < 1.0 {
                 continue;
             }
             let distance = (fraction - corner).abs();
@@ -393,20 +448,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_prism_intersects_its_top_and_leaves_the_clearance_below_it() {
+    fn prism_intersection() {
         let block = Blocker {
             quad: Quad::new(Vec2::ZERO, Vec2::ONE, Vec2::X),
             radius: 0.0,
             heights: vec2(0.70, 0.90),
             albedo: Vec3::ONE,
         };
-        let (distance, normal) = intersect(block, Vec3::Z, Vec3::NEG_Z);
+        let (distance, normal) = intersect::<false>(block, Vec3::Z, Vec3::NEG_Z);
         assert!((distance - 0.10).abs() < 0.0001);
         assert_eq!(normal, Vec3::Z);
-        assert_eq!(intersect(block, vec3(-1.0, 0.0, 0.50), Vec3::X).1, Vec3::ZERO);
+        assert_eq!(intersect::<true>(block, vec3(-1.0, 0.0, 0.50), Vec3::X).0, f32::MAX);
         let round = Blocker { radius: 0.5, ..block };
-        assert_eq!(intersect(round, vec3(0.45, 0.45, 1.0), Vec3::NEG_Z).1, Vec3::ZERO);
-        let (distance, normal) = intersect(round, vec3(-1.0, 0.3, 0.80), Vec3::X);
+        assert_eq!(intersect::<true>(round, vec3(0.45, 0.45, 1.0), Vec3::NEG_Z).0, f32::MAX);
+        let (distance, normal) = intersect::<false>(round, vec3(-1.0, 0.3, 0.80), Vec3::X);
         assert!((distance - 0.60).abs() < 0.0001);
         assert!(normal.distance(vec3(-0.80, 0.60, 0.0)) < 0.0001);
     }

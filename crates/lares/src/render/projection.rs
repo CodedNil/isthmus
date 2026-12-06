@@ -3,7 +3,7 @@ use super::{
     cloth::woven,
     fixtures,
     granite::sample,
-    illumination::{TEXEL, rounded_span},
+    illumination::{TEXEL, rounded_span, slab},
     style::{self, HEIGHT_SCALE, Mark, RUG, WALL},
     wood::furniture,
 };
@@ -96,7 +96,54 @@ fn wall_paint(mark: Mark, height: f32, orientation: f32, pixel: f32) -> (Vec3, V
     (paint * (0.40 * brightness) + vec3(0.18, 0.22, 0.25) * response, response)
 }
 
+fn upright_purifier(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
+    let q = mark.quad;
+    let middle = f32::midpoint(mark.base, mark.top);
+    let into_drum = |p: Vec3| vec3(p.y, p.z, p.x);
+    let origin = into_drum(q.local(point - lean * middle).extend(0.0));
+    let step = into_drum((-vec2(lean.dot(q.axis), lean.dot(q.axis.perp())) * HEIGHT_SCALE).extend(1.0));
+    let radial_ray = step.truncate();
+    let radial_start = origin.truncate();
+    let radius = q.size.y * 0.5;
+    let half_depth = q.size.x * 0.5;
+    let axial = slab(origin.z, step.z, -half_depth - pixel * 0.5, half_depth + pixel * 0.5);
+    if axial.x > axial.y {
+        return Surface::EMPTY;
+    }
+    let speed_squared = radial_ray.length_squared();
+    let closest = -radial_start.dot(radial_ray) / speed_squared;
+    let radial_min = (radial_start + radial_ray * closest).length_squared();
+    let nearest = (radial_start + radial_ray * closest.clamp(axial.x, axial.y)).length();
+    let half_span = ((radius * radius - radial_min).max(0.0) / speed_squared).sqrt();
+    let axial_gap = (origin.z + step.z * closest).abs() - step.z.abs() * half_span - half_depth;
+    let alpha = style::coverage((nearest - radius).max(axial_gap), pixel);
+    if alpha <= 0.0 {
+        return Surface::EMPTY;
+    }
+    let outer = closest + half_span;
+    let t = outer.clamp(axial.x, axial.y);
+    let height = (middle + t * HEIGHT_SCALE).clamp(mark.base, mark.top);
+    let radial = radial_start + radial_ray * t;
+    let face = outer >= axial.y;
+    let normal = if face {
+        (q.axis * step.z.signum()).extend(0.0)
+    } else {
+        (q.axis.perp() * radial.x).extend(radial.y).normalize_or_zero()
+    };
+    let along = radial.x.atan2(radial.y) * radius;
+    let rim = fixtures::purifier_vents(mark.color, along, origin.z + step.z * t, pixel);
+    let fabric = vec3(0.52, 0.48, 0.44) * woven(radial, pixel, 0.0065);
+    let trim = style::coverage(radial.length() - radius + 0.013, pixel);
+    let albedo = if face { mark.color.lerp(fabric, trim) } else { rim };
+    let response = albedo * 0.62;
+    let color = albedo * (0.26 + 0.09 * normal.z.max(0.0)) + vec3(0.18, 0.22, 0.25) * response;
+    Surface { color, response, normal, height, alpha, receiver: point - lean * height, ..Surface::EMPTY }
+}
+
 pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
+    if mark.kind == Kind::StandingPurifier {
+        return upright_purifier(mark, point, lean, pixel);
+    }
     if mark.kind == Kind::WallFace {
         let normal = mark.quad.axis;
         if lean.dot(normal) >= -0.002 {
@@ -134,10 +181,6 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
             if a.0 > b.0 { a } else { b }
         };
     }
-    if mark.layer == WALL && mark.blocks_light() {
-        cap = 0.0;
-    }
-
     if cap + side <= 0.0 {
         return Surface::EMPTY;
     }
@@ -206,6 +249,21 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                 let slat = ((mark.quad.local(foot).x / 0.009).fract_gl() - 0.5).abs() * 0.009;
                 let slot = style::coverage(slat - 0.0016, pixel);
                 mark.color.lerp(vec3(0.50, 0.54, 0.54), grille * (0.42 + slot * 0.58))
+            } else if mark.kind == Kind::DeskHeater {
+                let front = normal.dot(mark.quad.axis).max(0.0);
+                let slot = ((side_height / HEIGHT_SCALE / 0.014).fract_gl() - 0.5).abs();
+                let grille = front * style::coverage((slot - 0.18) * 0.014, pixel);
+                mark.color * (1.0 - 0.72 * grille)
+            } else if mark.kind == Kind::PurifierDrum {
+                let local = mark.quad.local(foot);
+                let along = local.x.atan2(local.y) * mark.radius;
+                let vent = style::coverage((0.12 - height.min(1.0 - height)) * span, pixel);
+                mark.color.lerp(fixtures::purifier_vents(mark.color, along, side_height / HEIGHT_SCALE, pixel), vent)
+            } else if mark.kind == Kind::DisplayShelf {
+                let front = normal.dot(mark.quad.axis.perp()).max(0.0);
+                let rail = ((height * 4.0 + 0.5).fract_gl() - 0.5).abs();
+                let trim = style::coverage((rail - 0.09) * span * 0.25, pixel);
+                mark.color.lerp(vec3(0.20, 0.105, 0.048), front * trim)
             } else if mark.is_wood() {
                 let q = mark.quad;
                 let local = q.local(foot);
@@ -235,7 +293,6 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     let mut finish = Vec4::ZERO;
     if cap > 0.0 {
         if mark.layer == WALL {
-            // Full-height wall cuts are composited together in the plan pass.
             cap_color = mark.color * 0.58;
         } else if mark.kind == Kind::GlassPane {
             cap_color = vec3(0.38, 0.54, 0.56);
@@ -290,7 +347,28 @@ mod tests {
     };
 
     #[test]
-    fn a_swinging_door_uses_smooth_bounce_only_on_its_thin_cap() {
+    fn purifier_profile() {
+        let object =
+            Object::new(Kind::StandingPurifier, vec3(0.0, 0.0, 0.265), vec3(0.19, 0.46, 0.53), Material::Paint);
+        let drum = Mark::new(object, FURNITURE).parts().last().unwrap();
+        let center = paint(drum, Vec2::ZERO, Vec2::ZERO, 0.001);
+        let shoulder = paint(drum, vec2(0.0, 0.20), Vec2::ZERO, 0.001);
+        let edge = paint(drum, vec2(0.09, 0.0), Vec2::ZERO, 0.001);
+        assert!(center.alpha > 0.99 && shoulder.alpha > 0.99 && edge.alpha > 0.99);
+        assert!(center.normal.distance(Vec3::Z) < 0.001);
+        assert!(edge.normal.distance(Vec3::Z) < 0.001);
+        assert!(paint(drum, vec2(0.10, 0.0), Vec2::ZERO, 0.001).alpha < 0.001);
+        assert!(center.height > shoulder.height + 0.015);
+        assert!(paint(drum, vec2(0.0, 0.235), Vec2::ZERO, 0.001).alpha < 0.001);
+
+        let lean = Vec2::X * 0.65;
+        let face_point = vec2(-0.095, 0.0) + lean * f32::midpoint(drum.base, drum.top);
+        let face = paint(drum, face_point, lean, 0.001);
+        assert!(face.alpha > 0.99 && face.normal.distance(-Vec3::X) < 0.001);
+    }
+
+    #[test]
+    fn door_cap() {
         for angle in [-0.48f32, 0.0, 0.48] {
             let (sin, cos) = angle.sin_cos();
             let door = Object {
@@ -309,8 +387,8 @@ mod tests {
     }
 
     #[test]
-    fn rounded_sides_follow_the_curve_and_use_its_normal() {
-        let mut table = Mark::new(Object::new(Kind::SideTable, Vec3::ZERO, vec3(0.8, 0.8, 1.0), Material::Wood), 2);
+    fn rounded_sides() {
+        let mut table = Mark::new(Object::new(Kind::PurifierTable, Vec3::ZERO, vec3(0.8, 0.8, 1.0), Material::Wood), 2);
         table.top = 0.45;
         let sweep = Vec2::X * 0.65;
         let (alpha, height, foot, normal) = curved_side(table, vec2(-0.06, 0.26), sweep, 0.001);
@@ -321,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sightline_picks_the_facing_side() {
+    fn facing_side() {
         let wall = Mark::new(Object::new(Kind::Box, Vec3::ZERO, vec3(0.2, 2.0, 2.4), Material::Paint), WALL);
         let half = wall.quad.size * 0.5;
         let sample = |x: f32, tilt: f32| face(wall, vec2(x, 0.0), Vec2::X * tilt, Vec2::X, half, 0.001);

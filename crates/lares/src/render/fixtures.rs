@@ -16,6 +16,13 @@ fn rim(distance: f32, width: f32, pixel: f32) -> f32 {
     coverage(distance.abs() - width, pixel)
 }
 
+pub fn purifier_vents(color: Vec3, along: f32, band_height: f32, pixel: f32) -> Vec3 {
+    let rows = band_height / 0.006;
+    let grid = vec2(along / 0.006 + 0.5 * rows.floor(), rows).fract_gl() - 0.5;
+    let holes = coverage((grid.length() - 0.32) * 0.006, pixel) * (1.0 - pixel * 115.0).clamp(0.0, 1.0);
+    color * (0.86 - holes * 0.40)
+}
+
 fn tap(p: Vec2, shift: Vec2, color: Vec3, length: f32, metal: Vec3, pixel: f32) -> Vec3 {
     let mount = coverage(p.length() - 0.018, pixel);
     let body = Shape::segment(Vec2::ZERO, Vec2::Y * length, 0.011).distance_at(p - shift);
@@ -23,8 +30,7 @@ fn tap(p: Vec2, shift: Vec2, color: Vec3, length: f32, metal: Vec3, pixel: f32) 
     color.lerp(metal * 0.74, mount).lerp(metal * sheen, coverage(body, pixel))
 }
 
-/// Evaluate a lower floor through the rim opening. The sloped shoulder uses the
-/// signed-distance contours between them.
+/// Shades the slope between the rim and basin floor.
 fn bowl(point: Vec2, shift: Vec2, size: Vec2, radii: Vec2, slope: f32, pixel: f32) -> (f32, f32, Vec2, Vec2) {
     let radius = if point.y < 0.0 { radii.x } else { radii.y };
     let edge = coverage(rounded(point, size, radius), pixel);

@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handshake_matches_rfc_challenge() {
+    fn websocket_handshake() {
         assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
 }

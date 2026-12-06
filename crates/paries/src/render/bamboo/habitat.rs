@@ -40,7 +40,6 @@ pub(super) fn rocks(frame: &mut Frame<'_>, root: Vec2, depth: f32, seed: f32) {
                     kill();
                 }
 
-                // Shade the stone face, fissure and moss inside the silhouette.
                 let facet = (point.x * 0.43 - point.y + (texture - 0.5) * 0.17).smoothstep(-0.08, -0.02);
                 let crack = (point.x * 0.74 + point.y + (noise(point * 6.0 + seed) - 0.5) * 0.12 - 0.2)
                     .abs()
@@ -80,7 +79,6 @@ pub(super) fn deadwood(frame: &mut Frame<'_>, root: Vec2, depth: f32, seed: f32)
                 vec3(0.22, 0.27, 0.23).lerp(vec3(0.62, 0.49, 0.34), grain).lerp(vec3(0.39, 0.53, 0.33), moss * 0.8);
             let mut color = wood * alpha;
 
-            // Composite the fungus caps over the wood.
             for fungus in 0..4 {
                 let random = hash(seed + fungus as f32 * 7.0);
                 let offset = point - vec2(-0.6 + fungus as f32 * 0.31 + random * 0.09, -0.45 + random * 0.04);
@@ -132,7 +130,6 @@ pub(super) fn fish(frame: &mut Frame<'_>) {
                 let fin_mask = fins.smoothstep(aa, -aa) * 0.48;
                 let alpha = mask + fin_mask * (1.0 - mask);
 
-                // Shade the fish inside the body and fin masks.
                 let scales = noise(point * vec2(29.0, 17.0) + seed);
                 let belly = point.y.smoothstep(-0.12, 0.22);
                 let sheen = (point.y + 0.065).abs().smoothstep(0.09 + aa, 0.02);

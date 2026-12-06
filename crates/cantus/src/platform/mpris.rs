@@ -479,7 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn previous_restarts_then_skips_while_the_remote_position_is_stale() {
+    fn previous_track() {
         let now = Instant::now();
         let track = Metadata {
             id: track_path("track", "uid"),

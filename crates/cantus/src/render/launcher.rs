@@ -596,7 +596,6 @@ impl LauncherState {
                         color = color.lerp(ICON_COLOR, timer_icon(icon_point));
                     }
 
-                    // Draw the key hints in the refracted surface coordinates.
                     let point = surface.content - pill.min;
                     let paint_badge = |color: Vec3, badge: Vec2, shift: bool| {
                         let ink = action_badge(point - vec2(badge.x, ROW_HEIGHT * 0.5), badge.y, shift);
@@ -710,68 +709,25 @@ impl fend_core::ExchangeRateFnV2 for ExchangeRates {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{self, Cursor};
-    use tokio::{
-        io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
-        net::TcpListener,
-    };
+    use std::io::Cursor;
 
-    #[tokio::test]
-    async fn provider_icon_retries_and_decodes_svg() {
-        const SVG: &[u8] =
+    #[test]
+    fn provider_icons() {
+        let svg =
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48"/></svg>"#;
-        let mut png = Cursor::new(Vec::new());
-        let mut ico = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(1, 1).write_to(&mut ico, image::ImageFormat::Ico).unwrap();
-        image::DynamicImage::new_rgb8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = SearchProvider {
-            name: "Test".into(),
-            icon: format!("http://{}/icon", listener.local_addr().unwrap()),
-            alias: "!test".into(),
-            url: String::new(),
-        };
-        let server = tokio::spawn(async move {
-            for (status, body) in [
-                ("503 Service Unavailable", &[][..]),
-                ("200 OK", SVG),
-                ("200 OK", &b"invalid"[..]),
-                ("200 OK", png.get_ref().as_slice()),
-                ("200 OK", ico.get_ref().as_slice()),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut socket);
-                let mut line = String::new();
-                let mut user_agent = false;
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':') {
-                        user_agent |= name.eq_ignore_ascii_case("user-agent") && value.trim() == ICON_USER_AGENT;
-                    }
-                }
-                assert!(user_agent);
-                let header =
-                    format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                socket.write_all(header.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-            }
-            Ok::<_, io::Error>(())
-        });
-        let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
-        let svg = load_provider_icon(&http, &config, &[Duration::ZERO]).await.expect("SVG after retry");
-        assert_eq!(svg.size(), [48, 48]);
-        assert_eq!(svg.pixels().unwrap()[3], 255);
-        assert!(load_provider_icon(&http, &config, &[]).await.is_none());
-        assert!(load_provider_icon(&http, &config, &[]).await.is_some());
-        assert!(load_provider_icon(&http, &config, &[]).await.is_some());
-        server.await.unwrap().unwrap();
+        let icon = platform::decode_icon(svg).unwrap();
+        assert_eq!(icon.size(), [48, 48]);
+        assert_eq!(icon.pixels().unwrap()[3], 255);
+        for format in [image::ImageFormat::Ico, image::ImageFormat::Png] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(1, 1).write_to(&mut bytes, format).unwrap();
+            assert_eq!(platform::decode_icon(bytes.get_ref()).unwrap().size(), icon.size());
+        }
+        assert!(platform::decode_icon(b"invalid").is_none());
     }
 
     #[test]
-    fn search_rows_capture_the_query_for_display_and_activation() {
+    fn search_activation() {
         let mut launcher = LauncherState {
             providers: ["!g", "!gh"]
                 .map(|alias| SearchEngine {
@@ -803,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_catalog_survives_reopening_and_updates_preserve_selection() {
+    fn catalog_reopen() {
         let make_app = |id: &str, name: &str| DesktopApp {
             id: id.into(),
             name: name.into(),

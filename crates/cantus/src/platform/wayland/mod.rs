@@ -80,6 +80,10 @@ mod clipboard;
 
 /// Runs the Wayland application event loop.
 pub fn run() {
+    run_config(config::load());
+}
+
+pub fn run_config(config: config::Config) {
     let runtime = runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)
@@ -103,7 +107,7 @@ pub fn run() {
         viewporter: globals.bind(&qhandle, 1..=1, ()).expect("missing wp_viewporter"),
         fractional: globals.bind(&qhandle, 1..=1, ()).expect("missing wp_fractional_scale_manager_v1"),
         clipboard: globals.bind(&qhandle, 1..=3, ()).ok().map(|manager| Clipboard::new(manager, &seat, &qhandle)),
-        cantus: CantusApp::new(sender),
+        cantus: CantusApp::new(sender, config),
         background_manager: globals.bind(&qhandle, 1..=1, ()).ok(),
         ..
     };

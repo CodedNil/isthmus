@@ -27,8 +27,7 @@ impl Ramp {
         *self = Self::new(value);
     }
 
-    /// Heads for `goal` at `rate` units per second, continuing from the current value.
-    /// Repeating the same request is free, so this can be called every frame. Returns the value now.
+    /// Moves toward the goal from the current value at the given rate.
     pub fn approach(&mut self, time: f32, goal: f32, rate: f32) -> f32 {
         // Bitwise: only a changed request restarts the ramp.
         if goal.to_bits() != self.to.to_bits() || rate.to_bits() != self.rate.to_bits() {
@@ -48,7 +47,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ramp_is_continuous_when_repeating_or_changing_goals() {
+    fn ramp_continuity() {
         let mut ramp = Ramp::new(0.0);
         ramp.approach_over(0.0, 1.0, 0.5);
         assert_eq!(ramp.approach_over(0.125, 1.0, 0.5), 0.25);

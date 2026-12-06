@@ -1,5 +1,4 @@
-//! Photometric scale: one linear renderer unit = 100 lux (incident) or
-//! 100 cd/m² (radiance). Geometry is in metres. RGB luminance is CIE Y.
+//! One linear unit is 100 lux or 100 cd/m²; positions use metres and luminance uses CIE Y.
 use core::f32::consts::{FRAC_1_SQRT_2, TAU};
 use isthmus::glam::{Vec3, vec3};
 
@@ -12,8 +11,7 @@ pub fn linear_srgb(rgb: [u8; 3]) -> Vec3 {
     }))
 }
 
-/// Axially symmetric beam with half its peak intensity at half the specified beam angle.
-/// Integrate the cosine lobe over the rated cone to recover the declared flux.
+/// Integrates a cosine beam with half-power at half the rated angle.
 pub fn spotlight(lumens: f32, beam_degrees: f32) -> (f32, f32) {
     let exponent = 0.5f32.ln() / (beam_degrees.to_radians() * 0.5).cos().ln();
     let cone = TAU * (1.0 - FRAC_1_SQRT_2.powf(exponent + 1.0)) / (exponent + 1.0);
@@ -61,10 +59,7 @@ pub fn daylight(kelvin: f32) -> Vec3 {
     xy_rgb(x, -3.0 * x * x + 2.87 * x - 0.275)
 }
 
-/// Sea-level Ineichen/Perez clear-sky irradiance at Linke turbidity 3.
-///
-/// Illuminance uses 110 lm/W for the beam and 130 lm/W for the diffuse sky.
-/// <https://pvlib-python.readthedocs.io/en/stable/reference/generated/pvlib.clearsky.ineichen.html>
+/// Ineichen/Perez clear sky at Linke turbidity 3, using 110 lm/W for beam and 130 lm/W for sky.
 pub fn clear_sky(up: f32, day: f32) -> (f32, f32) {
     if up <= 0.0 {
         return (0.0, 0.0);
@@ -82,7 +77,7 @@ pub fn clear_sky(up: f32, day: f32) -> (f32, f32) {
 mod tests {
     use crate::render::light::photometry::*;
     #[test]
-    fn gu10_profile_reaches_half_power_at_twenty_degrees() {
+    fn spotlight_beam() {
         let (exponent, peak) = spotlight(345.0, 40.0);
         let half_power = 20.0f32.to_radians().cos().powf(exponent);
         assert!((half_power - 0.5).abs() < 0.0001);
@@ -91,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn whites_preserve_photometric_brightness_and_daylight_energy_is_bounded() {
+    fn photometric_whites() {
         for t in (1700..=25000).step_by(137) {
             let c = if t < 4000 { warm_white(t as f32) } else { daylight(t as f32) };
             assert!(c.is_finite() && c.min_element() >= 0.0);

@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timeline_keeps_precision_without_paused_or_dragged_drift() {
+    fn timeline_precision() {
         let mut timeline = Timeline { rate: 1.0, start_ms: -100_000_000.0, observed_at: Instant::now(), .. };
         let delta = 1.0 / 165.0;
         let step = f64::from(delta) * 1000.0;

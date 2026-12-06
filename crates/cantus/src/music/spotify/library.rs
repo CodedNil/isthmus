@@ -301,7 +301,7 @@ mod tests {
     use calloop::channel;
 
     #[test]
-    fn playlist_artwork_uses_image_ids_when_size_urls_are_missing() {
+    fn playlist_artwork() {
         let id = "abababababababababababababababababababab";
         let expected = format!("https://i.scdn.co/image/{id}");
         for picture_file_id in [format!("spotify:image:{id}").into_bytes(), vec![0xab; 20]] {
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_notices_deduplicate_cached_revisions() {
+    async fn playlist_revisions() {
         let id = parse_id("37i9dQZF1DXcBWIGoYBM5M").unwrap();
         let (updater, _updates) = channel::channel();
         let mut worker = SpotifyWorker { root_revision: vec![1], ..SpotifyWorker::new(Session::test(), updater) };
@@ -330,7 +330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn playlist_snapshots_keep_successes_when_one_needs_recovery() {
+    async fn playlist_recovery() {
         let first = parse_id("37i9dQZF1DXcBWIGoYBM5M").unwrap();
         let second = parse_id("37i9dQZF1DXcBWIGoYBM5N").unwrap();
         let track = parse_id("6vWfZZyIlODYPMEbsrOK3G").unwrap();

@@ -1,6 +1,6 @@
 //! The plan receives light and radar updates over one local WebSocket.
 use super::{
-    LightCommand, Packet, Snapshot, server_address,
+    Packet, Snapshot, server_address,
     tracks::Track,
     websocket::{Message, Socket},
 };
@@ -16,7 +16,7 @@ use tokio::{
 pub(crate) struct Connection {
     pub lights: watch::Receiver<Snapshot>,
     pub tracks: watch::Receiver<Vec<Track>>,
-    pub commands: mpsc::Sender<LightCommand>,
+    pub commands: mpsc::Sender<Packet>,
 }
 
 pub(crate) fn subscribe() -> Connection {
@@ -45,7 +45,7 @@ async fn follow(
     address: &str,
     lights: &watch::Sender<Snapshot>,
     tracks: &watch::Sender<Vec<Track>>,
-    incoming: &mut mpsc::Receiver<LightCommand>,
+    incoming: &mut mpsc::Receiver<Packet>,
 ) -> io::Result<()> {
     let Socket { mut reader, mut writer } =
         timeout(Duration::from_secs(5), Socket::connect(address, "/lights")).await??;
@@ -57,8 +57,13 @@ async fn follow(
             tokio::select! {
                 message = &mut read => break message?,
                 Some(command) = incoming.recv() => {
-                    if lights.borrow().light(&command.group).is_some() {
-                        writer.frame(1, &serde_json::to_vec(&Packet::LightCommand(command))?).await?;
+                    let known = match &command {
+                        Packet::LevelCommand(device) => lights.borrow().adjustable(&device.group),
+                        Packet::StopHeater => lights.borrow().heater.heating(),
+                        _ => false,
+                    };
+                    if known {
+                        writer.frame(1, &serde_json::to_vec(&command)?).await?;
                     }
                 }
             }
@@ -71,7 +76,9 @@ async fn follow(
                 Packet::Presence { tracks: current } => {
                     tracks.send_replace(current);
                 }
-                Packet::LightCommand(_) => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+                Packet::LevelCommand(_) | Packet::StopHeater => {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
             },
             Message::Ping(data) => writer.frame(10, &data).await?,
             Message::Pong => {}

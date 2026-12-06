@@ -5,10 +5,8 @@ name = "isthmus_syntax"
 version = "0.1.0"
 
 [dependencies]
-# Workspace crates
 isthmus_abi.workspace = true
 
-# Rust syntax and code generation
 proc-macro2.workspace = true
 quote.workspace = true
 strum_macros.workspace = true

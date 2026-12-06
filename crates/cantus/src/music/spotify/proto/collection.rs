@@ -1,6 +1,4 @@
-/// Save or remove a track in a user’s Spotify collection.
-///
-/// Wire fields verified against go-librespot’s collection/v2 implementation.
+/// Spotify collection/v2 track edits.
 #[derive(prost::Message)]
 pub struct CollectionItem {
     #[prost(string, tag = "1")]

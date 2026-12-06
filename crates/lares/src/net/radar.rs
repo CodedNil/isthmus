@@ -138,7 +138,7 @@ pub fn subscribe() -> watch::Receiver<Vec<Track>> {
 mod tests {
     use super::*;
     #[test]
-    fn live_events_clear_absent_people_and_ignore_other_notifications() {
+    fn radar_events() {
         let message = r#"{"method":"NotifyEvent","params":{"events":[{"component":"presence","event":"track","object":[{"id":3,"x":0.27,"y":5.04,"z":-0.09,"minz":0.70,"maxz":0.82}]}]}}"#;
         let tracks = parse_tracks(message).unwrap();
         assert_eq!(tracks.len(), 1);

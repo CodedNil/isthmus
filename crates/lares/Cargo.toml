@@ -18,28 +18,22 @@ client = [
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-# Workspace crates
 isthmus = { workspace = true, optional = true }
 isthmus_2d = { workspace = true, optional = true }
 
-# Room data
 bitflags = { version = "2.13.2", optional = true }
 
-# Async runtime and networking
 tokio = { workspace = true, features = ["io-util"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
 
-# Presence sensor messages
 serde.workspace = true
 serde_json.workspace = true
 jiff = { version = "1.1.0", default-features = false, features = ["std"], optional = true }
 
-# Diagnostics
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-# Wayland
 calloop = { workspace = true, optional = true }
 calloop-wayland-source = { workspace = true, optional = true }
 isthmus = { workspace = true, features = ["wayland"], optional = true }
@@ -47,13 +41,11 @@ wayland-client = { workspace = true, optional = true }
 wayland-protocols = { workspace = true, features = ["unstable"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# Native activity, window and log
 android-activity = { version = "0.6", features = ["native-activity"], optional = true }
 ndk = { version = "0.9", features = ["rwh_06"], optional = true }
 ndk-sys = { version = "0.6", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 [build-dependencies]
-# Shader compilation
 isthmus_build = { workspace = true, optional = true }
 
 [lints]

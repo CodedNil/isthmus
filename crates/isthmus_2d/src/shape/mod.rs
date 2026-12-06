@@ -68,8 +68,7 @@ impl Shape {
         Self::rounded_rect(quad, quad.size.min_element() * 0.5)
     }
 
-    /// Creates a regular pointy-top hexagon whose vertices lie `radius` from its centre. Round the corners
-    /// by shrinking `radius` and calling `offset`, which keeps the exact distance.
+    /// Pointy-top regular hexagon with the given circumradius.
     pub fn hexagon(center: Vec2, radius: f32) -> Shape<impl Fn(Vec2) -> f32 + Copy> {
         let apothem = radius.max(0.0) * 0.866_025_4;
         Self::from_fn(Rect::from_center_size(center, vec2(apothem * 2.0, radius.max(0.0) * 2.0)), move |point| {

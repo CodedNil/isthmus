@@ -268,7 +268,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dealer_requires_an_announcement_even_when_socket_answers() {
+    async fn dealer_announcement() {
         let (client, server) = duplex(1024);
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dealer_resets_reconnect_delay_after_announcement() {
+    async fn dealer_backoff() {
         let (client, server) = duplex(1024);
         let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
         let mut socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn dealer_routes_playlist_and_root_notices() {
+    fn dealer_routing() {
         let id = "37i9dQZF1DXcBWIGoYBM5M";
         let revision = vec![0xff; 24];
         let encode = |uri_or_revision, revision_or_parent| {
@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn dealer_requires_gzip_base64_cluster_payloads() {
+    fn dealer_payload() {
         use super::super::proto::connect::{PlayerState, ProvidedTrack};
 
         let cluster = Cluster {

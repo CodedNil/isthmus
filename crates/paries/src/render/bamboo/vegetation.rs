@@ -49,7 +49,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, plant: Placement, reflected: bool) {
                     kill();
                 }
 
-                // Resolve the node collar and grain against the stalk silhouette.
                 let normal = (across / radius).clamp(-1.0, 1.0);
                 let node =
                     ((along / spacing + node_offset).fract() - 0.5) * spacing + radius * 0.12 * (1.0 - normal * normal);
@@ -122,7 +121,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, plant: Placement, reflected: bool) {
                     let stem = (local.y.abs() - reach * 0.008).max(-local.x).max(local.x - reach).smoothstep(aa, -aa);
                     let (mut color, mut alpha) = (vec3(0.025, 0.09, 0.04) * stem, stem);
 
-                    // Composite the leaves over the branch in draw order.
                     for leaf in 0..7 {
                         let random = hash(seed + leaf as f32 * 7.3);
                         let angle = (if leaf % 2 == 0 { 1.0 } else { -1.0 }) * (0.28 + random * 0.85)

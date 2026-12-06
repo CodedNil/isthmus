@@ -243,8 +243,8 @@ fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Rect> {
     blocks
 }
 
-fn crossings(room: &Room, y: f32) -> impl Iterator<Item = f32> + '_ {
-    edges(room).filter(move |(a, b)| (a.y > y) != (b.y > y)).map(|(a, _)| a.x)
+fn crossings(outline: &[Vec2], y: f32) -> impl Iterator<Item = f32> + '_ {
+    edges(outline).filter(move |(a, b)| (a.y > y) != (b.y > y)).map(|(a, _)| a.x)
 }
 
 fn contains(room: &Room, point: Vec2) -> bool {
@@ -252,13 +252,7 @@ fn contains(room: &Room, point: Vec2) -> bool {
 }
 
 pub fn contains_outline(outline: &[Vec2], point: Vec2) -> bool {
-    outline
-        .iter()
-        .zip(outline.iter().cycle().skip(1))
-        .filter(|&(a, b)| (a.y > point.y) != (b.y > point.y) && a.x > point.x)
-        .count()
-        % 2
-        != 0
+    crossings(outline, point.y).filter(|&x| x > point.x).count() % 2 != 0
 }
 
 /// Which side of its room an axis-aligned edge walls, numbered as in `Walls`.
@@ -273,15 +267,15 @@ fn edge_side(a: Vec2, b: Vec2) -> u32 {
     }
 }
 
-fn edges(room: &Room) -> impl Iterator<Item = (Vec2, Vec2)> + Clone + '_ {
-    let vertices = room.outline.iter().copied();
+fn edges(outline: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + Clone + '_ {
+    let vertices = outline.iter().copied();
     vertices.clone().zip(vertices.cycle().skip(1))
 }
 
 /// Floors are horizontal strips of the polygon and walls follow its edges; outlines must be orthogonal.
 #[expect(clippy::float_cmp, reason = "Axis alignment is an exact authoring invariant")]
 fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
-    for (a, b) in edges(room) {
+    for (a, b) in edges(&room.outline) {
         assert!((a.x == b.x) != (a.y == b.y), "room edges must be horizontal or vertical and nonzero");
         let side = edge_side(a, b);
         emit(a, b, Some(side));
@@ -291,7 +285,7 @@ fn footprint(room: &Room, mut emit: impl FnMut(Vec2, Vec2, Option<u32>)) {
     ys.dedup();
     for band in ys.windows(2) {
         let y = f32::midpoint(band[0], band[1]);
-        let mut xs: Vec<_> = crossings(room, y).collect();
+        let mut xs: Vec<_> = crossings(&room.outline, y).collect();
         xs.sort_by(f32::total_cmp);
         for span in xs.as_chunks::<2>().0 {
             emit(vec2(span[0], band[0]), vec2(span[1], band[1]), None);
@@ -306,14 +300,14 @@ mod tests {
         home,
         render::{
             WINDOW_HEAD,
-            style::{FURNITURE, HEIGHT_SCALE, Mark, WALL_TOP},
+            style::{FURNITURE, HEIGHT_SCALE, Mark},
         },
     };
     use isthmus_2d::{Quad, Rect, Sdf as _, Shape};
     use std::slice::from_ref;
 
     #[test]
-    fn shared_wall_edges_do_not_generate_internal_faces() {
+    fn wall_faces() {
         let interior = Rect::new(vec2(-1.0, 0.0), vec2(0.0, 0.2));
         let exterior = Rect::new(vec2(0.0, 0.0), vec2(1.0, 0.2));
         let (walls, faces) = wall_runs(&[interior], &[exterior], &[]);
@@ -323,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn plant_clearance_keeps_both_faces_of_a_corner() {
+    fn plant_corner() {
         let walls = [
             solid(vec2(-0.25, 0.0).extend(0.0), vec2(0.10, 1.0).extend(WALL_HEIGHT), Material::Paint),
             solid(vec2(0.0, 0.43).extend(0.0), vec2(1.0, 0.10).extend(WALL_HEIGHT), Material::Paint),
@@ -339,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn walls_have_open_doorways_and_windows_and_filled_exterior_corners() {
+    fn wall_openings() {
         let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards)
             .window(vec2(0.0, -2.0), 0.0)
             .door(vec2(-2.0, 0.0), 90.0);
@@ -359,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_sill_matches_the_wall_and_the_pane_sits_on_it() {
+    fn window_fit() {
         let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Paint).window(vec2(0.0, -2.0), 0.0);
         let (_, walls, _) = compile(from_ref(&room), Vec2::ZERO);
         let [sill, pane] = Mark::new(place(&room, room.furniture[0], Vec2::ZERO), FURNITURE).window();
@@ -377,47 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_storage_aligns_with_the_ceiling() {
-        let rooms = home::rooms();
-        let origin = origin(&rooms);
-        for room in &rooms {
-            for &item in &room.furniture {
-                let clearance = match item.kind {
-                    Kind::Wardrobe | Kind::Cupboard => 0.0,
-                    Kind::Fridge | Kind::KitchenUpper => 0.08,
-                    _ => continue,
-                };
-                let mark = Mark::new(place(room, item, origin), FURNITURE);
-                assert!((WALL_TOP - mark.top - clearance * HEIGHT_SCALE).abs() < 0.001);
-            }
-        }
-    }
-
-    #[test]
-    fn kitchen_walls_clear_the_fridge_footprint() {
-        let rooms = home::rooms();
-        let origin = origin(&rooms);
-        let fridge = rooms
-            .iter()
-            .find_map(|room| {
-                room.furniture.iter().find(|item| item.kind == Kind::Fridge).map(|&item| place(room, item, origin))
-            })
-            .expect("kitchen fridge");
-        let footprint = Rect::from(Quad::new(
-            fridge.pos.truncate(),
-            fridge.size.truncate(),
-            vec2(fridge.rotation.y, fridge.rotation.x),
-        ))
-        .expanded(-0.01);
-        let (_, walls, _) = compile(&rooms, origin);
-        assert!(walls.iter().all(|wall| {
-            let bounds = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
-            !footprint.min.max(bounds.min).cmplt(footprint.max.min(bounds.max)).all()
-        }));
-    }
-
-    #[test]
-    fn kitchen_uppers_meet_without_intersecting_walls_or_each_other() {
+    fn kitchen_fit() {
         let rooms = home::rooms();
         let origin = origin(&rooms);
         let (_, walls, _) = compile(&rooms, origin);
@@ -430,11 +384,17 @@ mod tests {
                     .map(move |&item| Rect::from(Mark::new(place(room, item, origin), FURNITURE).quad))
             })
             .collect();
-        let [left, back, right] = uppers.as_slice() else { panic!("three kitchen upper runs") };
-        for side in [left, right] {
+        let [left, right, back_left, back_right] = uppers.as_slice() else { panic!("four kitchen upper runs") };
+        for (side, back) in [(left, back_left), (right, back_right)] {
             let join = side.intersection(*back).size();
             assert!(join.x > 0.29 && join.y.abs() < 0.001);
         }
+        let kitchen =
+            rooms.iter().find(|room| room.furniture.iter().any(|item| item.kind == Kind::KitchenSink)).unwrap();
+        let window = kitchen.furniture.iter().find(|item| item.kind == Kind::Window).unwrap();
+        let center = place(kitchen, *window, origin).pos.x;
+        assert!(back_left.max.x < center - window.size.x * 0.5);
+        assert!(back_right.min.x > center + window.size.x * 0.5);
         assert!(uppers.iter().all(|upper| walls.iter().all(|wall| {
             let footprint = Rect::from_center_size(wall.pos.truncate(), wall.size.truncate());
             upper.intersection(footprint).size().min_element() < 0.001

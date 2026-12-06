@@ -164,7 +164,7 @@ mod tests {
     use super::scroll_playback;
 
     #[test]
-    fn wheel_scroll_restarts_then_skips_back() {
+    fn wheel_transport() {
         assert_eq!(scroll_playback(1, 15_000.0, false, 2, 2), (false, 1));
         assert_eq!(scroll_playback(-1, 10_000.0, false, 2, 2), (false, -1));
         assert_eq!(scroll_playback(-1, 15_000.0, false, 2, 2), (true, 0));

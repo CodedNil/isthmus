@@ -1,6 +1,4 @@
-//! Keep generated Rust files below SPIR-V's `OpSource` instruction-size limit.
-//! Rust-GPU 0.11 can truncate a large source and then panic while reconstructing
-//! diagnostic spans. Physical modules preserve lexical scopes and literal text.
+//! Splits generated modules before SPIR-V’s `OpSource` size limit.
 use crate::cargo::write_if_changed;
 use anyhow::{Context as _, Result};
 use std::{
@@ -71,7 +69,7 @@ mod tests {
     };
 
     #[test]
-    fn splitting_preserves_nested_scope_inner_attributes_and_raw_strings() {
+    fn module_splitting() {
         let directory = env::temp_dir().join(format!("isthmus-module-test-{}", process::id()));
         fs::create_dir_all(&directory).expect("test directory");
         let root = directory.join("fixture.rs");

@@ -383,8 +383,7 @@ fn rewrite_slices(signature: &mut syn::Signature, block: &mut syn::Block) {
     SliceIndices(names).visit_block_mut(block);
 }
 
-/// A shader from its chain: the variables its closures use must be exactly the ones it sends, each with a declared
-/// type, and its name must be new.
+/// Extracts a uniquely named shader with explicitly typed captures.
 fn shader_for(chain: Chain, locals: &[Local], entries: &[Shader]) -> Result<Shader, String> {
     let mut used = References::default();
     used.visit_expr_closure(&chain.shape);

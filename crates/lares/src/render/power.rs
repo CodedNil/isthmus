@@ -9,19 +9,18 @@ pub struct PowerGraph {
 
 impl PowerGraph {
     pub fn floor_bounds(scene: &Scene, camera: Perspective, viewport: Vec2) -> Option<Rect> {
-        let anchor = scene.power_meter?;
-        let room = &scene.room_regions[scene.room_at(anchor)?];
+        let (anchor, room) = scene.power_meter?;
+        let room = &scene.room_regions[room];
         let inset = (camera.project(anchor).1 * 0.06).max(2.0);
         let min = viewport * 0.5 + camera.project(room.bounds.min).0 + inset;
         let max = viewport * 0.5 + camera.project(room.bounds.max).0 - inset;
         Some(Rect::new(min, max))
     }
 
-    pub fn new(scene: &Scene, camera: Perspective, viewport: Vec2, progress: f32) -> Option<Self> {
+    pub fn new(floor: Rect, viewport: Vec2, progress: f32) -> Option<Self> {
         if viewport.x < 160.0 || viewport.y < 120.0 {
             return None;
         }
-        let floor = Self::floor_bounds(scene, camera, viewport)?;
         let extent = floor.size().max(vec2(328.0, 208.0)).min(viewport - 18.0);
         let half = extent * 0.5;
         let center = floor.center().clamp(half + 8.0, viewport - half - 8.0);

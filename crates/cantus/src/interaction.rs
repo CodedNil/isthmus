@@ -228,12 +228,11 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_while_held_adds_to_the_drag() {
+    fn scroll_drag() {
         let mut interaction = pressed();
         interaction.apply(InputEvent::Scroll(1));
         interaction.apply(InputEvent::Scroll(1));
         interaction.apply(InputEvent::Motion(Vec2::new(8.0, 5.0)));
-        // Scrolling down drags left.
         let drag = Drag { offset: Vec2::new(3.0, 0.0), scroll: -2.0 * SCROLL_DRAG_STEP, released: false };
         assert_eq!(interaction.drag_of(7), Some(drag));
         interaction.apply(InputEvent::Release);
@@ -241,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_press_is_a_click_or_a_drag_and_lasts_one_frame_after_release() {
+    fn press_and_drag() {
         for (offset, dragged) in [(1.0, false), (20.0, true)] {
             let mut interaction = pressed();
             interaction.apply(InputEvent::Motion(Vec2::new(5.0 + offset, 5.0)));

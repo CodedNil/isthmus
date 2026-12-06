@@ -1,9 +1,4 @@
-//! Shader-side runtime: the vertex stage every shader shares, the reading and writing around a shader's
-//! fragment closure, and the slice view of captured data. Generated entry points only bind resources and call
-//! in here.
-//!
-//! Each draw is a record of `1 + D::WORDS` words: the offset of the frame state, then the shader's payload,
-//! whose first field is the region to rasterize.
+//! Shared shader stages, draw records and captured slices.
 use crate::{
     Fragment, FrameState, Primitive, Program, ShaderData, ShaderFrame,
     glam::{Vec2, Vec4, vec2, vec4},
@@ -23,8 +18,7 @@ pub fn vertex(
     out_draw: &mut u32,
 ) {
     let record = draw as usize * (payload_words + 1);
-    // SAFETY: The recorder aligns complete records to this stride; the region is the payload's first field,
-    // followed by its nearest depth, and the screen size is the first field of the frame state it points to.
+    // SAFETY: The recorder supplies complete records with the expected region, depth and frame offsets.
     let (screen_size, corner, near) = unsafe {
         let frame = <u32 as ShaderData>::read_unchecked(words, record) as usize;
         (
@@ -57,8 +51,7 @@ pub fn fragment_input<P: Program, D: ShaderData>(
     (frame, data, Fragment { pixel, uv, sample: (), coverage: 1.0 })
 }
 
-/// Runs a shader's closures for one pixel, then discards it if uncovered, and otherwise premultiplies by coverage
-/// unless `raw` output was requested.
+/// Runs one fragment and applies coverage unless output is raw.
 #[doc(hidden)]
 pub fn fragment<P: Program, S: Primitive>(
     frame: ShaderFrame<P>,

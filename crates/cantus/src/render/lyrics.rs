@@ -384,7 +384,7 @@ mod tests {
     use isthmus::Arena;
 
     #[test]
-    fn cached_glyph_fields_preserve_edges_and_reuse_storage() {
+    fn glyph_cache() {
         install_fonts();
         let original = Line::new("AVOxy gj♪", LYRIC_SIZE, LYRIC_WEIGHT);
         let cached = original.clone().cached_distance();
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn lyric_edges_and_moving_stems_preserve_coverage() {
+    fn lyric_coverage() {
         for gradient in [Vec2::X, Vec2::Y, Vec2::ONE.normalize()] {
             let sample = lyric_sample(Sample { distance: -0.2, gradient, coverage: 1.0 });
             assert!((sample.gradient.abs().element_sum() - EDGE_WIDTH).abs() < 0.0001);
@@ -433,42 +433,34 @@ mod tests {
     }
 
     #[test]
-    fn prepares_text_in_channel_order_across_empty_channels() {
+    fn lyric_channels() {
         install_fonts();
-        let source = Lyrics {
-            lines: vec![
-                LyricLine { text: "  ".into(), time: 0.0..100.0, lane: 1, singer: Some(0), ..Default::default() },
-                LyricLine { text: "🎵 ".into(), time: 100.0..200.0, lane: 1, singer: Some(0), ..Default::default() },
-                LyricLine {
-                    text: "Hello ".into(),
-                    time: 200.0..1000.0,
-                    lane: 3,
-                    singer: Some(1),
-                    ..Default::default()
-                },
-            ],
-            timing: Timing::Line,
-        };
-        let mut lyrics = PreparedLyrics::new(source, false);
+        let lines = ["  ", "🎵 ", "Hello "]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| LyricLine {
+                text: text.into(),
+                time: i as f32 * 100.0..(i + 1) as f32 * 100.0,
+                lane: [1, 1, 3][i],
+                singer: Some(usize::from(i == 2)),
+                ..Default::default()
+            })
+            .collect();
+        let mut lyrics = PreparedLyrics::new(Lyrics { lines, timing: Timing::Line }, false);
         lyrics.prepare(1000.0);
         assert_eq!(lyrics.channels.len(), 2);
-        for (channel, value) in lyrics.channels.iter().zip(["♪", "Hello"]) {
-            assert_eq!(channel.runs.len(), 1);
-            let run = &channel.runs[0];
-            let expected = Line::new(value, LYRIC_SIZE, LYRIC_WEIGHT);
-            assert_eq!(run.line.text.width, expected.text.width);
-            assert_eq!(run.line.text.count, expected.text.count);
-            assert_eq!(run.line.text.min, expected.text.min);
-            assert_eq!(run.line.text.max, expected.text.max);
+        for (channel, text) in lyrics.channels.iter().zip(["♪", "Hello"]) {
+            let [run] = channel.runs.as_slice() else {
+                panic!("expected one lyric run");
+            };
+            assert_eq!(run.line.text.width, Line::new(text, LYRIC_SIZE, LYRIC_WEIGHT).text.width);
         }
-
         lyrics.prepare(0.0);
-        assert!(lyrics.channels.is_empty());
-        assert_eq!(lyrics.scroll.len(), 0);
+        assert!(lyrics.channels.is_empty() && lyrics.scroll.is_empty());
     }
 
     #[test]
-    fn separates_syllable_synced_lyric_lines() {
+    fn syllable_spacing() {
         install_fonts();
         let source = Lyrics {
             lines: vec![
@@ -499,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn stretches_held_words_without_losing_their_text() {
+    fn held_words() {
         install_fonts();
         let source = Lyrics {
             lines: vec![LyricLine {

@@ -121,17 +121,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn polish_peaks_at_the_mirror_angle() {
+    fn granite_polish() {
         let finish = Vec3::Z.extend(0.34);
         let lamp = vec3(0.4, 0.0, 1.0).normalize();
         let aligned = specular(finish, vec3(-lamp.x, 0.0, lamp.z), lamp);
         let off_axis = specular(finish, lamp, lamp);
         assert!(aligned > 0.10 && aligned > off_axis * 8.0);
         assert_eq!(specular(finish, Vec3::Z, -lamp), 0.0);
-    }
-
-    #[test]
-    fn mica_glints_change_with_a_small_angle() {
         let flake = vec4(0.70, 0.85, 0.0, 0.0);
         let facet = vec2(hash(Vec2::splat(3.9)), hash(Vec2::splat(-7.4))) * 0.34 + 0.33;
         let angle = facet * 0.019;

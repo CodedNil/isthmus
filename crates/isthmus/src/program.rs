@@ -24,11 +24,9 @@ pub enum Blend {
     Add,
     /// Replaces the destination with the source output.
     Replace,
-    /// Adds every raw fragment channel, alpha included, to the destination: for accumulating samples, such as a
-    /// progressive render into a floating-point target, without premultiplication or coverage weighting.
+    /// Adds raw rgba channels for progressive accumulation.
     Accumulate,
-    /// Stores raw fragment channels without blending, alpha premultiplication,
-    /// or coverage multiplication. Intended for offscreen data textures.
+    /// Stores raw channels without blending or coverage.
     Raw,
 }
 
@@ -53,11 +51,7 @@ pub struct ShaderEntry {
 
 #[cfg(not(target_arch = "spirv"))]
 impl ShaderEntry {
-    /// Describes a compiled shader in a generated program manifest.
-    ///
-    /// # Safety
-    /// Both binaries must be valid Vulkan 1.4 SPIR-V with the specified entry points,
-    /// generated for Isthmus's buffer, texture table, and draw record layout.
+    #[doc = concat!("Registers a compiled shader.\n\n# Safety\n", "Provide valid Vulkan 1.4 SPIR-V with these entry points and Isthmus's draw ABI.")]
     pub const unsafe fn new(
         name: &'static str,
         blend: Blend,

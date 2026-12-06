@@ -1,14 +1,15 @@
 //! Screen-resolution direct lighting with a world-space cache for diffuse bounce light.
 use super::{
-    Frame, Globals, LightDimmer, PowerGraph, Renderer, Scene, Sun, WALL_HEIGHT, dimmer, forecast,
+    Frame, Globals, Perspective, PowerGraph, Renderer, Scene, Sun, WALL_HEIGHT, airflow, dimmer, draw_text, forecast,
     geometry::{layout, motion::Mover},
+    heater,
     illumination::{self, Blocker, Map, Source},
     light::photometry,
     plants::is_plant,
     projection::{self, Surface},
     shadows,
     style::{self, FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, WALL_TOP},
-    weather::{self, WeatherCondition},
+    weather,
 };
 use crate::{
     home::{Kind, Object},
@@ -127,24 +128,35 @@ fn sources(scene: &Scene) -> Vec<Source> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PlanStamp {
+    camera: Perspective,
+    viewport: Vec2,
+    sun: Sun,
+}
+
 pub struct View {
     map: Map,
     marks: Resident<Mark>,
     bins: Resident<UVec2>,
     indices: Resident<u32>,
     sources: Resident<Source>,
-    paths: Resident<UVec3>,
+    paths: Resident<u32>,
     blockers: Resident<Blocker>,
     blocker_bins: Resident<UVec2>,
     blocker_indices: Resident<u32>,
     blocker_slots: Vec<Option<usize>>,
+    probe_heights: (SurfaceHandle, Image),
     transport: (SurfaceHandle, Image),
     indirect: (SurfaceHandle, Image),
-    objects: Vec<(Object, Range<usize>)>,
+    plan: Option<(SurfaceHandle, Image)>,
+    rendered_plan: Option<PlanStamp>,
+    dynamic_objects: Vec<(usize, Object, Range<usize>)>,
     rendered_revisions: Option<(u64, u64)>,
     power_samples: Resident<f32>,
     room_vertices: Resident<Vec2>,
     room_ranges: Vec<UVec2>,
+    collection_bins: [Option<Mark>; 2],
 }
 
 impl View {
@@ -157,19 +169,27 @@ impl View {
         let extent = max - min + 1.8;
         let pixels = (extent / illumination::TEXEL).ceil().as_uvec2();
         let size = pixels.as_vec2() * illumination::TEXEL;
-        let map = Map { origin: (min + max - size) * 0.5, size, tiles: (size / illumination::TILE).ceil().as_uvec2() };
+        let map = Map {
+            origin: (min + max - size) * 0.5,
+            size,
+            tiles: (size / illumination::TILE).ceil().as_uvec2(),
+            probes: pixels,
+        };
         let mut order: Vec<_> = (0..scene.objects.len()).collect();
         let top = |index: usize| scene.objects[index].pos.z + scene.objects[index].size.z * 0.5;
         order.sort_by(|&a, &b| top(a).total_cmp(&top(b)));
         let mut marks: Vec<_> = scene.floors.iter().map(|&item| (Mark::new(item, FLOOR), -1.0)).collect();
         marks.extend(scene.walls.iter().map(|&item| (Mark::new(item, WALL), -1.0)));
         marks.extend(scene.wall_faces.iter().map(|&item| (Mark::new(item, WALL), -1.0)));
-        let mut objects: Vec<_> = scene.objects.iter().copied().map(|item| (item, 0..0)).collect();
+        let mut dynamic_objects = Vec::new();
         for index in order {
+            let object = scene.objects[index];
             let start = marks.len();
             let reach = scene.movers().iter().find(|mover| mover.index() == index).map_or(-1.0, Mover::reach);
             marks.extend(object_marks(scene, index).map(|mark| (mark, reach)));
-            objects[index].1 = start..marks.len();
+            if reach >= 0.0 || scene.controls(index) {
+                dynamic_objects.push((index, object, start..marks.len()));
+            }
         }
         let (draw_bins, indices) = bins(
             map,
@@ -202,7 +222,10 @@ impl View {
         }
         let (blocker_bins, blocker_indices) = bins(map, walls.iter().map(|(_, rect, _)| rect.expanded(0.13)));
         let sources = sources(scene);
-        let paths = shadows::paths(map, &sources, &walls);
+        let mut paths = shadows::paths(map, &sources, &walls);
+        let headers = shadows::active_headers(map, &paths, &sources);
+        paths[..headers.len()].copy_from_slice(&headers);
+        let probe_heights = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba32Float);
         let transport = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
         let indirect = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
         let mut room_vertices = Vec::new();
@@ -218,8 +241,11 @@ impl View {
             .collect();
         Self {
             map,
+            probe_heights,
             transport,
             indirect,
+            plan: None,
+            rendered_plan: None,
             marks: gpu.resident(marks.into_iter().map(|(mark, _)| mark).collect()),
             bins: gpu.resident(draw_bins),
             indices: gpu.resident(indices),
@@ -229,11 +255,14 @@ impl View {
             blocker_bins: gpu.resident(blocker_bins),
             blocker_indices: gpu.resident(blocker_indices),
             blocker_slots,
-            objects,
+            dynamic_objects,
             rendered_revisions: None,
             power_samples: gpu.resident(vec![POWER_MISSING; POWER_BUCKETS]),
             room_vertices: gpu.resident(room_vertices),
             room_ranges,
+            collection_bins: [Kind::BlueBin, Kind::BlackBin].map(|kind| {
+                scene.objects.iter().find(|item| item.kind == kind).map(|&item| Mark::new(item, FURNITURE))
+            }),
         }
     }
 
@@ -246,18 +275,21 @@ impl View {
         output: SurfaceHandle,
         size: Vec2,
     ) -> Result<(), RenderError> {
+        if !size.is_finite() || size.min_element() < 1.0 {
+            return Ok(());
+        }
         let revisions = (scene.geometry_revision, scene.lighting_revision);
         let lights_changed = self.rendered_revisions.is_none_or(|(_, light)| light != revisions.1);
-        let mut dirty = lights_changed;
+        let mut blockers_changed = self.rendered_revisions.is_none();
         if self.rendered_revisions != Some(revisions) {
-            for (index, (prior, marks)) in self.objects.iter_mut().enumerate() {
+            for &mut (index, ref mut prior, ref marks) in &mut self.dynamic_objects {
                 let item = scene.objects[index];
                 if *prior != item {
                     self.marks.update(marks.clone(), |target| {
                         for (index, (slot, mark)) in target.iter_mut().zip(object_marks(scene, index)).enumerate() {
                             *slot = mark;
                             if let Some(slot) = self.blocker_slots[marks.start + index] {
-                                dirty = true;
+                                blockers_changed = true;
                                 self.blockers.update(slot..slot + 1, |target| {
                                     if let Some(updated) = blocker(mark) {
                                         target[0] = updated;
@@ -272,18 +304,47 @@ impl View {
         }
         if lights_changed {
             let sources = sources(scene);
-            self.sources.update(0..sources.len(), |target| target.copy_from_slice(&sources));
+            if *self.sources != sources {
+                if shadows::activity_changed(&self.sources, &sources) {
+                    let headers = shadows::active_headers(self.map, &self.paths, &sources);
+                    self.paths.update(0..headers.len(), |target| target.copy_from_slice(&headers));
+                }
+                self.sources.update(0..sources.len(), |target| target.copy_from_slice(&sources));
+            }
         }
         let map: Map = self.map;
         let house_bounds: Rect = Rect::new(scene.bounds.0, scene.bounds.1);
+        let plan_min = globals.camera.project(map.origin).0 + size * 0.5;
+        let plan_max = globals.camera.project(map.origin + map.tiles.as_vec2() * illumination::TILE).0 + size * 0.5;
+        let plan_region: Rect = Rect::new(plan_min.floor(), plan_max.ceil()).intersection(Rect::new(Vec2::ZERO, size));
+        let extent = plan_region.size().max(Vec2::ONE).as_uvec2();
+        // Give small pans headroom to reuse the texture when the plan meets the viewport edge.
+        let capacity =
+            UVec2::from_array(extent.to_array().map(|length| length.next_multiple_of(128))).min(size.as_uvec2());
+        if self.plan.as_ref().is_none_or(|(_, image)| {
+            let allocated = UVec2::from_array(image.size());
+            allocated.cmplt(extent).any() || allocated.cmpgt(capacity * 2).any()
+        }) {
+            if let Some((surface, _)) = self.plan.take() {
+                gpu.remove_surface(surface);
+            }
+            self.plan = Some(gpu.add_image_format(capacity.to_array(), TextureFormat::Rgba32Float));
+            self.rendered_plan = None;
+        }
+        let (plan, interior) = self.plan.as_ref().unwrap();
+        let plan = *plan;
+        let interior: &Image = interior;
+        let plan_stamp = PlanStamp { camera: globals.camera, viewport: size, sun: globals.sun };
+        let redraw_plan = self.rendered_revisions != Some(revisions) || self.rendered_plan != Some(plan_stamp);
         let marks: &[Mark] = &self.marks;
         let bins: &[UVec2] = &self.bins;
         let indices: &[u32] = &self.indices;
         let sources: &[Source] = &self.sources;
-        let paths: &[UVec3] = &self.paths;
+        let paths: &[u32] = &self.paths;
         let blockers: &[Blocker] = &self.blockers;
         let blocker_bins: &[UVec2] = &self.blocker_bins;
         let blocker_indices: &[u32] = &self.blocker_indices;
+        let heights: &Image = &self.probe_heights.1;
         let dimmer = globals.dimmer;
         let power_range = if globals.power_hover > 0.0
             && let Some(history) = &scene.power_history
@@ -304,13 +365,40 @@ impl View {
         let power_samples: &[f32] = &self.power_samples;
         let room_vertices: &[Vec2] = &self.room_vertices;
         let result = gpu.render(|render| {
-            if dirty {
+            if blockers_changed {
+                render.surface("Probe heights", self.probe_heights.0, map.size, globals, |mut frame: Frame<'_>| {
+                    frame
+                        .shader("plan probe heights")
+                        .format(TextureFormat::Rgba32Float)
+                        .blend(Blend::Raw)
+                        .with((map, blockers, blocker_bins, blocker_indices))
+                        .bounds(Rect::new(Vec2::ZERO, map.size))
+                        .paint(|_, surface| {
+                            let point = map.origin + surface.pixel;
+                            let height =
+                                illumination::probe_height(map, blockers, blocker_bins, blocker_indices, point);
+                            vec4(height, 0.0, 0.0, 0.0)
+                        });
+                });
+            }
+            if blockers_changed || lights_changed {
                 render.surface("Diffuse transport", self.transport.0, map.size, globals, |mut frame: Frame<'_>| {
                     frame
                         .shader("plan transport")
                         .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
-                        .with((map, blockers, blocker_bins, blocker_indices, paths, sources, marks, bins, indices))
+                        .with((
+                            map,
+                            blockers,
+                            blocker_bins,
+                            blocker_indices,
+                            paths,
+                            sources,
+                            marks,
+                            bins,
+                            indices,
+                            heights,
+                        ))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|frame, surface| {
                             illumination::transport(
@@ -323,6 +411,7 @@ impl View {
                                 indices,
                                 paths,
                                 sources,
+                                heights,
                                 frame.globals.sun,
                                 map.origin + surface.pixel,
                             )
@@ -334,7 +423,7 @@ impl View {
                         .shader("plan filter")
                         .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
-                        .with((map, blockers, blocker_bins, blocker_indices, transport))
+                        .with((map, blockers, blocker_bins, blocker_indices, heights, transport))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_frame, surface| {
                             illumination::filter(
@@ -342,6 +431,7 @@ impl View {
                                 blockers,
                                 blocker_bins,
                                 blocker_indices,
+                                heights,
                                 transport,
                                 map.origin + surface.pixel,
                             )
@@ -349,48 +439,73 @@ impl View {
                 });
             }
             let light: &Image = &self.indirect.1;
-            render.surface("2D plan", output, size, globals, |mut frame: Frame<'_>| {
-                frame
-                    .shader("plan color")
-                    .blend(Blend::Replace)
-                    .with((
-                        map,
-                        marks,
-                        bins,
-                        indices,
-                        paths,
-                        blockers,
-                        sources,
-                        light,
-                        blocker_bins,
-                        blocker_indices,
-                        house_bounds,
-                    ))
-                    .bounds(Rect::new(Vec2::ZERO, size))
-                    .paint(|frame, surface| {
-                        let (point, sweep, pixel) =
-                            frame.globals.camera.sightline(surface.pixel - frame.screen_size * 0.5);
-                        shade(
+            if redraw_plan {
+                let cache_size = UVec2::from_array(interior.size()).as_vec2();
+                let screen_offset: Vec2 = plan_region.min - size * 0.5;
+                render.surface("Lit floor plan", plan, cache_size, globals, |mut frame: Frame<'_>| {
+                    frame
+                        .shader("plan color")
+                        .format(TextureFormat::Rgba32Float)
+                        .blend(Blend::Raw)
+                        .with((
                             map,
-                            blockers,
-                            blocker_bins,
-                            blocker_indices,
                             marks,
                             bins,
                             indices,
                             paths,
+                            blockers,
                             sources,
                             light,
-                            point,
-                            sweep,
-                            pixel,
-                            frame.globals.sun,
-                            frame.globals.dimmer,
-                            frame.globals.weather,
-                            frame.globals.weather_time,
-                            house_bounds,
-                        )
-                        .extend(1.0)
+                            blocker_bins,
+                            blocker_indices,
+                            heights,
+                            screen_offset,
+                        ))
+                        .bounds(Rect::new(Vec2::ZERO, plan_region.size()))
+                        .paint(|frame, surface| {
+                            let (point, sweep, pixel) = frame.globals.camera.sightline(surface.pixel + screen_offset);
+                            shade(
+                                map,
+                                blockers,
+                                blocker_bins,
+                                blocker_indices,
+                                marks,
+                                bins,
+                                indices,
+                                paths,
+                                sources,
+                                light,
+                                heights,
+                                point,
+                                sweep,
+                                pixel,
+                                frame.globals.sun,
+                            )
+                        });
+                });
+            }
+            render.surface("2D plan", output, size, globals, |mut frame: Frame<'_>| {
+                frame
+                    .shader("plan composite")
+                    .blend(Blend::Replace)
+                    .with((map, house_bounds, interior, plan_region))
+                    .bounds(Rect::new(Vec2::ZERO, size))
+                    .paint(|frame, surface| {
+                        let pixel = surface.pixel;
+                        let plan = if plan_region.contains(pixel) {
+                            interior.texel((pixel - plan_region.min).as_ivec2())
+                        } else {
+                            Vec4::W
+                        };
+                        let color = if plan.w > 0.0 {
+                            let (point, _, footprint) = frame.globals.camera.sightline(pixel - frame.screen_size * 0.5);
+                            let sky = background(map, house_bounds, point, footprint, frame.globals);
+                            plan.truncate() + sky * plan.w
+                        } else {
+                            plan.truncate()
+                        };
+                        let mapped = color / (Vec3::ONE + color * 0.72);
+                        mapped.max(Vec3::ZERO).sqrt().extend(1.0)
                     });
                 for (index, (room, &glow)) in scene.room_regions.iter().zip(&scene.room_glows).enumerate() {
                     if glow <= 0.0 {
@@ -431,6 +546,7 @@ impl View {
                             vec3(0.79, 0.96, 0.90).extend((wash + line + halo * halo * 0.075) * strength)
                         });
                 }
+                airflow::draw(&mut frame, scene, globals.camera, size, globals.airflow);
                 for person in people {
                     let (projected, scale) = globals.camera.project(person.position);
                     if !scale.is_finite() || scale <= 0.0 || !projected.is_finite() {
@@ -484,8 +600,20 @@ impl View {
                             });
                     }
                 }
-                if let Some(floor) = PowerGraph::floor_bounds(scene, globals.camera, size)
-                    && scene.energy != EnergyReadings::default()
+                heater::controls(&mut frame, scene, globals.camera, size);
+                for (bin, days) in self.collection_bins.iter().zip([scene.bin_days.blue, scene.bin_days.black]) {
+                    let (Some(bin), Some(days)) = (bin, days) else { continue };
+                    let (center, scale) = globals.camera.project_at(bin.quad.center, bin.top);
+                    let center = size * 0.5 + center;
+                    let width = bin.quad.size.x * scale;
+                    if Rect::new(Vec2::ZERO, size).expanded(width).contains(center) {
+                        let label = days.to_string();
+                        let line = Line::new(&label, (width * 0.62).clamp(9.0, 42.0), 750.0);
+                        draw_text(&mut frame, line.at(Vec2::ZERO).centered(center), vec4(0.94, 0.97, 1.0, 1.0));
+                    }
+                }
+                if scene.energy != EnergyReadings::default()
+                    && let Some(floor) = PowerGraph::floor_bounds(scene, globals.camera, size)
                     && (!floor.intersection(Rect::new(Vec2::ZERO, size)).is_empty() || globals.power_hover > 0.0)
                 {
                     let progress = globals.power_hover;
@@ -521,11 +649,11 @@ impl View {
                             let text: Text = line.at(Vec2::ZERO).centered(center);
                             let color: Vec4 = if index == 0 { vec3(1.0, 0.88, 0.71) } else { vec3(0.90, 0.86, 0.80) }
                                 .extend(1.0 - opacity);
-                            frame.shader("power meter text").with((text, color)).shape(|_| text).paint(|_, _| color);
+                            draw_text(&mut frame, text, color);
                         }
                     }
                     if opacity > 0.0
-                        && let Some(graph) = PowerGraph::new(scene, globals.camera, size, opacity)
+                        && let Some(graph) = PowerGraph::new(floor, size, opacity)
                     {
                         let panel_size = graph.panel.size();
                         let panel: Quad = Quad::new(graph.panel.center(), panel_size, Vec2::X);
@@ -634,25 +762,35 @@ impl View {
                             let text: Text =
                                 if right { line.at(Vec2::ZERO).right(position) } else { line.at(position) };
                             let color: Vec4 = vec4(0.82, 0.91, 0.87, opacity);
-                            frame.shader("power graph label").with((text, color)).shape(|_| text).paint(|_, _| color);
+                            draw_text(&mut frame, text, color);
                         }
                     }
                 }
                 forecast::draw(&mut frame, globals, scene, size);
                 if dimmer.active() {
-                    let margin = dimmer.marker_radius.max(dimmer.radius * 3.2) + 32.0;
+                    let margin = dimmer.radius * 3.2 + 32.0;
                     let bounds = Rect::new(
-                        vec2(dimmer.handle.x - margin, dimmer.track.x.min(dimmer.anchor.y) - margin),
-                        vec2(dimmer.handle.x + margin, dimmer.track.y.max(dimmer.anchor.y) + margin),
+                        vec2(
+                            (dimmer.rail_x - dimmer.auto_left).min(dimmer.anchor.x) - margin,
+                            dimmer.track.x.min(dimmer.anchor.y) - margin,
+                        ),
+                        vec2(dimmer.rail_x.max(dimmer.anchor.x) + margin, dimmer.track.y.max(dimmer.anchor.y) + margin),
                     );
                     frame
-                        .shader("light dimmer")
+                        .shader("level slider")
                         .bounds(bounds)
                         .paint(|frame, surface| dimmer::paint(frame.globals.dimmer, surface.pixel));
+                    if dimmer.fan() {
+                        let opacity = dimmer.opening.smoothstep(0.2, 0.95) * (1.0 - dimmer.closing);
+                        let center = vec2(dimmer.rail_x - dimmer.auto_left, dimmer.track.y - dimmer.radius - 8.0);
+                        let line = Line::new("AUTO", (dimmer.radius * 0.65).max(10.0), 750.0);
+                        draw_text(&mut frame, line.at(Vec2::ZERO).centered(center), vec4(0.78, 0.95, 1.0, opacity));
+                    }
                 }
             });
         });
         self.rendered_revisions = result.is_ok().then_some(revisions);
+        self.rendered_plan = result.is_ok().then_some(plan_stamp);
         result
     }
 }
@@ -665,27 +803,21 @@ fn shade(
     marks: &[Mark],
     bins: &[UVec2],
     indices: &[u32],
-    paths: &[UVec3],
+    paths: &[u32],
     sources: &[Source],
     light: &Image,
+    heights: &Image,
     point: Vec2,
     lean: Vec2,
     pixel: f32,
     sun: Sun,
-    dimmer: LightDimmer,
-    outside_weather: WeatherCondition,
-    weather_time: f32,
-    house_bounds: Rect,
-) -> Vec3 {
+) -> Vec4 {
     let range = map.indices(bins, point);
-    let uv = map.uv(point);
-    let falloff = ((uv - 0.5) * vec2(1.3, 0.9)).length_squared();
-    let grid = ((point + 0.5).fract_gl() - 0.5).abs().min_element();
-
-    let mut floor = Vec3::ZERO;
-    let mut floor_finish = Vec4::ZERO;
-    let mut floor_sheen = 0.0;
-    let mut floor_alpha = 0.0;
+    if range.x == range.y {
+        return Vec4::W;
+    }
+    // Floor marks lead each tile. Defer their material work until we know which pixels can see them.
+    let mut floor_end = range.x;
     let mut foreground = Surface::EMPTY;
     let mut behind = Surface::EMPTY;
     let mut glass = Surface::EMPTY;
@@ -696,44 +828,44 @@ fn shade(
     let edge_samples = vec2(0.006, 0.008);
     for offset in range.x..range.y {
         let mark = marks[indices[offset as usize] as usize];
-        if dimmer.active() && mark.quad.center == dimmer.fixture && matches!(mark.kind, Kind::Downlight | Kind::Lamp) {
+        if mark.layer == FLOOR {
+            floor_end = offset + 1;
             continue;
         }
-        if mark.layer == FLOOR {
-            let d = mark.distance(point);
-            let fill = style::coverage(d, pixel);
-            if fill > 0.0 {
-                let (albedo, finish, sheen) = style::floor_sample(mark, point, lean, pixel);
-                floor += albedo * fill;
-                floor_finish += finish * fill;
-                floor_sheen += sheen * fill;
-                floor_alpha += fill;
+        if mark.layer == WALL && mark.blocks_light() {
+            let sample = style::coverage(mark.distance(cap_point), pixel);
+            wall_cap += sample;
+            if mark.kind == Kind::ExteriorWall {
+                exterior_cap += sample;
             }
+            bevel += vec2(
+                style::coverage(mark.distance(cap_point - edge_samples), pixel),
+                style::coverage(mark.distance(cap_point + edge_samples), pixel),
+            );
+            continue;
+        }
+        let glass_mark = mark.kind == Kind::GlassPane;
+        let lowest = if glass_mark {
+            glass.height
+        } else if foreground.alpha >= 1.0 {
+            foreground.height
         } else {
-            if mark.layer == WALL && mark.blocks_light() {
-                let sample = style::coverage(mark.distance(cap_point), pixel);
-                wall_cap += sample;
-                if mark.kind == Kind::ExteriorWall {
-                    exterior_cap += sample;
+            behind.height
+        };
+        if mark.top < lowest {
+            continue;
+        }
+        let surface = projection::paint(mark, point, lean, pixel);
+        if surface.alpha > 0.0 {
+            if glass_mark {
+                if surface.height >= glass.height {
+                    glass = surface;
                 }
-                bevel += vec2(
-                    style::coverage(mark.distance(cap_point - edge_samples), pixel),
-                    style::coverage(mark.distance(cap_point + edge_samples), pixel),
-                );
-                continue;
-            }
-            let surface = projection::paint(mark, point, lean, pixel);
-            if surface.alpha > 0.0 {
-                if mark.kind == Kind::GlassPane {
-                    if surface.height >= glass.height {
-                        glass = surface;
-                    }
-                } else if surface.height >= foreground.height {
-                    behind = foreground;
-                    foreground = surface;
-                } else if surface.height >= behind.height {
-                    behind = surface;
-                }
+            } else if surface.height >= foreground.height {
+                behind = foreground;
+                foreground = surface;
+            } else if surface.height >= behind.height {
+                behind = surface;
             }
         }
     }
@@ -755,6 +887,23 @@ fn shade(
         }
     }
 
+    let mut floor = Vec3::ZERO;
+    let mut floor_finish = Vec4::ZERO;
+    let mut floor_sheen = 0.0;
+    let mut floor_alpha = 0.0;
+    if foreground.alpha < 1.0 && behind.alpha < 1.0 {
+        for offset in range.x..floor_end {
+            let mark = marks[indices[offset as usize] as usize];
+            let fill = style::coverage(mark.distance(point), pixel);
+            if fill > 0.0 {
+                let (albedo, finish, sheen) = style::floor_sample(mark, point, lean, pixel);
+                floor += albedo * fill;
+                floor_finish += finish * fill;
+                floor_sheen += sheen * fill;
+                floor_alpha += fill;
+            }
+        }
+    }
     let floor = if floor_alpha > 0.0 {
         let response = (floor + vec3(0.80, 0.76, 0.68) * floor_sheen) / floor_alpha;
         Surface {
@@ -774,23 +923,7 @@ fn shade(
         glass.alpha = 0.0;
     }
 
-    let mut color = if floor.alpha < 1.0 && behind.alpha < 1.0 && foreground.alpha < 1.0 {
-        let shade = 0.55 + 0.45 / (1.0 + falloff);
-        let grid = style::coverage(grid - 0.0028, pixel) * (1.0 - pixel * 32.0).clamp(0.0, 1.0);
-        let distance = (house_bounds.min - point).max(point - house_bounds.max).max(Vec2::ZERO).length();
-        let fade = distance.smoothstep(0.0, 2.0);
-        let sky = weather::scene(
-            weather_time,
-            point - house_bounds.center(),
-            pixel,
-            weather::sky_phase(sun.direction.z),
-            outside_weather,
-            fade,
-        );
-        (vec3(0.012, 0.018, 0.026) + sky * 0.48) * shade + vec3(0.016, 0.021, 0.022) * grid * (1.0 - 0.55 * fade)
-    } else {
-        Vec3::ZERO
-    };
+    let mut color = Vec3::ZERO;
     // Select the gloss sample before compositing. Flat materials only need diffuse lighting.
     let front_weight = if foreground.finish.w > 0.0 { foreground.alpha } else { 0.0 };
     let behind_weight = if behind.finish.w > 0.0 { behind.alpha * (1.0 - foreground.alpha) } else { 0.0 };
@@ -824,8 +957,7 @@ fn shade(
             let (direct, specular) = shadows::evaluate(map, paths, blockers, sources, surface, view, sun);
             let height = surface.height / HEIGHT_SCALE + surface.normal.z * 0.004;
             let bounce = if surface.thin_cap || surface.normal.z == 0.0 {
-                // The cache stores upward-facing probes. Interpolate on thin caps
-                // and sample in front of vertical faces to keep contact shading smooth.
+                // Offset vertical faces into free space before sampling the probe cache.
                 let receiver = surface.receiver + surface.normal.truncate() * (illumination::TEXEL * 0.5);
                 light.sample_raw(map.uv(receiver))
             } else {
@@ -834,13 +966,13 @@ fn shade(
                     blockers,
                     blocker_bins,
                     blocker_indices,
+                    heights,
                     light,
                     surface.receiver.extend(height),
                 )
             };
             let indirect = bounce.truncate();
-            // Lift the low end of the indirect response so faint reflected
-            // light reads in shadow, with diminishing gain in bright rooms.
+            // Lift dim bounce light with less gain in bright areas.
             let fill = 1.0 + 3.8 / (1.0 + indirect.max_element() * 22.0);
             irradiance = direct + indirect * fill;
             surface.color *= 0.48 + 0.52 * bounce.w;
@@ -852,7 +984,25 @@ fn shade(
     }
     color += highlight * (1.0 - glass.alpha);
 
-    // A gentle shoulder keeps the wood and fabric colors intact under bright window light.
-    let mapped = color / (Vec3::ONE + color * 0.72);
-    mapped.max(Vec3::ZERO).sqrt()
+    // Store the surviving background weight alongside the linear, premultiplied plan.
+    let background = (1.0 - floor.alpha) * (1.0 - behind.alpha) * (1.0 - foreground.alpha) * (1.0 - glass.alpha);
+    color.extend(background)
+}
+
+fn background(map: Map, house_bounds: Rect, point: Vec2, pixel: f32, globals: Globals) -> Vec3 {
+    let falloff = ((map.uv(point) - 0.5) * vec2(1.3, 0.9)).length_squared();
+    let shade = 0.55 + 0.45 / (1.0 + falloff);
+    let grid = ((point + 0.5).fract_gl() - 0.5).abs().min_element();
+    let grid = style::coverage(grid - 0.0028, pixel) * (1.0 - pixel * 32.0).clamp(0.0, 1.0);
+    let distance = (house_bounds.min - point).max(point - house_bounds.max).max(Vec2::ZERO).length();
+    let fade = distance.smoothstep(0.0, 2.0);
+    let sky = weather::scene(
+        globals.weather_time,
+        point - house_bounds.center(),
+        pixel,
+        weather::sky_phase(globals.sun.direction.z),
+        globals.weather,
+        fade,
+    );
+    (vec3(0.012, 0.018, 0.026) + sky * 0.48) * shade + vec3(0.016, 0.021, 0.022) * grid * (1.0 - 0.55 * fade)
 }

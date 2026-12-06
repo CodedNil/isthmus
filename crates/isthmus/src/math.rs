@@ -5,9 +5,7 @@ pub trait MinMax: Sized {
     fn min_num(self, other: Self) -> Self;
     fn max_num(self, other: Self) -> Self;
 
-    /// Clamp with ordered finite bounds, without a host panic path in shaders.
-    /// Rust-GPU must inline any function that can abort; `f32::clamp` therefore
-    /// duplicates otherwise shared SDF dispatch even for constant valid bounds.
+    /// Clamps finite values without adding a panic path to shader code.
     #[inline]
     fn clamp_num(self, min: Self, max: Self) -> Self {
         self.max_num(min).min_num(max)

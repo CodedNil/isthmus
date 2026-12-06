@@ -17,8 +17,7 @@ impl Curve {
     }
 }
 
-/// The header of a glyph outline in the shared words, followed there by what it describes: its curves, or, when
-/// `field_size` is set, the samples of its distance field instead.
+/// Glyph record followed by its curves or distance samples.
 #[derive(Clone, Copy, ShaderData)]
 pub(super) struct Glyph {
     pub(super) min: Vec2,

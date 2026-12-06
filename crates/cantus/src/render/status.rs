@@ -362,8 +362,7 @@ impl StatusPanel {
                     let liquid =
                         Sample::new(inside.distance_at(point).max(liquid_y + wave - (point.y - 1.0)), 0.0).fill();
 
-                    // Two bubbles per 3px column, each with its own speed and phase so they trickle steadily.
-                    // Neighbouring columns are checked so none is cut at a column edge.
+                    // Overlapping columns keep rising bubbles whole.
                     let mut bubble = 0.0f32;
                     for neighbour in 0..3 {
                         for layer in 0..2 {
@@ -615,7 +614,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dragging_the_power_icon_down_shuts_down_and_up_reboots() {
+    fn power_gestures() {
         assert!(matches!(power_action(0.61), Some(platform::PowerAction::PowerOff)));
         assert!(matches!(power_action(1.0), Some(platform::PowerAction::PowerOff)));
         assert!(matches!(power_action(-0.61), Some(platform::PowerAction::Reboot)));

@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn searches_names_aliases_unicode_and_typos() {
+    fn catalog_search() {
         let mut editor = app("gimp", "GNU Image Editor");
         editor.search_terms = vec!["org.gimp.GIMP".into(), "photo".into()];
         let catalog = AppCatalog::new(vec![editor, app("steam", "Steam"), app("notes", "Écriture")]);

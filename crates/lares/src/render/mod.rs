@@ -1,6 +1,7 @@
 //! The perspective floor plan and its world-space 2D light field.
 pub use geometry::scene::Scene;
 use isthmus::prelude::*;
+use isthmus_2d::Text;
 pub use light::sun::{self, Sun, SunSettings};
 pub use perspective::Perspective;
 pub use plan::View;
@@ -18,11 +19,13 @@ pub(crate) mod light {
     pub mod sun;
 }
 
+pub(crate) mod airflow;
 mod cloth;
 mod dimmer;
 mod fixtures;
 mod forecast;
 mod granite;
+pub(crate) mod heater;
 mod illumination;
 mod perspective;
 mod plan;
@@ -43,11 +46,12 @@ pub const WINDOW_HEAD: f32 = 2.05;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderData)]
 pub(crate) struct LightDimmer {
-    pub fixture: Vec2,
     pub anchor: Vec2,
     pub handle: Vec2,
     pub track: Vec2,
-    pub marker_radius: f32,
+    pub rail_x: f32,
+    pub auto_left: f32,
+    pub auto: bool,
     pub radius: f32,
     pub emission: Vec3,
     pub phase: f32,
@@ -57,6 +61,10 @@ pub(crate) struct LightDimmer {
 }
 
 impl LightDimmer {
+    pub fn fan(self) -> bool {
+        self.auto_left > 0.0
+    }
+
     pub fn active(self) -> bool {
         self.radius > 0.0
     }
@@ -71,6 +79,11 @@ pub struct Globals {
     pub(crate) power_probe: f32,
     pub(crate) weather: WeatherCondition,
     pub(crate) weather_time: f32,
+    pub(crate) airflow: Vec3,
 }
 
 isthmus::program!(Globals);
+
+fn draw_text(frame: &mut Frame<'_>, text: Text<'_>, color: Vec4) {
+    frame.shader("plan text").with((text, color)).shape(|_| text).paint(|_, _| color);
+}

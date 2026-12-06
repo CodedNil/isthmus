@@ -11,6 +11,7 @@ use core::marker::PhantomData;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
 use std::{
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -24,6 +25,7 @@ pub struct Renderer<P: Program> {
     pub(super) gpu: Gpu,
     program: PhantomData<P>,
     accepts: fn(&PhysicalDeviceProperties) -> bool,
+    pipeline_cache: Option<PathBuf>,
     started: Instant,
     last_frame: f64,
     order: SmallVec<[SurfaceHandle; 4]>,
@@ -74,12 +76,30 @@ impl<P: Program> Renderer<P> {
         size: [u32; 2],
         accepts: fn(&PhysicalDeviceProperties) -> bool,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
+        Self::for_window(window, size, accepts, None)
+    }
+
+    /// Creates a renderer with an application-specific Vulkan pipeline cache.
+    pub fn new_with_pipeline_cache(
+        window: impl Window,
+        size: [u32; 2],
+        cache: PathBuf,
+    ) -> Result<(Self, SurfaceHandle), SetupError> {
+        Self::for_window(window, size, |_| true, Some(cache))
+    }
+
+    fn for_window(
+        window: impl Window,
+        size: [u32; 2],
+        accepts: fn(&PhysicalDeviceProperties) -> bool,
+        pipeline_cache: Option<PathBuf>,
+    ) -> Result<(Self, SurfaceHandle), SetupError> {
         let vulkan = Vulkan::new(Some(&window))?;
         let surface = vulkan.create_surface(window)?;
         let device = Device::new(Rc::clone(&surface.vulkan), Some(surface.raw), P::max_images(), accepts)?;
         let (format, native_format) = surface_format(&device, &surface, None)?;
-        let gpu = Gpu::new::<P>(device, format)?;
-        let mut renderer = Self::with_gpu(gpu, accepts);
+        let gpu = Gpu::new::<P>(device, format, pipeline_cache.as_deref())?;
+        let mut renderer = Self::with_gpu(gpu, accepts, pipeline_cache);
         let handle = renderer.surfaces.insert(SurfaceTarget::new(Target::Window(WindowTarget::new(
             surface,
             size,
@@ -88,12 +108,13 @@ impl<P: Program> Renderer<P> {
         Ok((renderer, handle))
     }
 
-    fn with_gpu(gpu: Gpu, accepts: fn(&PhysicalDeviceProperties) -> bool) -> Self {
+    fn with_gpu(gpu: Gpu, accepts: fn(&PhysicalDeviceProperties) -> bool, pipeline_cache: Option<PathBuf>) -> Self {
         Self {
             surfaces: SlotMap::with_key(),
             gpu,
             program: PhantomData,
             accepts,
+            pipeline_cache,
             started: Instant::now(),
             last_frame: 0.0,
             order: SmallVec::new(),
@@ -131,7 +152,7 @@ impl<P: Program> Renderer<P> {
             Target::Image(_) => None,
         });
         let device = Device::new(Rc::clone(&self.gpu.device.vulkan), surface, P::max_images(), self.accepts)?;
-        let mut gpu = Gpu::new::<P>(device, self.gpu.format)?;
+        let mut gpu = Gpu::new::<P>(device, self.gpu.format, self.pipeline_cache.as_deref())?;
         self.gpu.resident.borrow_mut().invalidate();
         gpu.resident = Rc::clone(&self.gpu.resident);
         let mut formats = SmallVec::<[_; 4]>::new();
@@ -156,7 +177,7 @@ impl<P: Program> Renderer<P> {
     /// Creates a renderer without a window for offscreen rendering and GPU tests.
     pub fn headless(format: TextureFormat) -> Result<Self, SetupError> {
         let device = Device::new(Vulkan::new(None)?, None, P::max_images(), |_| true)?;
-        Ok(Self::with_gpu(Gpu::new::<P>(device, format)?, |_| true))
+        Ok(Self::with_gpu(Gpu::new::<P>(device, format, None)?, |_| true, None))
     }
 
     /// Describes the selected Vulkan device.

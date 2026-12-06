@@ -34,9 +34,9 @@ impl Input {
 impl Wayland {
     pub(super) fn update_cursor(&mut self) {
         let (Some(serial), Some(cursor)) = (self.input.pointer_enter, &self.input.cursor) else { return };
-        let over_light =
-            self.input.touch_id.is_none() && self.runtime.as_ref().is_some_and(|runtime| runtime.app.hovering_light());
-        let shape = if over_light { Shape::Pointer } else { Shape::Default };
+        let over_control = self.input.touch_id.is_none()
+            && self.runtime.as_ref().is_some_and(|runtime| runtime.app.hovering_control());
+        let shape = if over_control { Shape::Pointer } else { Shape::Default };
         if self.input.cursor_shape != Some(shape) {
             cursor.set_shape(serial, shape);
             self.input.cursor_shape = Some(shape);
@@ -62,7 +62,7 @@ impl Wayland {
                 runtime.app.pointer_pressed();
             } else {
                 runtime.app.pointer_released();
-                runtime.send_light_commands();
+                runtime.send_commands();
             }
             self.request_redraw();
         }

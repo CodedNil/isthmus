@@ -83,9 +83,7 @@ macro_rules! tuples {
 }
 tuples!(U T S R Q P O N M L K J I H G F E D C B A);
 
-/// A shader draw being described: send it values, give it a [`shape`](Self::shape), then paint it.
-///
-/// The name keys the shader that the build extracted, and labels it on the GPU and in logs.
+/// Builds a named shader draw from its captured data, shape and paint.
 pub struct Shader<'draw, P: Program> {
     surface: &'draw mut SurfaceTarget,
     state: ShaderFrame<P>,
@@ -131,10 +129,7 @@ impl<'draw, P: Program> Shader<'draw, P> {
         self
     }
 
-    /// Sends values to the GPU: the variables the shape and paint closures use, as a tuple in any order.
-    ///
-    /// The build checks that this lists exactly the local variables the closures capture, and reads each one's
-    /// type from its `let` annotation, so the GPU knows it as well.
+    /// Captures the explicitly typed locals used by shape and paint.
     pub fn with(mut self, values: impl Upload<'draw>) -> Self {
         values.upload(&mut self.record);
         self
@@ -195,8 +190,7 @@ impl PaintOutput for Vec4 {}
 impl PaintOutput for (Vec4, f32) {}
 
 impl<P: Program> Shader<'_, P> {
-    /// Depth-tests the draw against earlier draws on the surface: its paint returns `(colour, depth)`, and only the
-    /// nearest depth so far is kept. Every draw on a surface that uses depth must use it. The build reads this too.
+    /// Depth-tests this draw, and requires depth testing on every draw in the pass.
     pub const fn depth(mut self) -> Self {
         self.depth = true;
         self
@@ -204,8 +198,7 @@ impl<P: Program> Shader<'_, P> {
 }
 
 impl<P: Program> Shader<'_, P> {
-    /// The nearest depth the draw can write, in [0, 1]. With [`Self::depth`], fragments behind what is already drawn
-    /// there are rejected before the shader runs, so it must never write a depth nearer than this.
+    /// Lower bound on written depth, used for early rejection.
     pub const fn near(mut self, depth: f32) -> Self {
         self.near = depth;
         self
