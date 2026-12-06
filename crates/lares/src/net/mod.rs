@@ -1,6 +1,6 @@
-//! Light commands and live updates between the Home Assistant bridge and the plan.
+//! Device commands and live updates between the Lares server and the plan.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, env};
+use std::{collections::BTreeMap, env, fs, io};
 
 #[cfg(feature = "client")]
 pub mod client;
@@ -19,7 +19,6 @@ pub(crate) const POWER_BUCKETS: usize = 144;
 pub struct Light {
     pub name: Option<String>,
     pub level: Option<f32>,
-    #[serde(default)]
     pub awaiting_brightness: bool,
     pub kelvin: Option<u16>,
     pub rgb: Option<[u8; 3]>,
@@ -31,17 +30,12 @@ pub struct Snapshot {
     pub connected: bool,
     pub lights: BTreeMap<String, Light>,
     pub aliases: BTreeMap<String, String>,
-    #[serde(default)]
     pub energy: EnergyReadings,
-    #[serde(default)]
     pub heater: Heater,
-    #[serde(default)]
     pub bin_days: BinDays,
-    #[serde(default)]
     pub purifiers: [Option<f32>; 2],
-    #[serde(default)]
     pub purifier_auto: [bool; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub power_history: Option<Vec<Option<f32>>>,
 }
 
@@ -117,11 +111,8 @@ impl Snapshot {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Packet {
-    Lights(Snapshot),
-    Presence {
-        tracks: Vec<tracks::Track>,
-    },
-    #[serde(rename = "light_command")]
+    Snapshot(Snapshot),
+    Presence { tracks: Vec<tracks::Track> },
     LevelCommand(LevelCommand),
     StopHeater,
 }
@@ -137,10 +128,37 @@ pub(crate) struct LevelCommand {
 pub(crate) enum LevelAction {
     Toggle,
     Auto,
-    #[serde(rename = "brightness")]
     Set(f32),
 }
 
+const LOCAL_ADDRESS: &str = "127.0.0.1:8765";
+
 pub fn server_address() -> String {
-    env::var("LARES_SERVER_ADDR").unwrap_or_else(|_| "127.0.0.1:8765".to_owned())
+    env::var("LARES_SERVER_ADDR").unwrap_or_else(|_| LOCAL_ADDRESS.to_owned())
+}
+
+#[cfg(feature = "server")]
+pub fn listen_address() -> String {
+    env::var("LARES_LISTEN_ADDR").unwrap_or_else(|_| LOCAL_ADDRESS.to_owned())
+}
+
+fn secret(name: &str) -> io::Result<Option<String>> {
+    if let Some(path) = env::var_os(format!("{name}_FILE")) {
+        let value = fs::read_to_string(path)?;
+        let value = value.trim();
+        return if value.is_empty() {
+            Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}_FILE is empty")))
+        } else {
+            Ok(Some(value.to_owned()))
+        };
+    }
+    Ok(env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
+fn access_token() -> io::Result<Option<String>> {
+    let token = secret("LARES_ACCESS_TOKEN")?;
+    if token.as_ref().is_some_and(|value| value.len() > 1024 || !value.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(websocket::invalid("invalid Lares access token"));
+    }
+    Ok(token)
 }

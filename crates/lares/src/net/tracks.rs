@@ -1,7 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Track {
+    pub id: u32,
+    pub position: [f32; 2],
+    pub height: Option<[f32; 2]>,
+}
+
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RadarTrack {
     pub id: u32,
     pub x: f32,
     pub y: f32,
@@ -9,13 +17,16 @@ pub struct Track {
     pub z: f32,
     pub minz: Option<f32>,
     pub maxz: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<[f32; 2]>,
 }
 
-impl Track {
-    pub fn plan_position(&self) -> [f32; 2] {
-        self.plan.unwrap_or_else(|| room_position(self.x, self.y))
+#[cfg(any(feature = "server", test))]
+impl RadarTrack {
+    fn in_range(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.z.is_finite()
+            && self.x.abs() <= 20.0
+            && (0.0..=20.0).contains(&self.y)
     }
 
     /// The sensor's reported height range in metres.
@@ -40,7 +51,7 @@ fn remap(point: [f32; 2], from: [[f32; 2]; 3], to: [[f32; 2]; 3]) -> [f32; 2] {
 const KITCHEN_SAMPLES: [[f32; 2]; 3] = [[1.49, 5.19], [-1.55, 1.03], [-1.49, 4.85]];
 const KITCHEN_PLAN: [[f32; 2]; 3] = [[-0.52, 1.98], [-4.2, -1.35], [-0.35, -0.35]];
 
-/// Map the original radar coordinate system to the centred plan, in metres.
+/// Map kitchen radar coordinates to the centred plan in metres.
 pub fn room_position(x: f32, y: f32) -> [f32; 2] {
     remap([x, y], KITCHEN_SAMPLES, KITCHEN_PLAN)
 }
@@ -99,23 +110,19 @@ impl Sensor {
 }
 
 #[cfg(any(feature = "server", test))]
-pub fn fuse(frames: [&[Track]; 3]) -> Vec<Track> {
+pub fn fuse(frames: [&[RadarTrack]; 3]) -> Vec<Track> {
     let mut tracks = Vec::new();
     for ((sensor, source), ids) in Sensor::ALL.into_iter().zip(frames).zip([0, 1 << 31, 1 << 30]) {
         let incoming = source
             .iter()
-            .cloned()
-            .map(|mut track| {
-                track.plan = Some(sensor.to_plan(track.x, track.y));
-                track.id = (track.id & 0x3fff_ffff) | ids;
-                track
+            .filter(|track| track.in_range())
+            .map(|track| Track {
+                position: sensor.to_plan(track.x, track.y),
+                id: (track.id & 0x3fff_ffff) | ids,
+                height: track.height_bounds(),
             })
             .collect::<Vec<_>>();
         merge(&mut tracks, incoming);
-    }
-    // Keep x and y in the original radar coordinate system for older clients.
-    for track in &mut tracks {
-        [track.x, track.y] = remap(track.plan_position(), KITCHEN_PLAN, KITCHEN_SAMPLES);
     }
     tracks
 }
@@ -124,9 +131,9 @@ pub fn fuse(frames: [&[Track]; 3]) -> Vec<Track> {
 fn merge(tracks: &mut Vec<Track>, incoming: Vec<Track>) {
     let mut pairs = Vec::new();
     for (i, a) in tracks.iter().enumerate() {
-        let [ax, ay] = a.plan_position();
+        let [ax, ay] = a.position;
         for (j, b) in incoming.iter().enumerate() {
-            let [bx, by] = b.plan_position();
+            let [bx, by] = b.position;
             let distance = (ax - bx).powi(2) + (ay - by).powi(2);
             if distance <= 0.75 * 0.75 {
                 pairs.push((distance, i, j));
@@ -143,14 +150,11 @@ fn merge(tracks: &mut Vec<Track>, incoming: Vec<Track>) {
         matched_first[i] = true;
         matched_incoming[j] = true;
         let track = &mut tracks[i];
-        let a = track.plan_position();
-        let b = incoming[j].plan_position();
-        track.plan = Some([a[0].midpoint(b[0]), a[1].midpoint(b[1])]);
-        let primary = track.height_bounds();
-        if let Some([min, max]) = incoming[j].height_bounds() {
-            let [min, max] = primary.map_or([min, max], |[low, high]| [low.min(min), high.max(max)]);
-            track.minz = Some(min);
-            track.maxz = Some(max);
+        let a = track.position;
+        let b = incoming[j].position;
+        track.position = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
+        if let Some([min, max]) = incoming[j].height {
+            track.height = Some(track.height.map_or([min, max], |[low, high]| [low.min(min), high.max(max)]));
         }
     }
     for (track, matched) in incoming.into_iter().zip(matched_incoming) {

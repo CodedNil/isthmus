@@ -1,12 +1,12 @@
-//! Home Assistant owns device state. Publish light snapshots and relay commands to local clients.
+//! Publish Home Assistant snapshots and relay client commands.
 use super::{
-    LevelAction, LevelCommand, Light, POWER_BUCKETS, Packet, Purifier, Snapshot, radar,
+    LevelAction, LevelCommand, Light, POWER_BUCKETS, Packet, Purifier, Snapshot, access_token, radar, secret,
     tracks::Track,
     websocket::{Message, Socket, Writer, invalid},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, fs, io, mem, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, env, fs, io, mem, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
@@ -29,7 +29,7 @@ struct Config {
 }
 
 impl Config {
-    fn load() -> Option<Self> {
+    fn load() -> io::Result<Option<Self>> {
         let path = env::var_os("LARES_ENV_FILE").map_or_else(
             || {
                 if PathBuf::from("crates/lares/.env").is_file() {
@@ -53,30 +53,33 @@ impl Config {
                 })
                 .filter(|value| !value.is_empty())
         };
-        Some(Self {
+        let Some(token) = secret("HA_ACCESS_TOKEN")?.or_else(|| value("HA_ACCESS_TOKEN")) else { return Ok(None) };
+        Ok(Some(Self {
             url: value("HA_WS_URL").unwrap_or_else(|| HA_URL.to_owned()),
-            token: value("HA_ACCESS_TOKEN")?,
+            token,
             aliases: value("LARES_LIGHT_MAP").map_or_else(BTreeMap::new, |raw| {
                 serde_json::from_str(&raw).unwrap_or_else(|_| {
                     warn!("LARES_LIGHT_MAP must be a JSON object mapping Lares groups to Home Assistant light IDs");
                     BTreeMap::new()
                 })
             }),
-        })
+        }))
     }
 }
 
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
-        return Err(invalid("the Lares light server must bind to a loopback address"));
+    let token = access_token()?.map(Arc::from);
+    if !listener.local_addr()?.ip().is_loopback() && token.is_none() {
+        return Err(invalid("a non-loopback Lares listener requires LARES_ACCESS_TOKEN or LARES_ACCESS_TOKEN_FILE"));
     }
-    serve_with(listener, Config::load(), radar::subscribe()).await
+    serve_with(listener, Config::load()?, radar::subscribe(), token).await
 }
 
 async fn serve_with(
     listener: TcpListener,
     config: Option<Config>,
     radar: watch::Receiver<Vec<Track>>,
+    token: Option<Arc<str>>,
 ) -> io::Result<()> {
     let (latest, subscription) = watch::channel(Snapshot::default());
     let (commands, incoming) = mpsc::channel(32);
@@ -90,8 +93,9 @@ async fn serve_with(
         let state = subscription.clone();
         let tracks = radar.clone();
         let commands = commands.clone();
+        let token = token.clone();
         tokio::spawn(async move {
-            if let Err(error) = publish(stream, state, tracks, commands).await {
+            if let Err(error) = publish(stream, state, tracks, commands, token.as_deref()).await {
                 debug!(%error, "Lares subscriber disconnected");
             }
         });
@@ -103,12 +107,13 @@ async fn publish(
     mut state: watch::Receiver<Snapshot>,
     mut tracks: watch::Receiver<Vec<Track>>,
     commands: mpsc::Sender<Packet>,
+    token: Option<&str>,
 ) -> io::Result<()> {
-    let io = timeout(TIMEOUT, Socket::accept(stream)).await??;
+    let io = timeout(TIMEOUT, Socket::accept_at(stream, "/", token)).await??;
     let Socket { mut reader, mut writer } = io;
     let first = state.borrow_and_update().clone();
     let current = tracks.borrow_and_update().clone();
-    write_packet(&mut writer, &Packet::Lights(first)).await?;
+    write_packet(&mut writer, &Packet::Snapshot(first)).await?;
     write_packet(&mut writer, &Packet::Presence { tracks: current }).await?;
     loop {
         // Keep partially read frames alive while the server pushes state.
@@ -121,7 +126,7 @@ async fn publish(
                         return Ok(());
                     }
                     let snapshot = state.borrow_and_update().clone();
-                    write_packet(&mut writer, &Packet::Lights(snapshot)).await?;
+                    write_packet(&mut writer, &Packet::Snapshot(snapshot)).await?;
                 }
                 update = tracks.changed() => {
                     if update.is_err() {
@@ -259,7 +264,7 @@ async fn follow(
                             *restore_at = Some(Instant::now() + HEATER_CYCLE);
                             Some(heater_command(id, "turn_off"))
                         }
-                        _ => None,
+                        Packet::Snapshot(_) | Packet::Presence { .. } | Packet::StopHeater => None,
                     };
                     if let Some(command) = command {
                         timeout(TIMEOUT, writer.frame(1, &serde_json::to_vec(&command)?)).await??;
@@ -528,7 +533,7 @@ mod tests {
 
     async fn snapshot(client: &mut Socket, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
         loop {
-            if let Packet::Lights(state) = serde_json::from_str(&client.text().await.unwrap()).unwrap()
+            if let Packet::Snapshot(state) = serde_json::from_str(&client.text().await.unwrap()).unwrap()
                 && state.connected
                 && ready(&state)
             {
@@ -558,7 +563,7 @@ mod tests {
             let (received_stale, stale_seen) = oneshot::channel();
             let home_assistant = tokio::spawn(async move {
                 let (stream, _) = upstream.accept().await.unwrap();
-                let mut peer = Socket::accept_at(stream, "/api/websocket").await.unwrap();
+                let mut peer = Socket::accept_at(stream, "/api/websocket", None).await.unwrap();
                 send(&mut peer, json!({"type": "auth_required"})).await.unwrap();
                 assert_eq!(receive(&mut peer).await.unwrap()["access_token"], "test-token");
                 send(&mut peer, json!({"type": "auth_ok"})).await.unwrap();
@@ -671,7 +676,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let bridge_address = listener.local_addr().unwrap();
             let (_sender, tracks) =
-                watch::channel(vec![Track { id: 7, x: 1.0, y: 3.0, maxz: Some(1.75), ..Track::default() }]);
+                watch::channel(vec![Track { id: 7, position: [1.0, 3.0], height: Some([0.0, 1.75]) }]);
             let bridge = tokio::spawn(serve_with(
                 listener,
                 Some(Config {
@@ -680,9 +685,17 @@ mod tests {
                     aliases: BTreeMap::from([("light.local_kitchen".into(), "light.kitchen".into())]),
                 }),
                 tracks,
+                Some(Arc::from("test-lares-token")),
             ));
-            let mut client = Socket::connect(&bridge_address.to_string(), "/lights").await.unwrap();
-            let Packet::Lights(initial) = serde_json::from_str(&client.text().await.unwrap()).unwrap() else {
+            let authority = bridge_address.to_string();
+            for token in [None, Some("wrong-token")] {
+                assert!(matches!(
+                    Socket::connect_at(&authority, "/", token).await,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+                ));
+            }
+            let mut client = Socket::connect_at(&authority, "/", Some("test-lares-token")).await.unwrap();
+            let Packet::Snapshot(initial) = serde_json::from_str(&client.text().await.unwrap()).unwrap() else {
                 panic!("expected snapshot");
             };
             let Packet::Presence { tracks } = serde_json::from_str::<Packet>(&client.text().await.unwrap()).unwrap()
@@ -690,7 +703,7 @@ mod tests {
                 panic!("expected presence");
             };
             assert_eq!(tracks[0].id, 7);
-            assert_eq!(tracks[0].maxz.map(f32::to_bits), Some(1.75f32.to_bits()));
+            assert_eq!(tracks[0].height.unwrap().map(f32::to_bits), [0.0f32, 1.75].map(f32::to_bits));
             let initial = if initial.power_history.is_some() {
                 initial
             } else {

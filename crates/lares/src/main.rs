@@ -1,21 +1,18 @@
-use std::{error::Error, process::ExitCode};
+#[cfg(feature = "client")]
+use lares::{app::run_with_background, net::client::list_lights};
+use std::{env, error::Error, io, process::ExitCode};
 #[cfg(any(feature = "client", feature = "server"))]
 use tokio::runtime::Builder;
 use tracing::error;
 #[cfg(feature = "server")]
 use {
-    lares::net::{server::serve, server_address},
+    lares::net::{listen_address, server::serve},
     tokio::net::TcpListener,
-};
-#[cfg(feature = "client")]
-use {
-    lares::{app::run_with_background, net::client::list_lights},
-    std::env::args,
 };
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt().with_target(false).with_max_level(tracing::Level::WARN).init();
-    match run() {
+    tracing_subscriber::fmt().with_target(false).with_writer(io::stderr).with_max_level(tracing::Level::WARN).init();
+    match run(env::args().nth(1).as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!(%error, "Lares stopped");
@@ -25,20 +22,28 @@ fn main() -> ExitCode {
 }
 
 #[cfg(any(feature = "client", feature = "server"))]
-fn run() -> Result<(), Box<dyn Error>> {
+fn run(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
+    if mode == Some("--server") && !cfg!(feature = "server") {
+        return Err("Enable the Lares server feature to use --server".into());
+    }
+    if mode == Some("--client") && !cfg!(feature = "client") {
+        return Err("Enable the Lares client feature to use --client".into());
+    }
     let runtime = Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     #[cfg(feature = "server")]
-    let listener = runtime.block_on(TcpListener::bind(server_address()))?;
-    #[cfg(all(feature = "server", feature = "client"))]
-    let _server = runtime.spawn(async move {
-        if let Err(error) = serve(listener).await {
-            error!(%error, "Lares light server stopped");
+    if mode != Some("--client") {
+        let listener = runtime.block_on(TcpListener::bind(listen_address()))?;
+        if mode == Some("--server") || !cfg!(feature = "client") {
+            return Ok(runtime.block_on(serve(listener))?);
         }
-    });
-    #[cfg(all(feature = "server", not(feature = "client")))]
-    runtime.block_on(serve(listener))?;
+        runtime.spawn(async move {
+            if let Err(error) = serve(listener).await {
+                error!(%error, "Lares server stopped");
+            }
+        });
+    }
     #[cfg(feature = "client")]
-    if args().nth(1).as_deref() == Some("--list-lights") {
+    if mode == Some("--list-lights") {
         runtime.block_on(list_lights())?;
     } else {
         run_with_background(runtime.handle())?;
@@ -47,6 +52,6 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(not(any(feature = "client", feature = "server")))]
-fn run() -> Result<(), Box<dyn Error>> {
+fn run(_: Option<&str>) -> Result<(), Box<dyn Error>> {
     Err("Enable the Lares client or server feature".into())
 }

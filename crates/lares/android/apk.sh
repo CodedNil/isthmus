@@ -16,7 +16,7 @@ for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     export "CARGO_TARGET_${variable}_LINKER=$tools/${target}30-clang"
     export "CC_${target//-/_}=$tools/${target}30-clang"
     export "AR_${target//-/_}=$tools/llvm-ar"
-    cargo build --release -p lares --lib --target "$target"
+    cargo build --release -p lares --lib --no-default-features --features client --target "$target"
     mkdir -p "$staging/lib/$abi"
     cp "target/$target/release/liblares.so" "$staging/lib/$abi/"
 done

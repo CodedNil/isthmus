@@ -1,6 +1,6 @@
 //! The local Shelly live tracking stream.
 use super::{
-    tracks::{Sensor, Track, fuse},
+    tracks::{RadarTrack, Sensor, Track, fuse},
     websocket::{Message, Socket},
 };
 use serde::Deserialize as _;
@@ -14,7 +14,7 @@ use tokio::{
 const STALE: Duration = Duration::from_secs(5);
 const LIVE_TRACK: &[u8] = br#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
 
-async fn run(authority: &'static str, latest: watch::Sender<Vec<Track>>) {
+async fn run(authority: &'static str, latest: watch::Sender<Vec<RadarTrack>>) {
     while !latest.is_closed() {
         tokio::select! {
             () = latest.closed() => break,
@@ -24,7 +24,7 @@ async fn run(authority: &'static str, latest: watch::Sender<Vec<Track>>) {
     }
 }
 
-async fn stream(authority: &str, latest: &watch::Sender<Vec<Track>>) {
+async fn stream(authority: &str, latest: &watch::Sender<Vec<RadarTrack>>) {
     let Ok(Ok(Socket { mut reader, mut writer })) =
         timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await
     else {
@@ -74,7 +74,7 @@ async fn stream(authority: &str, latest: &watch::Sender<Vec<Track>>) {
     }
 }
 
-fn parse_tracks(text: &str) -> Option<Vec<Track>> {
+fn parse_tracks(text: &str) -> Option<Vec<RadarTrack>> {
     let value: Value = serde_json::from_str(text).ok()?;
     if value.get("method")?.as_str()? != "NotifyEvent" {
         return None;
@@ -86,23 +86,10 @@ fn parse_tracks(text: &str) -> Option<Vec<Track>> {
         return Some(Vec::new());
     }
     let objects = event.get("object")?.as_array()?;
-    Some(
-        objects
-            .iter()
-            .take(10)
-            .filter_map(|value| Track::deserialize(value).ok())
-            .filter(|track| {
-                track.x.is_finite()
-                    && track.y.is_finite()
-                    && track.z.is_finite()
-                    && track.x.abs() <= 20.0
-                    && (0.0..=20.0).contains(&track.y)
-            })
-            .collect(),
-    )
+    Some(objects.iter().take(10).filter_map(|value| RadarTrack::deserialize(value).ok()).collect())
 }
 
-fn receiver(url: &'static str) -> watch::Receiver<Vec<Track>> {
+fn receiver(url: &'static str) -> watch::Receiver<Vec<RadarTrack>> {
     let (latest, updates) = watch::channel(Vec::new());
     tokio::spawn(run(url, latest));
     updates

@@ -34,7 +34,12 @@ rec {
         "-Clinker-features=-lld"
         "-Clink-arg=-B${pkgs.wild}/bin"
       ];
-      cantus = pkgs.callPackage ./crates/cantus/package.nix { inherit rust wildLinkerFlags; };
+      inherit (import ./packages.nix { inherit pkgs rust wildLinkerFlags; })
+        cantus
+        lares
+        lares-desktop
+        lares-server
+        ;
       # Lares for Android: the same nightly with the Android standard library, and an SDK with the NDK.
       androidRust = rust.override {
         targets = [
@@ -63,20 +68,33 @@ rec {
     in
     {
       packages.${system} = {
-        inherit cantus;
+        inherit
+          cantus
+          lares
+          lares-desktop
+          lares-server
+          ;
         default = cantus;
       };
 
       devShells.${system} = {
         default = pkgs.mkShell {
           name = "isthmus";
-          inputsFrom = [ cantus ];
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = builtins.concatStringsSep " " wildLinkerFlags;
+          AWS_LC_SYS_USE_SYSTEM = "1";
+          buildInputs = with pkgs; [
+            aws-lc
+            libxkbcommon
+            wayland
+          ];
           packages = with pkgs; [
             rust
+            crate2nix
             just
             nixfmt
+            pkg-config
             pipewire
+            spirv-tools
             wireplumber
           ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
@@ -85,11 +103,12 @@ rec {
         # `nix develop .#android`, then `just apk`.
         android = pkgs.mkShell {
           name = "isthmus-android";
-          inputsFrom = [ cantus ];
           packages = [
             androidRust
             pkgs.just
             pkgs.jdk17_headless
+            pkgs.pkg-config
+            pkgs.spirv-tools
             pkgs.zip
           ];
           ANDROID_HOME = "${android.androidsdk}/libexec/android-sdk";
@@ -103,6 +122,7 @@ rec {
       nixosModules = rec {
         default = cantus;
         cantus = import ./crates/cantus/nixos.nix { inherit self; };
+        lares = import ./crates/lares/nixos.nix { inherit self; };
       };
     };
 }

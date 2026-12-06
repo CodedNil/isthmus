@@ -3,11 +3,19 @@ use std::{
     fs::File,
     io::{self, Read},
 };
+#[cfg(feature = "server")]
+use subtle::ConstantTimeEq as _;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
+    net::TcpStream,
+};
+#[cfg(feature = "client")]
+use {
+    std::sync::{Arc, LazyLock},
+    tokio::io::split,
+    tokio_rustls::{
+        TlsConnector,
+        rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
     },
 };
 
@@ -25,13 +33,13 @@ pub(super) struct Socket {
 }
 
 pub(super) struct Reader {
-    stream: BufReader<OwnedReadHalf>,
+    stream: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
     expect_mask: bool,
     partial: Option<Vec<u8>>,
 }
 
 pub(super) struct Writer {
-    stream: OwnedWriteHalf,
+    stream: Box<dyn AsyncWrite + Send + Unpin>,
     entropy: Option<File>,
 }
 
@@ -46,54 +54,101 @@ impl Socket {
     fn split(stream: TcpStream, client: bool) -> io::Result<Self> {
         stream.set_nodelay(true)?;
         let (read, write) = stream.into_split();
+        Self::from_halves(read, write, client)
+    }
+
+    fn from_halves(
+        read: impl AsyncRead + Send + Unpin + 'static,
+        write: impl AsyncWrite + Send + Unpin + 'static,
+        client: bool,
+    ) -> io::Result<Self> {
         let entropy = client.then(|| File::open("/dev/urandom")).transpose()?;
         Ok(Self {
-            reader: Reader { stream: BufReader::new(read), expect_mask: !client, partial: None },
-            writer: Writer { stream: write, entropy },
+            reader: Reader { stream: BufReader::new(Box::new(read)), expect_mask: !client, partial: None },
+            writer: Writer { stream: Box::new(write), entropy },
         })
     }
 
+    #[cfg(feature = "server")]
     pub async fn connect(authority: &str, path: &str) -> io::Result<Self> {
+        Self::connect_at(authority, path, None).await
+    }
+
+    pub async fn connect_at(authority: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
+        Self::split(TcpStream::connect(authority).await?, true)?.upgrade(authority, path, token).await
+    }
+
+    #[cfg(feature = "client")]
+    pub async fn connect_tls(authority: &str, host: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
+        static TLS: LazyLock<TlsConnector> = LazyLock::new(|| {
+            let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+        });
+        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let stream = TcpStream::connect(authority).await?;
+        stream.set_nodelay(true)?;
+        let (read, write) = split(TLS.connect(name, stream).await?);
+        Self::from_halves(read, write, true)?.upgrade(authority, path, token).await
+    }
+
+    async fn upgrade(mut self, authority: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
         if !path.starts_with('/') || !authority.bytes().chain(path.bytes()).all(|b| b.is_ascii_graphic()) {
             return Err(invalid("invalid WebSocket address"));
         }
-        let mut socket = Self::split(TcpStream::connect(authority).await?, true)?;
         let mut nonce = [0; 16];
-        socket.writer.entropy.as_mut().expect("client entropy").read_exact(&mut nonce)?;
+        self.writer.entropy.as_mut().expect("client entropy").read_exact(&mut nonce)?;
         let key = base64(&nonce);
+        let authorization = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{authorization}\r\n"
         );
-        socket.writer.stream.write_all(request.as_bytes()).await?;
-        let response = socket.reader.header().await?;
+        self.writer.stream.write_all(request.as_bytes()).await?;
+        self.writer.stream.flush().await?;
+        let response = self.reader.header().await?;
         let mut lines = response.lines();
-        let status = lines.next().unwrap_or_default().split_whitespace().nth(1);
-        if status != Some("101")
-            || !upgrade(&response)
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|status| status.parse::<u16>().ok())
+            .ok_or_else(|| invalid("invalid WebSocket upgrade response status"))?;
+        if status == 401 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Lares rejected the access token"));
+        }
+        if status != 101 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WebSocket upgrade rejected (HTTP {status})"),
+            ));
+        }
+        if !upgrade(&response)
             || header(&response, "Sec-WebSocket-Accept") != Some(accept(&key).as_str())
             || header(&response, "Sec-WebSocket-Extensions").is_some()
             || header(&response, "Sec-WebSocket-Protocol").is_some()
         {
             return Err(invalid("WebSocket upgrade rejected"));
         }
-        Ok(socket)
+        Ok(self)
     }
 
     #[cfg(feature = "server")]
-    pub async fn accept(stream: TcpStream) -> io::Result<Self> {
-        Self::accept_at(stream, "/lights").await
-    }
-
-    #[cfg(feature = "server")]
-    pub async fn accept_at(stream: TcpStream, path: &str) -> io::Result<Self> {
+    pub async fn accept_at(stream: TcpStream, path: &str, token: Option<&str>) -> io::Result<Self> {
         let mut socket = Self::split(stream, false)?;
         let request = socket.reader.header().await?;
-        if request.lines().next() != Some(format!("GET {path} HTTP/1.1").as_str())
+        let request_path = request.lines().next().and_then(|line| line.strip_prefix("GET ")?.strip_suffix(" HTTP/1.1"));
+        if request_path != Some(path)
             || !upgrade(&request)
             || header(&request, "Sec-WebSocket-Version") != Some("13")
             || header(&request, "Origin").is_some()
         {
             return Err(invalid("invalid Lares WebSocket upgrade"));
+        }
+        if let Some(token) = token {
+            let provided = header(&request, "Authorization").and_then(|value| value.strip_prefix("Bearer "));
+            if !provided.is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes()))) {
+                socket.writer.stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await?;
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
         }
         let key = header(&request, "Sec-WebSocket-Key").ok_or_else(|| invalid("missing WebSocket nonce"))?;
         let nonce = key.strip_suffix("==").ok_or_else(|| invalid("invalid WebSocket nonce"))?;
@@ -222,7 +277,8 @@ impl Writer {
         } else {
             bytes.extend(payload);
         }
-        self.stream.write_all(&bytes).await
+        self.stream.write_all(&bytes).await?;
+        self.stream.flush().await
     }
 }
 

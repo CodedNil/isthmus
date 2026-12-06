@@ -6,11 +6,24 @@ version = "0.1.0"
 
 [features]
 default = ["server", "client"]
-server = ["dep:jiff"]
+server = ["dep:jiff", "dep:subtle"]
 client = [
-    "dep:isthmus", "dep:isthmus_2d", "dep:isthmus_build", "dep:bitflags", "dep:reqwest", "dep:jiff",
-    "dep:calloop", "dep:calloop-wayland-source", "dep:wayland-client", "dep:wayland-protocols",
-    "dep:android-activity", "dep:ndk", "dep:ndk-sys", "dep:raw-window-handle",
+    "dep:isthmus",
+    "dep:isthmus_2d",
+    "dep:isthmus_build",
+    "dep:bitflags",
+    "dep:reqwest",
+    "dep:jiff",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+    "dep:calloop",
+    "dep:calloop-wayland-source",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:android-activity",
+    "dep:ndk",
+    "dep:ndk-sys",
+    "dep:raw-window-handle",
 ]
 
 [lib]
@@ -24,11 +37,22 @@ isthmus_2d = { workspace = true, optional = true }
 bitflags = { version = "2.13.2", optional = true }
 
 tokio = { workspace = true, features = ["io-util"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "rustls",
+], optional = true }
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+    "aws_lc_rs",
+    "tls12",
+], optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 
 serde.workspace = true
 serde_json.workspace = true
-jiff = { version = "1.1.0", default-features = false, features = ["std"], optional = true }
+subtle = { version = "2.6.1", default-features = false, optional = true }
+jiff = { version = "1.1.0", default-features = false, features = [
+    "std",
+], optional = true }
 
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -38,10 +62,14 @@ calloop = { workspace = true, optional = true }
 calloop-wayland-source = { workspace = true, optional = true }
 isthmus = { workspace = true, features = ["wayland"], optional = true }
 wayland-client = { workspace = true, optional = true }
-wayland-protocols = { workspace = true, features = ["unstable"], optional = true }
+wayland-protocols = { workspace = true, features = [
+    "unstable",
+], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android-activity = { version = "0.6", features = ["native-activity"], optional = true }
+android-activity = { version = "0.6", features = [
+    "native-activity",
+], optional = true }
 ndk = { version = "0.9", features = ["rwh_06"], optional = true }
 ndk-sys = { version = "0.6", optional = true }
 raw-window-handle = { version = "0.6", optional = true }

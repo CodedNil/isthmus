@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
 };
 use strum_macros::IntoStaticStr;
-use tokio::net;
+use tokio::{net, task::spawn_blocking};
 use tracing::warn;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant, proxy::CacheProperties};
 
@@ -50,27 +50,58 @@ pub fn spawn(command: &[String]) {
     let Some((program, args)) = command.split_first() else {
         return;
     };
-    if let Err(error) = Command::new("systemd-run")
-        .args(["--user", "--collect", "--quiet", "--property=ExitType=cgroup", "--"])
-        .arg(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        warn!(%error, program, "Failed to launch application");
-    }
+    let (program, args) = (program.clone(), args.to_vec());
+    tokio::spawn(async move {
+        let mut launcher = transient(&program);
+        launcher.args(args);
+        if let Err(error) = startup(launcher).await {
+            warn!(%error, program, "Failed to launch application");
+        }
+    });
 }
 
 pub fn open_url(url: &str) {
-    if let Err(error) = try_open_url(url) {
-        warn!(%error, %url, "Failed to open URL");
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = try_open_url(&url).await {
+            warn!(%error, %url, "Failed to open URL");
+        }
+    });
+}
+
+pub async fn try_open_url(url: &str) -> io::Result<()> {
+    let mut launcher = transient("xdg-open");
+    launcher.arg(url);
+    match startup(launcher).await {
+        Ok(()) => Ok(()),
+        Err(service_error) => Command::new("xdg-open").arg(url).spawn().map(drop).map_err(|error| {
+            io::Error::new(error.kind(), format!("{service_error}. xdg-open fallback failed: {error}"))
+        }),
     }
 }
 
-pub fn try_open_url(url: &str) -> io::Result<()> {
-    Command::new("xdg-open").arg(url).spawn().map(|_| ())
+fn transient(program: &str) -> Command {
+    let mut launcher = Command::new("systemd-run");
+    launcher.args([
+        "--user",
+        "--collect",
+        "--quiet",
+        "--property=Type=exec",
+        "--property=ExitType=cgroup",
+        "--setenv=PATH",
+        "--",
+    ]);
+    launcher.arg(program).stdin(Stdio::null());
+    launcher
+}
+
+async fn startup(mut launcher: Command) -> io::Result<()> {
+    let output = spawn_blocking(move || launcher.output()).await??;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(format!("systemd-run failed ({}) {}", output.status, stderr.trim())))
 }
 
 pub fn start_launcher_listener(updater: &AppUpdater) {

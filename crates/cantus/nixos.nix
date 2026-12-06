@@ -49,6 +49,7 @@ in
       wantedBy = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       after = [ "graphical-session-pre.target" ];
+      enableDefaultPath = false;
       restartTriggers = lib.optional (cfg.settings != null) settingsFile;
 
       serviceConfig = {

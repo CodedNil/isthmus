@@ -75,7 +75,7 @@ async fn browser_login(http: &Client) -> MusicResult<(Credentials, Token)> {
     ]);
 
     let listener = TcpListener::bind("127.0.0.1:8898").await?;
-    platform::try_open_url(url.as_str())?;
+    platform::try_open_url(url.as_str()).await?;
     info!("Waiting for Spotify sign-in in your browser. Playback and playlists will appear after authorization.");
     loop {
         let (socket, _) = listener.accept().await?;

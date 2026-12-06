@@ -64,11 +64,11 @@ impl Presence {
             detection.visible = false;
         }
         for track in tracks.iter().take(20) {
-            let point = Vec2::from_array(track.plan_position());
+            let point = Vec2::from_array(track.position);
             if !point.is_finite() || point.abs().max_element() > 25.0 {
                 continue;
             }
-            let height = track.height_bounds().map(Vec2::from_array);
+            let height = track.height.map(Vec2::from_array);
             if let Some(detection) = self.detections.iter_mut().find(|d| d.id == track.id) {
                 // A new glide starts from wherever the last one got to, so motion never jumps.
                 if detection.point.distance(point) > 2.0 {
@@ -168,7 +168,7 @@ impl Presence {
 mod tests {
     use crate::{
         home,
-        net::tracks,
+        net::tracks::{self, RadarTrack},
         presence::*,
         render::{Scene, SunSettings},
     };
@@ -192,13 +192,15 @@ mod tests {
 
     #[test]
     fn radar_fusion() {
-        let first = [Track { id: 1, x: -1.62, y: 1.07, minz: Some(0.7), maxz: Some(1.5), ..Track::default() }];
-        let lounge = [Track { id: 1, x: -0.10, y: 5.97, minz: Some(0.8), maxz: Some(1.7), ..Track::default() }];
+        let first =
+            [RadarTrack { id: 1, x: -1.62, y: 1.07, minz: Some(0.7), maxz: Some(1.5), ..RadarTrack::default() }];
+        let lounge =
+            [RadarTrack { id: 1, x: -0.10, y: 5.97, minz: Some(0.8), maxz: Some(1.7), ..RadarTrack::default() }];
         let merged = tracks::fuse([&first, &lounge, &[]]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, 1);
-        assert!((Vec2::from_array(merged[0].plan_position()) - room_position(-1.62, 1.07)).length() < 0.001);
-        let [min, max] = merged[0].height_bounds().unwrap();
+        assert!((Vec2::from_array(merged[0].position) - room_position(-1.62, 1.07)).length() < 0.001);
+        let [min, max] = merged[0].height.unwrap();
         assert!((min - 0.7).abs() < 0.001 && (max - 1.7).abs() < 0.001);
         assert_eq!(tracks::fuse([&first, &[], &[]]).len(), 1);
         assert_eq!(tracks::fuse([&[], &lounge, &[]]).len(), 1);
@@ -206,17 +208,17 @@ mod tests {
 
     #[test]
     fn bedroom_tracks() {
-        let track = [Track { id: 1, y: 1.0, ..Track::default() }];
+        let track = [RadarTrack { id: 1, y: 1.0, ..RadarTrack::default() }];
         let merged = tracks::fuse([&track, &[], &track]);
         assert_eq!(merged.len(), 2);
         assert_ne!(merged[0].id, merged[1].id);
-        let [x, y] = merged[1].plan_position();
+        let [x, y] = merged[1].position;
         assert!((4.6..4.8).contains(&x) && (0.1..0.2).contains(&y));
     }
 
     #[test]
     fn ghost_glide() {
-        let track = |x: f32| [Track { id: 1, x, y: 4.0, ..Track::default() }];
+        let track = |x: f32| [Track { id: 1, position: tracks::room_position(x, 4.0), height: None }];
         let ago = |seconds: f32| Instant::now().checked_sub(Duration::from_secs_f32(seconds)).unwrap();
         let mut presence = Presence::default();
         presence.ingest(&track(0.0));
@@ -239,7 +241,7 @@ mod tests {
     #[test]
     fn ghost_height() {
         let mut presence = Presence::default();
-        let track = |maxz| [Track { id: 1, x: 0.5, y: 4.0, minz: Some(0.5), maxz: Some(maxz), ..Track::default() }];
+        let track = |maxz| [Track { id: 1, position: tracks::room_position(0.5, 4.0), height: Some([0.5, maxz]) }];
         presence.ingest(&track(0.75));
         presence.advance();
         assert!((presence.ghosts[0].height_bounds.unwrap().y - 0.75).abs() < 0.001);
@@ -261,7 +263,7 @@ mod tests {
         let scene = Scene::new_at(&rooms, 1_782_043_200.0, SunSettings::default());
         let chair = scene.movers().iter().find(|mover| mover.entity_id == "desk_chair").unwrap();
         let mut presence = Presence::default();
-        presence.ingest(&[Track { id: 1, x: 1.49, y: 5.19, ..Track::default() }]);
+        presence.ingest(&[Track { id: 1, position: tracks::room_position(1.49, 5.19), height: None }]);
         assert!(chair.wanted(&presence));
         let kitchen = rooms[2].position - origin;
         assert!(room_position(-1.55, 1.03).distance(vec2(kitchen.x, -kitchen.y)) < 0.00001);

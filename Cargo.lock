@@ -1693,11 +1693,14 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
