@@ -12,10 +12,8 @@ pub use text::{Text, TextRecord};
 
 mod geometry;
 mod motion;
-pub mod noise;
 mod paint;
 pub mod prelude;
 mod shape;
-pub mod sky;
 mod surface;
 pub mod text;
