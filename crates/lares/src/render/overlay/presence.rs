@@ -25,13 +25,9 @@ pub(in crate::render) fn rooms(
         }
         let room_range: UVec2 = room_ranges[index];
         let strength: f32 = smooth(glow);
-        let min = size * 0.5 + globals.camera.project(room.bounds.min).0;
-        let max = size * 0.5 + globals.camera.project(room.bounds.max).0;
-        frame
-            .shader("room hover wash")
-            .with((room_vertices, room_range, strength))
-            .bounds(Rect::new(min, max).expanded(7.0))
-            .paint(|frame, surface| {
+        let bounds = globals.camera.project_rect(room.bounds, size).expanded(7.0);
+        frame.shader("room hover wash").with((room_vertices, room_range, strength)).bounds(bounds).paint(
+            |frame, surface| {
                 let (point, _, pixel) = frame.globals.camera.sightline(surface.pixel - frame.screen_size * 0.5);
                 let mut nearest = f32::MAX;
                 let mut inside = false;
@@ -55,7 +51,8 @@ pub(in crate::render) fn rooms(
                     0.0
                 };
                 vec3(0.79, 0.96, 0.90).extend((wash + line + halo * halo * 0.075) * strength)
-            });
+            },
+        );
     }
 }
 

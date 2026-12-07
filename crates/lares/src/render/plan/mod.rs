@@ -7,7 +7,8 @@ use super::{
     geometry::{layout, motion::Mover},
     light::{
         illumination::{self, Blocker, Floor, Grid, Map, Source},
-        photometry, shadows,
+        photometry,
+        shadows::{self, Lights},
     },
     overlay::{air_quality, airflow, badges, dimmer, forecast, heater, monitor, power::PowerPlot, presence},
     surface::{FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, plants::is_plant},
@@ -171,18 +172,21 @@ impl View {
                 dynamic_objects.push((index, object, start..marks.len()));
             }
         }
-        let mut blocker_slots = vec![None; marks.len()];
         let mut walls = Vec::new();
-        for (index, &(mark, reach)) in marks.iter().enumerate() {
-            if let Some(blocker) = blocker(mark) {
-                blocker_slots[index] = Some(walls.len());
-                walls.push((
-                    blocker,
-                    motion_bounds(blocker.quad, reach),
-                    reach < 0.0 && mark.layer == WALL && mark.blocks_light(),
-                ));
-            }
-        }
+        let blocker_slots = marks
+            .iter()
+            .map(|&(mark, reach)| {
+                blocker(mark).map(|blocker| {
+                    let slot = walls.len();
+                    walls.push((
+                        blocker,
+                        motion_bounds(blocker.quad, reach),
+                        reach < 0.0 && mark.layer == WALL && mark.blocks_light(),
+                    ));
+                    slot
+                })
+            })
+            .collect();
         for wall in &scene.opening_walls {
             let quad = Quad::new(wall.pos.truncate(), wall.size.truncate(), wall.rotation.yx());
             let heights = Vec2::splat(wall.pos.z) + vec2(-0.5, 0.5) * wall.size.z;
@@ -193,9 +197,9 @@ impl View {
         let mut paths = shadows::paths(map, &sources, &walls);
         let headers = shadows::active_headers(map, &paths, &sources);
         paths[..headers.len()].copy_from_slice(&headers);
-        let probe_heights = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba32Float);
-        let transport = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
-        let indirect = gpu.add_image_format(pixels.to_array(), TextureFormat::Rgba16Float);
+        use TextureFormat::{Rgba16Float, Rgba32Float};
+        let [probe_heights, transport, indirect] =
+            [Rgba32Float, Rgba16Float, Rgba16Float].map(|format| gpu.add_image_format(pixels.to_array(), format));
         let mut room_vertices = Vec::new();
         let room_ranges = scene
             .room_regions
@@ -306,9 +310,10 @@ impl View {
         }
         let map: Map = self.map;
         let house_bounds: Rect = Rect::new(scene.bounds.0, scene.bounds.1);
-        let plan_min = globals.camera.project(map.origin).0 + size * 0.5;
-        let plan_max = globals.camera.project(map.origin + map.tiles.as_vec2() * illumination::TILE).0 + size * 0.5;
-        let plan_region: Rect = Rect::new(plan_min.floor(), plan_max.ceil()).intersection(Rect::new(Vec2::ZERO, size));
+        let bounds = Rect::new(map.origin, map.origin + map.tiles.as_vec2() * illumination::TILE);
+        let projected = globals.camera.project_rect(bounds, size);
+        let plan_region: Rect =
+            Rect::new(projected.min.floor(), projected.max.ceil()).intersection(Rect::new(Vec2::ZERO, size));
         let extent = plan_region.size().max(Vec2::ONE).as_uvec2();
         // Give small pans headroom to reuse the texture when the plan meets the viewport edge.
         let capacity =
@@ -328,13 +333,11 @@ impl View {
         let interior: &Image = interior;
         let redraw_plan = self.rendered_plan != Some(plan_stamp);
         let marks: &[Mark] = &self.mesh.items;
-        let bins: &[UVec2] = &self.mesh.bins;
-        let indices: &[u32] = &self.mesh.indices;
+        let tiles: &[u32] = &self.mesh.tiles;
         let sources: &[Source] = &self.sources;
         let paths: &[u32] = &self.paths;
         let blockers: &[Blocker] = &self.blockers.items;
-        let blocker_bins: &[UVec2] = &self.blockers.bins;
-        let blocker_indices: &[u32] = &self.blockers.indices;
+        let blocker_tiles: &[u32] = &self.blockers.tiles;
         let heights: &Image = &self.probe_heights.1;
         let floors: &[Floor] = &self.floors;
         let architecture: UVec2 = self.architecture;
@@ -347,15 +350,11 @@ impl View {
                         .shader("plan probe heights")
                         .format(TextureFormat::Rgba32Float)
                         .blend(Blend::Raw)
-                        .with((map, blockers, blocker_bins, blocker_indices))
+                        .with((map, blockers, blocker_tiles))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_, surface| {
                             let point = map.origin + surface.pixel;
-                            let height = illumination::probe_height(
-                                map,
-                                Grid::new(blockers, blocker_bins, blocker_indices),
-                                point,
-                            );
+                            let height = illumination::probe_height(map, Grid::new(blockers, blocker_tiles), point);
                             vec4(height, 0.0, 0.0, 0.0)
                         });
                 });
@@ -369,30 +368,20 @@ impl View {
                         .shader("plan transport")
                         .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
-                        .with((
-                            map,
-                            blockers,
-                            blocker_bins,
-                            blocker_indices,
-                            paths,
-                            sources,
-                            floors,
-                            bins,
-                            indices,
-                            heights,
-                            has_light,
-                        ))
+                        .with((map, blockers, blocker_tiles, paths, sources, floors, tiles, heights, has_light))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|frame, surface| {
-                            illumination::transport(
+                            let lights = Lights {
                                 map,
-                                Grid::new(blockers, blocker_bins, blocker_indices),
-                                Grid::new(floors, bins, indices),
-                                blockers,
+                                geometry: Grid::new(blockers, blocker_tiles),
                                 paths,
                                 sources,
+                                sun: frame.globals.sun,
+                            };
+                            illumination::transport(
+                                lights,
+                                Grid::new(floors, tiles),
                                 heights,
-                                frame.globals.sun,
                                 has_light,
                                 map.origin + surface.pixel,
                             )
@@ -404,12 +393,12 @@ impl View {
                         .shader("plan filter")
                         .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
-                        .with((map, blockers, blocker_bins, blocker_indices, heights, transport))
+                        .with((map, blockers, blocker_tiles, heights, transport))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_frame, surface| {
                             illumination::filter(
                                 map,
-                                Grid::new(blockers, blocker_bins, blocker_indices),
+                                Grid::new(blockers, blocker_tiles),
                                 heights,
                                 transport,
                                 map.origin + surface.pixel,
@@ -429,36 +418,27 @@ impl View {
                         .with((
                             map,
                             marks,
-                            bins,
-                            indices,
+                            tiles,
                             paths,
                             blockers,
                             sources,
                             light,
-                            blocker_bins,
-                            blocker_indices,
+                            blocker_tiles,
                             heights,
                             screen_offset,
                             architecture,
                         ))
                         .bounds(Rect::new(Vec2::ZERO, plan_region.size()))
                         .paint(|frame, surface| {
-                            let (point, sweep, pixel) = frame.globals.camera.sightline(surface.pixel + screen_offset);
-                            shade(
+                            let lights = Lights {
                                 map,
-                                Grid::new(blockers, blocker_bins, blocker_indices),
-                                Grid::new(marks, bins, indices),
-                                blockers,
+                                geometry: Grid::new(blockers, blocker_tiles),
                                 paths,
                                 sources,
-                                light,
-                                heights,
-                                point,
-                                sweep,
-                                pixel,
-                                frame.globals.sun,
-                                architecture,
-                            )
+                                sun: frame.globals.sun,
+                            };
+                            let ray = frame.globals.camera.sightline(surface.pixel + screen_offset);
+                            shade(lights, Grid::new(marks, tiles), light, heights, ray, architecture)
                         });
                 });
             }

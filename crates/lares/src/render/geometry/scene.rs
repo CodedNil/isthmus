@@ -92,12 +92,7 @@ impl Scene {
             .map(|room| {
                 let outline: Vec<_> =
                     room.outline.iter().map(|&point| layout::world(room.position + point, origin)).collect();
-                let bounds = outline
-                    .iter()
-                    .copied()
-                    .fold(Rect::new(Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |bounds, point| {
-                        Rect::new(bounds.min.min(point), bounds.max.max(point))
-                    });
+                let bounds = outline.iter().fold(Rect::EMPTY, |bounds, &point| bounds.union(Rect::new(point, point)));
                 RoomRegion { outline, bounds, glow: 0.0 }
             })
             .collect();
@@ -116,17 +111,19 @@ impl Scene {
                 let index = first + motion.furniture;
                 movers.push(Mover::new(index, &objects[index], motion));
             }
+            let mut swing = |index, door, direction: f32| {
+                movers.push(Mover::door(index, door, direction * layout::inward_turn(room, door, origin)));
+            };
             for (offset, &door) in objects[first..].iter().enumerate() {
                 if matches!(door.kind, Kind::Door | Kind::EntryDoor)
                     && !room.motions.iter().any(|m| m.furniture == offset)
                 {
-                    movers.push(Mover::door(first + offset, door, layout::inward_turn(room, door, origin)));
+                    swing(first + offset, door, 1.0);
                 }
             }
             for door in &room.doors {
                 let leaf = layout::place(room, door.leaf, origin);
-                let turn = layout::inward_turn(room, leaf, origin);
-                movers.push(Mover::door(objects.len(), leaf, if door.outward { -turn } else { turn }));
+                swing(objects.len(), leaf, if door.outward { -1.0 } else { 1.0 });
                 objects.push(leaf);
             }
             for light in &room.lights {

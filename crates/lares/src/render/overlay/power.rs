@@ -15,11 +15,8 @@ const POWER_MISSING: f32 = f32::MIN;
 impl Panel {
     pub fn floor_bounds(scene: &Scene, camera: Perspective, viewport: Vec2) -> Option<Rect> {
         let (anchor, room) = scene.power_meter?;
-        let room = &scene.room_regions[room];
         let inset = (camera.project(anchor).1 * 0.06).max(2.0);
-        let min = viewport * 0.5 + camera.project(room.bounds.min).0 + inset;
-        let max = viewport * 0.5 + camera.project(room.bounds.max).0 - inset;
-        Some(Rect::new(min, max))
+        Some(camera.project_rect(scene.room_regions[room].bounds, viewport).expanded(-inset))
     }
 }
 

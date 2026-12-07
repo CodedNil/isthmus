@@ -25,18 +25,14 @@ use tokio::{runtime, sync::watch};
 
 const ANIMATION_TICK_MS: u64 = 42;
 
+type OverlayStamp = (LightDimmer, [f32; 2], air_quality::Hover, monitor::Overlay);
+
 #[derive(PartialEq)]
 struct FrameStamp {
-    camera: Camera,
-    scene: (u64, u64),
-    dimmer: LightDimmer,
-    power_hover: (f32, f32),
-    air_quality: air_quality::Hover,
-    monitor: monitor::Overlay,
-    room_glow_revision: u64,
-    weather: WeatherCondition,
-    airflow: Vec3,
-    size: [u32; 2],
+    view: (Camera, [u32; 2]),
+    scene_revisions: [u64; 3],
+    overlays: OverlayStamp,
+    atmosphere: (WeatherCondition, Vec3),
 }
 
 pub(super) struct Runtime {
@@ -70,11 +66,19 @@ impl Runtime {
         self.next_frame = Instant::now();
     }
 
+    pub(super) fn input(&mut self, flush: bool, apply: impl FnOnce(&mut App)) {
+        apply(&mut self.app);
+        if flush {
+            self.send_commands();
+        }
+        self.redraw();
+    }
+
     pub(super) fn wait(&self) -> Duration {
         self.next_frame.saturating_duration_since(Instant::now())
     }
 
-    pub(super) fn send_commands(&mut self) {
+    fn send_commands(&mut self) {
         for command in self.app.commands.drain(..) {
             if let Err(error) = self.connection.commands.try_send(command) {
                 tracing::warn!(%error, "Could not send device command to the Lares server");
@@ -121,8 +125,8 @@ impl Runtime {
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
         consume(&mut self.connection.tracks, |tracks| self.app.presence.ingest(tracks));
-        let lights_fading = self.app.scene.advance_lights(elapsed);
-        let lights_updated = consume(&mut self.connection.lights, |snapshot| self.app.scene.sync_home(snapshot));
+        let lights_changed = self.app.scene.advance_lights(elapsed)
+            | consume(&mut self.connection.lights, |snapshot| self.app.scene.sync_home(snapshot));
         let air_target = self.app.scene.airflow();
         let air_step = Vec3::splat(elapsed.min(0.1) / 0.42);
         self.airflow += (air_target - self.airflow).clamp(-air_step, air_step);
@@ -152,23 +156,19 @@ impl Runtime {
         let animation_tick =
             if animated { (started - self.animation_started).as_millis() as u64 / ANIMATION_TICK_MS } else { 0 };
         globals.weather_time = animation_tick as f32 * Duration::from_millis(ANIMATION_TICK_MS).as_secs_f32();
+        let scene = &self.app.scene;
+        let revision = [scene.geometry_revision, scene.lighting_revision, self.app.room_glow_revision];
+        let probe = [globals.power_hover, globals.power_probe];
         let stamp = FrameStamp {
-            camera: self.app.camera,
-            scene: (self.app.scene.geometry_revision, self.app.scene.lighting_revision),
-            dimmer: globals.dimmer,
-            power_hover: (globals.power_hover, globals.power_probe),
-            air_quality: globals.air_quality,
-            monitor: globals.monitor,
-            room_glow_revision: self.app.room_glow_revision,
-            weather: globals.weather,
-            airflow: globals.airflow,
-            size,
+            view: (self.app.camera, size),
+            scene_revisions: revision,
+            overlays: (globals.dimmer, probe, globals.air_quality, globals.monitor),
+            atmosphere: (globals.weather, globals.airflow),
         };
-        let changed = self.last_rendered.as_ref().is_none_or(|(last, _)| *last != stamp)
+        let changed = lights_changed
             || presence_moving
-            || lights_updated
-            || lights_fading
-            || weather_updated;
+            || weather_updated
+            || self.last_rendered.as_ref().is_none_or(|(last, _)| *last != stamp);
         let next_frame = if changed {
             started + Duration::from_millis(8)
         } else if animated {
@@ -181,14 +181,7 @@ impl Runtime {
             return Ok(true);
         }
         prepare();
-        match self.view.record(
-            &mut self.gpu,
-            globals,
-            &self.app.scene,
-            &self.app.presence.ghosts,
-            self.surface,
-            viewport,
-        ) {
+        match self.view.record(&mut self.gpu, globals, scene, &self.app.presence.ghosts, self.surface, viewport) {
             Ok(()) => {
                 self.last_rendered = Some((stamp, animation_tick));
                 return Ok(true);

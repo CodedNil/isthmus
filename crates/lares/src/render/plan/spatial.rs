@@ -8,8 +8,7 @@ use isthmus_2d::prelude::*;
 
 pub(super) struct Spatial<T: ShaderData> {
     pub(super) items: Resident<T>,
-    pub(super) bins: Resident<UVec2>,
-    pub(super) indices: Resident<u32>,
+    pub(super) tiles: Resident<u32>,
 }
 
 impl<T: ShaderData> Spatial<T> {
@@ -27,15 +26,13 @@ impl<T: ShaderData> Spatial<T> {
             }
             items.push(item);
         }
-        let mut indices = Vec::new();
-        let bins = tile_contents
-            .into_iter()
-            .map(|tile| {
-                let start = indices.len() as u32;
-                indices.extend(tile);
-                uvec2(start, indices.len() as u32)
-            })
-            .collect();
-        Self { items: renderer.resident(items), bins: renderer.resident(bins), indices: renderer.resident(indices) }
+        // The prefix contains ranges into the same buffer, followed by each tile's indices.
+        let mut tiles = vec![0; tile_contents.len() * 2];
+        for (tile, contents) in tile_contents.into_iter().enumerate() {
+            tiles[tile * 2] = tiles.len() as u32;
+            tiles.extend(contents);
+            tiles[tile * 2 + 1] = tiles.len() as u32;
+        }
+        Self { items: renderer.resident(items), tiles: renderer.resident(tiles) }
     }
 }

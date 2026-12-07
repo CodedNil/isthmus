@@ -176,34 +176,19 @@ async fn follow_home_assistant(
         .auto_lights
         .then(|| Lighting::new(&config.aliases))
         .and_then(|result| result.inspect_err(|error| warn!(%error, "Lares auto lights disabled")).ok());
-    let requested_manual_events = lighting.is_some();
+    let first_history = if lighting.is_some() { SERVICE_EVENTS + 1 } else { 3 };
     while !incoming.is_closed() {
-        match open(&config, requested_manual_events).await {
-            Ok(Opened { mut socket, state, heater_since, manual_events, conditions, buffered }) => {
+        match open(&config, lighting.as_mut()).await {
+            Ok((mut socket, state, heater_since, manual_events)) => {
                 info!(lights = state.lights.len(), "Connected to Home Assistant");
                 while incoming.try_recv().is_ok() {}
-                if restore_at.is_some() {
-                    restore_at = Some(Instant::now());
-                }
-                let mut auto = lighting.as_mut().filter(|_| manual_events);
-                if let Some(lighting) = &mut auto {
-                    lighting.reconnect(conditions, &state, Instant::now());
-                    for event in buffered {
-                        lighting.message(&event, &state, Instant::now());
-                    }
-                }
+                restore_at = restore_at.map(|_| Instant::now());
                 latest.send_replace(state);
                 delay = 1;
-                if let Err(error) = follow(
-                    &mut socket,
-                    &latest,
-                    &mut incoming,
-                    &mut restore_at,
-                    heater_since,
-                    auto.map(|lighting| (lighting, &radar)),
-                    if requested_manual_events { SERVICE_EVENTS + 1 } else { 3 },
-                )
-                .await
+                let auto = lighting.as_mut().filter(|_| manual_events).map(|lighting| (lighting, &radar));
+                if let Err(error) =
+                    follow(&mut socket, &latest, &mut incoming, &mut restore_at, heater_since, auto, first_history)
+                        .await
                 {
                     warn!(%error, "Home Assistant light stream disconnected");
                 }
@@ -216,16 +201,10 @@ async fn follow_home_assistant(
     }
 }
 
-struct Opened {
-    socket: Socket,
-    state: Snapshot,
-    heater_since: Option<Timestamp>,
-    manual_events: bool,
-    conditions: Conditions,
-    buffered: Vec<Value>,
-}
-
-async fn open(config: &Config, auto_lights: bool) -> io::Result<Opened> {
+async fn open(
+    config: &Config,
+    lighting: Option<&mut Lighting>,
+) -> io::Result<(Socket, Snapshot, Option<Timestamp>, bool)> {
     let url = config.url.strip_prefix("ws://").ok_or_else(|| invalid("HA_WS_URL must use ws://"))?;
     let (authority, path) = url.split_once('/').ok_or_else(|| invalid("HA_WS_URL needs a path"))?;
     let path = format!("/{path}");
@@ -248,32 +227,37 @@ async fn open(config: &Config, auto_lights: bool) -> io::Result<Opened> {
     if reply["success"] != true {
         return Err(invalid("Home Assistant rejected the state snapshot"));
     }
-    let mut state = Snapshot { connected: true, aliases: config.aliases.clone(), ..Snapshot::default() };
     let items = reply["result"].as_array().ok_or_else(|| invalid("invalid Home Assistant state snapshot"))?;
+    let manual_events = lighting.is_some() && {
+        send_json(&mut socket, &subscribe_events(SERVICE_EVENTS, "call_service")).await?;
+        handshake_result(&mut socket, SERVICE_EVENTS, &mut buffered).await?["success"] == true
+    };
+    let mut state = Snapshot { connected: true, aliases: config.aliases.clone(), ..Snapshot::default() };
     let mut heater_since = None;
     let mut conditions = Conditions::default();
-    if let Some(switch) = items.iter().find(|item| item["entity_id"] == HEATER_SWITCH) {
-        apply_state(&mut state, HEATER_SWITCH, switch, &mut heater_since);
-    }
-    for item in items {
-        if let Some(entity) = item["entity_id"].as_str().filter(|&entity| entity != HEATER_SWITCH) {
+    let switch = items.iter().find(|item| item["entity_id"] == HEATER_SWITCH);
+    for item in switch.into_iter().chain(items.iter().filter(|item| item["entity_id"] != HEATER_SWITCH)) {
+        if let Some(entity) = item["entity_id"].as_str() {
             apply_state(&mut state, entity, item, &mut heater_since);
-            if auto_lights {
+            if manual_events {
                 conditions.observe(entity, item);
             }
         }
     }
-    let manual_events = auto_lights && {
-        send_json(&mut socket, &subscribe_events(SERVICE_EVENTS, "call_service")).await?;
-        handshake_result(&mut socket, SERVICE_EVENTS, &mut buffered).await?["success"] == true
-    };
-    if auto_lights && !manual_events {
-        warn!("Lares auto lights disabled: Home Assistant rejected the manual service event subscription");
-    }
     for event in &buffered {
         update(event, &mut state, &mut heater_since);
     }
-    Ok(Opened { socket, state, heater_since, manual_events, conditions, buffered })
+    if let Some(lighting) = lighting {
+        if manual_events {
+            lighting.reconnect(conditions, &state, Instant::now());
+            for event in buffered {
+                lighting.message(&event, &state, Instant::now());
+            }
+        } else {
+            warn!("Lares auto lights disabled: Home Assistant rejected the manual service event subscription");
+        }
+    }
+    Ok((socket, state, heater_since, manual_events))
 }
 
 fn subscribe_events(id: u64, event: &str) -> Value {
@@ -373,29 +357,31 @@ async fn follow(
                 if let Some((lighting, _)) = &mut auto {
                     lighting.message(&message, &latest.borrow(), Instant::now());
                 }
-                if message["type"] == "result" && restoring.is_some() && message["id"].as_u64() == restoring {
-                    if message["success"] == true {
-                        *restore_at = None;
-                    } else {
-                        warn!("Home Assistant could not restore power to the desk heater; retrying");
-                        *restore_at = Some(Instant::now() + Duration::from_secs(2));
+                if message["type"] == "result" {
+                    let result_id = message["id"].as_u64();
+                    if restoring.is_some() && restoring == result_id {
+                        restoring = None;
+                        *restore_at = if message["success"] == true {
+                            None
+                        } else {
+                            warn!("Home Assistant could not restore power to the desk heater; retrying");
+                            Some(Instant::now() + Duration::from_secs(2))
+                        };
                     }
-                    restoring = None;
+                    if result_id == Some(history.0) {
+                        latest.send_modify(|state| apply_history(state, &message["result"], history.1));
+                    } else if message["success"] == false {
+                        warn!(id = result_id, "Home Assistant rejected a service call");
+                    }
+                } else {
+                    latest.send_if_modified(|state| update(&message, state, &mut heater_since));
                 }
-                if message["type"] == "result" && message["id"] == history.0 {
-                    latest.send_modify(|state| apply_history(state, &message["result"], history.1));
-                    continue;
-                }
-                if message["type"] == "result" && message["success"] == false {
-                    warn!(id = message["id"].as_u64(), "Home Assistant rejected a service call");
-                }
-                latest.send_if_modified(|state| update(&message, state, &mut heater_since));
             }
             Message::Ping => timeout(TIMEOUT, socket.flush()).await??,
             Message::Pong => awaiting_pong = false,
             Message::Close => {
                 timeout(TIMEOUT, socket.flush()).await??;
-                return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
         }
     }

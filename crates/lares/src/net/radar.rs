@@ -47,20 +47,16 @@ impl Coverage {
 impl Sample {
     fn stamp(&mut self, now: Instant, leased_until: Option<Instant>) {
         self.seen = Some(now);
-        self.empty_until =
-            if self.known && self.tracks.is_empty() { leased_until.filter(|&until| until > now) } else { None };
+        self.empty_until = leased_until.filter(|&until| self.known && self.tracks.is_empty() && until > now);
     }
 
     fn renew_empty(&mut self, now: Instant, until: Instant) -> bool {
         if !self.known || !self.tracks.is_empty() {
             return false;
         }
-        let continuous = self.empty_until.map_or_else(
-            || self.seen.is_some_and(|seen| now.saturating_duration_since(seen) < STALE),
-            |previous| previous > now,
-        );
         // A delayed ACK after coverage expired cannot fabricate new vacancy.
-        if continuous {
+        let deadline = self.empty_until.or_else(|| self.seen.map(|seen| seen + STALE));
+        if deadline.is_some_and(|deadline| now < deadline) {
             self.empty_until = Some(until);
         } else {
             *self = Self::default();
@@ -69,9 +65,9 @@ impl Sample {
     }
 
     fn coverage(&self) -> Coverage {
-        match self.seen {
-            Some(seen) if self.known && !self.tracks.is_empty() => Coverage::Tracking(seen),
-            Some(_) if self.known => self.empty_until.map_or(Coverage::Unknown, Coverage::Empty),
+        match (self.known, self.seen, self.tracks.is_empty()) {
+            (true, Some(seen), false) => Coverage::Tracking(seen),
+            (true, Some(_), true) => self.empty_until.map_or(Coverage::Unknown, Coverage::Empty),
             _ => Coverage::Unknown,
         }
     }
@@ -84,17 +80,19 @@ pub(super) struct Frame {
     pub(super) coverage: [Coverage; 3],
 }
 
-async fn run(authority: String, latest: watch::Sender<Sample>) {
+type Samples = watch::Sender<[Sample; 3]>;
+
+async fn run(authority: String, index: usize, latest: Samples) {
     while !latest.is_closed() {
         tokio::select! {
             () = latest.closed() => break,
-            _ = stream(&authority, &latest) => latest.send_replace(Sample::default()),
-        };
+            _ = stream(&authority, index, &latest) => latest.send_modify(|samples| samples[index] = Sample::default()),
+        }
         sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn stream(authority: &str, latest: &watch::Sender<Sample>) -> Option<()> {
+async fn stream(authority: &str, index: usize, latest: &Samples) -> Option<()> {
     let mut socket = timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await.ok()?.ok()?;
     let mut renew = interval(RENEW);
     let mut watchdog = interval(Duration::from_secs(1));
@@ -112,43 +110,48 @@ async fn stream(authority: &str, latest: &watch::Sender<Sample>) -> Option<()> {
                 if last_evidence.elapsed() >= LEASE_WATCHDOG {
                     return None;
                 }
-                latest.send_if_modified(|sample| {
-                    if !sample.tracks.is_empty() && sample.seen.is_some_and(|seen| seen.elapsed() >= STALE) {
+                latest.send_if_modified(|samples| {
+                    let sample = &mut samples[index];
+                    let stale = !sample.tracks.is_empty() && sample.seen.is_some_and(|seen| seen.elapsed() >= STALE);
+                    if stale {
                         *sample = Sample::default();
-                        true
-                    } else {
-                        false
                     }
+                    stale
                 });
                 continue;
             }
             message = socket.message() => message.ok()?,
         };
-        match message {
-            Message::Text(text) => match packet(&text) {
-                Packet::Lease => {
-                    last_evidence = Instant::now();
-                    let until = requested_at + LEASE_WATCHDOG;
-                    if until <= last_evidence {
-                        return None;
-                    }
-                    leased_until = Some(until);
-                    latest.send_if_modified(|sample| sample.renew_empty(last_evidence, until));
-                }
-                Packet::Unavailable => return None,
-                Packet::Sample(mut sample) => {
-                    let seen = Instant::now();
-                    if sample.known || !sample.tracks.is_empty() {
-                        last_evidence = seen;
-                    }
-                    sample.stamp(seen, leased_until);
-                    latest.send_replace(sample);
-                }
-                Packet::Other => {}
-            },
-            Message::Ping => socket.flush().await.ok()?,
-            Message::Pong => {}
+        let text = match message {
+            Message::Text(text) => text,
+            Message::Ping => {
+                socket.flush().await.ok()?;
+                continue;
+            }
+            Message::Pong => continue,
             Message::Close => return None,
+        };
+        let packet = packet(&text);
+        let seen = Instant::now();
+        match packet {
+            Packet::Lease => {
+                let until = requested_at + LEASE_WATCHDOG;
+                if until <= seen {
+                    return None;
+                }
+                last_evidence = seen;
+                leased_until = Some(until);
+                latest.send_if_modified(|samples| samples[index].renew_empty(seen, until));
+            }
+            Packet::Unavailable => return None,
+            Packet::Sample(mut sample) => {
+                if sample.known || !sample.tracks.is_empty() {
+                    last_evidence = seen;
+                }
+                sample.stamp(seen, leased_until);
+                latest.send_modify(move |samples| samples[index] = sample);
+            }
+            Packet::Other => {}
         }
     }
 }
@@ -162,33 +165,30 @@ enum Packet {
 
 fn packet(text: &str) -> Packet {
     let Ok(value) = serde_json::from_str::<Value>(text) else { return Packet::Other };
-    if value["id"] == 1 && value.get("error").is_some() {
-        return Packet::Unavailable;
-    }
     // An RPC acknowledgement on its own says nothing about occupancy.
-    if value["id"] == 1
-        && value.get("method").is_none()
-        && (value.get("result").is_some() || value.get("params").is_some())
-    {
-        return Packet::Lease;
-    }
-    if value["method"] == "NotifyStatus" {
-        let presence = &value["params"]["presence"];
-        if presence["errors"].as_array().is_some_and(|errors| !errors.is_empty())
-            || presence["enable"] == false
-            || presence.get("live_track").is_some_and(Value::is_null)
-        {
+    if value["id"] == 1 {
+        if value.get("error").is_some() {
             return Packet::Unavailable;
         }
+        if value.get("method").is_none() && (value.get("result").is_some() || value.get("params").is_some()) {
+            return Packet::Lease;
+        }
     }
-    parse_tracks(&value).map_or(Packet::Other, Packet::Sample)
+    match value["method"].as_str() {
+        Some("NotifyEvent") => parse_tracks(&value["params"]["events"]).map_or(Packet::Other, Packet::Sample),
+        Some("NotifyStatus") if unavailable(&value["params"]["presence"]) => Packet::Unavailable,
+        _ => Packet::Other,
+    }
 }
 
-fn parse_tracks(value: &Value) -> Option<Sample> {
-    if value.get("method")?.as_str()? != "NotifyEvent" {
-        return None;
-    }
-    let event = value.get("params")?.get("events")?.as_array()?.iter().rev().find(|event| {
+fn unavailable(presence: &Value) -> bool {
+    presence["errors"].as_array().is_some_and(|errors| !errors.is_empty())
+        || presence["enable"] == false
+        || presence.get("live_track").is_some_and(Value::is_null)
+}
+
+fn parse_tracks(events: &Value) -> Option<Sample> {
+    let event = events.as_array()?.iter().rfind(|event| {
         event["component"] == "presence" && matches!(event["event"].as_str(), Some("track" | "no_track"))
     })?;
     if event["event"] == "no_track" {
@@ -204,40 +204,29 @@ fn parse_tracks(value: &Value) -> Option<Sample> {
     Some(Sample { known: objects.len() == tracks.len(), tracks, ..Sample::default() })
 }
 
-fn receiver(sensor: Sensor) -> watch::Receiver<Sample> {
-    let (key, default) = sensor.endpoint();
-    let authority = env::var(key).ok().filter(|address| !address.is_empty()).unwrap_or_else(|| default.to_owned());
-    let (latest, updates) = watch::channel(Sample::default());
-    tokio::spawn(run(authority, latest));
-    updates
-}
-
 pub(super) fn subscribe() -> watch::Receiver<Frame> {
-    let [mut kitchen, mut lounge, mut bedroom] = Sensor::ALL.map(receiver);
+    let (samples, mut changes) = watch::channel(Default::default());
+    for (index, sensor) in Sensor::ALL.into_iter().enumerate() {
+        let (key, default) = sensor.endpoint();
+        let authority = env::var(key).ok().filter(|address| !address.is_empty()).unwrap_or_else(|| default.into());
+        tokio::spawn(run(authority, index, samples.clone()));
+    }
+    drop(samples);
     let (latest, updates) = watch::channel(Frame::default());
     tokio::spawn(async move {
         loop {
-            let changed = tokio::select! {
-                result = kitchen.changed() => result,
-                result = lounge.changed() => result,
-                result = bedroom.changed() => result,
+            tokio::select! {
+                result = changes.changed() => if result.is_err() { break },
                 () = latest.closed() => break,
-            };
-            if changed.is_err() {
-                break;
             }
             // Coalesce near-simultaneous radar frames into one animation update.
             sleep(Duration::from_millis(50)).await;
-            let frame = {
-                let samples = [kitchen.borrow_and_update(), lounge.borrow_and_update(), bedroom.borrow_and_update()];
-                let samples = samples.each_ref().map(|sample| &**sample);
-                let (tracks, seen) = fuse_timed(samples.map(|sample| (sample.tracks.as_slice(), sample.seen)))
-                    .into_iter()
-                    .filter_map(|(track, seen)| Some((track, seen?)))
-                    .unzip();
-                Frame { tracks, seen, coverage: samples.map(Sample::coverage) }
-            };
-            latest.send_replace(frame);
+            let samples = changes.borrow_and_update();
+            let (tracks, seen) = fuse_timed(samples.each_ref().map(|sample| (sample.tracks.as_slice(), sample.seen)))
+                .into_iter()
+                .filter_map(|(track, seen)| Some((track, seen?)))
+                .unzip();
+            latest.send_replace(Frame { tracks, seen, coverage: samples.each_ref().map(Sample::coverage) });
         }
     });
     updates

@@ -2,10 +2,10 @@
 use crate::{
     home::Kind,
     render::{
-        Globals, Sun,
+        Globals,
         light::{
-            illumination::{self, Blocker, Grid, Map, Source},
-            shadows,
+            illumination::{self, Grid, Map},
+            shadows::Lights,
         },
         surface::{
             self, HEIGHT_SCALE, Mark, WALL_TOP,
@@ -28,20 +28,15 @@ fn insert_layer(layers: &mut [Surface; 2], surface: Surface, wall_cap: bool) {
 }
 
 pub(super) fn shade(
-    map: Map,
-    geometry: Grid<'_, Blocker>,
+    lights: Lights<'_>,
     marks: Grid<'_, Mark>,
-    blockers: &[Blocker],
-    paths: &[u32],
-    sources: &[Source],
     light: &Image,
     heights: &Image,
-    point: Vec2,
-    lean: Vec2,
-    pixel: f32,
-    sun: Sun,
+    sightline: (Vec2, Vec2, f32),
     architecture: UVec2,
 ) -> Vec4 {
+    let (point, lean, pixel) = sightline;
+    let Lights { map, geometry, .. } = lights;
     let range = marks.range(map.tile(point));
     if range.x == range.y {
         return Vec4::W;
@@ -178,7 +173,7 @@ pub(super) fn shade(
         }
         let mut irradiance = Vec3::ZERO;
         if glossy || surface.response.max_element() > 0.0 {
-            let (direct, specular) = shadows::lighting::<true>(map, paths, blockers, sources, surface, view, sun);
+            let (direct, specular) = lights.illuminate::<true>(surface, view);
             let height = surface.height / HEIGHT_SCALE + surface.normal.z * 0.004;
             let bounce = if surface.thin_cap || surface.normal.z == 0.0 {
                 // Offset vertical faces into free space before sampling the probe cache.

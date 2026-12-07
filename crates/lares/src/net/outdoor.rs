@@ -53,8 +53,8 @@ pub struct Forecast {
     pub week: [ForecastSlot; WEEK_SLOTS],
 }
 
-fn reading<T: Copy>(series: &[Option<T>], index: Option<usize>) -> Option<T> {
-    series.get(index?).copied().flatten()
+fn reading<T: Copy>(series: &[Option<T>], index: impl Into<Option<usize>>) -> Option<T> {
+    series.get(index.into()?).copied().flatten()
 }
 
 fn degrees(temperature: Option<f32>) -> String {
@@ -64,7 +64,6 @@ fn degrees(temperature: Option<f32>) -> String {
 impl From<Response> for Forecast {
     fn from(response: Response) -> Self {
         let Response { current, hourly, daily } = response;
-        let weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         let today = daily.time.first().map(String::as_str);
         Self {
             current: condition(current.weather_code.unwrap_or_default()),
@@ -88,13 +87,13 @@ impl From<Response> for Forecast {
                     .time
                     .get(index)
                     .and_then(|date| date.parse::<Date>().ok())
-                    .map_or_else(|| "—".into(), |day| weekday[day.weekday().to_monday_zero_offset() as usize].into()),
+                    .map_or_else(|| "—".into(), |day| day.strftime("%a").to_string()),
                 temperature: format!(
                     "{}/{}",
-                    degrees(daily.temperature_2m_max.get(index).copied().flatten()),
-                    degrees(daily.temperature_2m_min.get(index).copied().flatten()),
+                    degrees(reading(&daily.temperature_2m_max, index)),
+                    degrees(reading(&daily.temperature_2m_min, index)),
                 ),
-                weather: condition(daily.weather_code.get(index).copied().flatten().unwrap_or_default()),
+                weather: condition(reading(&daily.weather_code, index).unwrap_or_default()),
                 daylight: 1.0,
             }),
         }

@@ -29,49 +29,47 @@ fn map_rooms_and_lounge_halves() {
 fn position_and_health_are_independent() {
     let origin = RoomId::plan_origin();
     let now = Instant::now();
-    let point = |x, y| [x - origin[0], origin[1] - y];
+    let track = |id, x, y| Track { id, position: [x - origin[0], origin[1] - y], height: None };
     let frame = Frame {
-        tracks: vec![Track { id: 1, position: point(-4.2, 1.5), height: None }, Track {
-            id: 2,
-            position: point(-2.5, -0.8),
-            height: None,
-        }],
+        tracks: vec![track(1, -4.2, 1.5), track(2, -2.5, -0.8)],
         seen: vec![now, now],
         coverage: [Coverage::Tracking(now), Coverage::Empty(now + Duration::from_secs(30)), Coverage::Unknown],
     };
-    assert_eq!(readings(&frame, origin, now, now), [
-        Reading::Unknown,
-        Reading::Occupied(now),
-        Reading::Occupied(now),
-        Reading::Empty,
-        Reading::Unknown,
-    ]);
-    assert_eq!(readings(&frame, origin, now, now + STALE), [Reading::Unknown; 5]);
+    use Reading::{Empty, Occupied, Unknown};
+    assert_eq!(readings(&frame, origin, now, now), [Unknown, Occupied(now), Occupied(now), Empty, Unknown]);
+    assert_eq!(readings(&frame, origin, now, now + STALE), [Unknown; 5]);
 }
 
 #[test]
 fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
     let start = Instant::now();
     let mut visit = Visit::default();
-    assert_eq!(visit.desired(Reading::Occupied(start), start, action), None);
-    assert_eq!(visit.desired(Reading::Occupied(start), start + ARRIVAL, action), None);
     let arrived = start + ARRIVAL;
+    for at in [start, arrived] {
+        assert_eq!(visit.desired(Reading::Occupied(start), at, action), None, "entry needs another sample");
+    }
     let on = visit.desired(Reading::Occupied(arrived), arrived, action);
     assert_eq!(visit.drive(on, Some(false), arrived), action());
     assert_eq!(visit.drive(on, Some(true), arrived + RETRY), None);
 
     let away = arrived + Duration::from_secs(2);
-    assert_eq!(visit.desired(Reading::Empty, away, action), None);
-    assert_eq!(visit.desired(Reading::Unknown, away + DEPARTURE, action), None);
-    let away = away + DEPARTURE * 2;
-    assert_eq!(visit.desired(Reading::Empty, away, action), None);
-    let off = visit.desired(Reading::Empty, away + DEPARTURE, action);
-    let due = away + DEPARTURE;
-    assert_eq!(visit.drive(off, Some(true), due), Some(Action::Off));
-    assert_eq!(visit.drive(off, None, due + RETRY - Duration::from_millis(1)), None);
-    assert_eq!(visit.drive(off, None, due + RETRY), Some(Action::Off));
-    assert_eq!(visit.drive(off, Some(true), due + RETRY * 2), None);
-    assert_eq!(visit.drive(off, Some(false), due + RETRY * 2), None);
+    for (reading, at) in
+        [(Reading::Empty, away), (Reading::Unknown, away + DEPARTURE), (Reading::Empty, away + DEPARTURE * 2)]
+    {
+        assert_eq!(visit.desired(reading, at, action), None, "vacancy evidence must be continuous");
+    }
+    let due = away + DEPARTURE * 3;
+    let off = visit.desired(Reading::Empty, due, action);
+    for (actual, delay, expected) in [
+        (Some(true), Duration::ZERO, off),
+        (None, RETRY - Duration::from_millis(1), None),
+        (None, RETRY, off),
+        (Some(true), RETRY * 2, None),
+        (Some(false), RETRY * 2, None),
+    ] {
+        assert_eq!(visit.drive(off, actual, due + delay), expected, "off retry at {delay:?}");
+    }
+    assert_eq!(off, Some(Action::Off));
     assert!(!visit.managed);
 }
 

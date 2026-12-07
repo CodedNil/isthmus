@@ -9,10 +9,10 @@ use std::mem;
 pub(super) fn apply_history(state: &mut Snapshot, rows: &Value, start: i64) {
     state.power_history = Some(power_buckets(&rows[POWER_ENTITY], start));
     for (fan, reading) in Purifier::ALL.into_iter().zip(&mut state.particulates) {
-        reading.history = Some(history_samples(&rows[fan.pm_entity()], start, pm_reading));
+        reading.history = Some(history_samples(&rows[fan.pm_entity()], start, AirMetric::Particles));
     }
     for (metric, reading) in AirMetric::ALL.into_iter().zip(&mut state.bedroom_air) {
-        reading.history = Some(history_samples(&rows[metric.entity()], start, |value| air_reading(metric, value)));
+        reading.history = Some(history_samples(&rows[metric.entity()], start, metric));
     }
 }
 
@@ -20,19 +20,15 @@ fn replace<T: Copy + PartialEq>(slot: &mut T, next: T) -> bool {
     mem::replace(slot, next) != next
 }
 
-fn history_samples(rows: &Value, start: i64, parse: impl Fn(Option<&str>) -> Option<f32>) -> Vec<HistorySample> {
+fn history_samples(rows: &Value, start: i64, metric: AirMetric) -> Vec<HistorySample> {
     let mut samples: Vec<_> = recorder_rows(rows)
         .map(|(timestamp, value)| HistorySample {
             time: ((timestamp - start as f64) / HISTORY_WINDOW as f64).clamp(0.0, 1.0) as f32,
-            value: parse(value),
+            value: air_reading(metric, value),
         })
         .collect();
     samples.sort_by(|a, b| a.time.total_cmp(&b.time));
     samples
-}
-
-fn pm_reading(value: Option<&str>) -> Option<f32> {
-    air_reading(AirMetric::Particles, value)
 }
 
 fn air_reading(metric: AirMetric, value: Option<&str>) -> Option<f32> {
@@ -59,8 +55,10 @@ fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
     let mut bins = [(0.0, 0.0); POWER_BUCKETS];
     let mut rows = recorder_rows(rows)
         .filter_map(|(timestamp, value)| {
-            let watts = value?.parse::<f64>().ok().filter(|watts| watts.is_finite());
-            Some(((timestamp - start).clamp(0.0, HISTORY_WINDOW as f64), watts))
+            Some((
+                (timestamp - start).clamp(0.0, HISTORY_WINDOW as f64),
+                value?.parse::<f64>().ok().filter(|watts| watts.is_finite()),
+            ))
         })
         .peekable();
     while let Some((from, watts)) = rows.next() {
@@ -153,7 +151,7 @@ pub(super) fn apply_state(
     for fan in Purifier::ALL {
         let reading = &mut snapshot.particulates[fan as usize];
         if entity == fan.pm_entity() {
-            return replace(&mut reading.current, pm_reading(value));
+            return replace(&mut reading.current, air_reading(AirMetric::Particles, value));
         }
         if entity == fan.filter_entity() {
             return replace(&mut reading.replace_filter, value == Some("on"));
@@ -162,14 +160,7 @@ pub(super) fn apply_state(
     if let Some(metric) = AirMetric::ALL.into_iter().find(|metric| metric.entity() == entity) {
         return replace(&mut snapshot.bedroom_air[metric as usize].current, air_reading(metric, value));
     }
-    let bin = match entity {
-        "sensor.recycling_bin_days" => Some(&mut snapshot.bin_days.blue),
-        "sensor.black_bin_days" => Some(&mut snapshot.bin_days.black),
-        _ => None,
-    };
-    if let Some(days) = bin {
-        return replace(days, value.and_then(|value| value.parse().ok()));
-    }
+    let days = || value.and_then(|value| value.parse().ok());
     if entity == HEATER_SWITCH {
         let powered = value == Some("on");
         let changed = replace(&mut snapshot.heater.powered, powered);
@@ -180,6 +171,8 @@ pub(super) fn apply_state(
         return changed;
     }
     let reading = match entity {
+        "sensor.recycling_bin_days" => return replace(&mut snapshot.bin_days.blue, days()),
+        "sensor.black_bin_days" => return replace(&mut snapshot.bin_days.black, days()),
         HEATER_METER
             if snapshot.heater.powered
                 && last_changed(state).zip(*heater_since).is_none_or(|(reading, on)| reading >= on) =>

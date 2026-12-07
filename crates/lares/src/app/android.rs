@@ -172,8 +172,7 @@ fn android_main(app: AndroidApp) {
         if let Ok(mut events) = app.input_events_iter() {
             // Input asks for a frame at once, as the desktop app does, rather than at the idle refresh.
             while events.next(|event| {
-                touch(&mut active.app, &mut spread, event, viewport);
-                active.redraw();
+                active.input(false, |app| touch(app, &mut spread, event, viewport));
                 InputStatus::Handled
             }) {}
         }

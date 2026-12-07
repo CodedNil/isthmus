@@ -25,28 +25,8 @@ enum Zone {
 impl Zone {
     const ALL: [Self; 5] = [Self::Hall, Self::Kitchen, Self::LoungeLeft, Self::LoungeRight, Self::Bedroom];
 
-    const fn group(self) -> &'static str {
-        [
-            "light.hall_downlights",
-            "light.kitchen_downlights",
-            "light.lounge_left_downlights",
-            "light.lounge_right_downlights",
-            "light.bedroom_downlights",
-        ][self as usize]
-    }
-
-    const fn native_group(self) -> &'static str {
-        if matches!(self, Self::LoungeLeft) { "light.lounge_left_downlights_zigbee" } else { self.group() }
-    }
-
-    /// Sensor coverage determines whether a missing map position is trustworthy.
-    /// These indexes match `Sensor::ALL`. They are not Shelly occupancy zones.
-    const fn coverage(self) -> &'static [usize] {
-        match self {
-            Self::Hall => &[0, 1, 2],
-            Self::Kitchen | Self::LoungeLeft | Self::LoungeRight => &[0, 1],
-            Self::Bedroom => &[2],
-        }
+    const fn devices(self) -> &'static ZoneDevices {
+        &DEVICES[self as usize]
     }
 
     fn locate(point: [f32; 2]) -> Option<Self> {
@@ -69,6 +49,46 @@ impl Zone {
         }
     }
 }
+
+struct ZoneDevices {
+    target: &'static str,
+    native: Option<(&'static str, usize)>,
+    bulbs: &'static [&'static str],
+    // Sensor::ALL indexes, not Shelly occupancy zones.
+    coverage: &'static [usize],
+}
+
+impl ZoneDevices {
+    fn members(&self, target: &str) -> &[&'static str] {
+        if target == self.target {
+            self.bulbs
+        } else if let Some((_, count)) = self.native.filter(|&(native, _)| native == target) {
+            &self.bulbs[..count]
+        } else {
+            &[]
+        }
+    }
+}
+
+// Native HA groups do not expose their members in state. Keep the fixture IDs with the default target.
+macro_rules! zone_devices {
+    ($room:literal, $coverage:expr, $native:expr; $($suffix:literal),+) => {
+        ZoneDevices {
+            target: concat!("light.", $room, "_downlights"),
+            native: $native,
+            bulbs: &[$(concat!("light.", $room, "_gu10_light", $suffix)),+],
+            coverage: $coverage,
+        }
+    };
+}
+
+const DEVICES: [ZoneDevices; 5] = [
+    zone_devices!("hall", &[0, 1, 2], None; "", "_2", "_3", "_4"),
+    zone_devices!("kitchen", &[0, 1], None; "", "_2"),
+    zone_devices!("lounge_left", &[0, 1], Some(("light.lounge_left_downlights_zigbee", 3)); "_3", "_4", "_5", "_6"),
+    zone_devices!("lounge_right", &[0, 1], None; "", "_2", "_3", "_4"),
+    zone_devices!("bedroom", &[2], None; "", "_2", "_8", "_9"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Color {
@@ -101,32 +121,25 @@ impl Environment {
         const EVENING: u16 = 18 * 60;
         const NIGHT: u16 = 22 * 60;
         let night = !(MORNING..NIGHT).contains(&minute);
-        let at = |brightness, kelvin| Some(Action::On { brightness, color: Color::Kelvin(kelvin) });
-        match zone {
+        let white = Color::Kelvin;
+        let (brightness, color) = match zone {
             Zone::Hall => {
-                let rain = (MORNING..9 * 60).contains(&minute) && self.rain.is_some_and(|rain| rain > 40.0);
-                let color = if rain { Color::RainBlue } else { Color::Kelvin(3000) };
-                Some(Action::On { brightness: ramp(minute, 10, 80), color })
+                let blue = (MORNING..9 * 60).contains(&minute) && self.rain.is_some_and(|rain| rain > 40.0);
+                (ramp(minute, 10, 80), if blue { Color::RainBlue } else { white(3000) })
             }
-            Zone::Kitchen => at(ramp(minute, 40, 90), 3000),
-            Zone::Bedroom if self.sun_below => {
-                if night {
-                    at(3, 2202)
-                } else {
-                    at(25, 2700)
-                }
-            }
+            Zone::Kitchen => (ramp(minute, 40, 90), white(3000)),
+            Zone::Bedroom if self.sun_below && night => (3, white(2202)),
+            Zone::Bedroom if self.sun_below => (25, white(2700)),
             Zone::LoungeLeft | Zone::LoungeRight if self.sun_below || self.lounge_lux.is_some_and(|lux| lux < 30.0) => {
-                if night {
-                    at(15, 2700)
-                } else if minute >= EVENING {
-                    at(35, 2700)
-                } else {
-                    at(60, 3000)
+                match (night, minute >= EVENING) {
+                    (true, _) => (15, white(2700)),
+                    (false, true) => (35, white(2700)),
+                    (false, false) => (60, white(3000)),
                 }
             }
-            Zone::Bedroom | Zone::LoungeLeft | Zone::LoungeRight => None,
-        }
+            Zone::Bedroom | Zone::LoungeLeft | Zone::LoungeRight => return None,
+        };
+        Some(Action::On { brightness, color })
     }
 }
 
@@ -158,7 +171,7 @@ fn readings(frame: &Frame, origin: [f32; 2], since: Instant, now: Instant) -> [R
         Some(seen) if seen >= since => Reading::Occupied(seen),
         // Positions from before this HA connection aren't an entry or vacancy.
         Some(_) => Reading::Unknown,
-        None if zone.coverage().iter().all(|&source| frame.coverage[source].known(now)) => Reading::Empty,
+        None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => Reading::Empty,
         None => Reading::Unknown,
     })
 }
@@ -223,68 +236,54 @@ impl Visit {
         if matches!(self.manual, Manual::OnUntil(until) if now >= until) {
             self.manual = Manual::Auto;
         }
-        let action = match reading {
-            Reading::Occupied(seen) => {
-                self.absent_since = None;
-                if !self.occupied {
-                    let first = *self.first_hit.get_or_insert(seen);
-                    if seen.saturating_duration_since(first) < ARRIVAL {
-                        return None;
-                    }
-                    self.occupied = true;
-                    self.scene = entry_scene();
-                    self.attempt = None;
-                }
-                self.scene
+        if let Reading::Occupied(seen) = reading {
+            self.absent_since = None;
+            if !self.occupied && seen.saturating_duration_since(*self.first_hit.get_or_insert(seen)) >= ARRIVAL {
+                self.occupied = true;
+                self.scene = entry_scene();
+                self.attempt = None;
             }
-            Reading::Empty => {
-                self.first_hit = None;
-                let elapsed = now.saturating_duration_since(*self.absent_since.get_or_insert(now));
-                if elapsed < DEPARTURE {
-                    return None;
-                }
-                self.occupied = false;
-                self.scene = None;
-                if self.manual == Manual::Off && elapsed >= MANUAL_OFF_VACANCY {
-                    self.manual = Manual::Auto;
-                }
-                self.managed.then_some(Action::Off)
+            return self.scene.filter(|_| self.occupied && self.manual == Manual::Auto);
+        }
+        self.first_hit = None;
+        if reading == Reading::Unknown {
+            self.absent_since = None;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(*self.absent_since.get_or_insert(now));
+        if elapsed >= DEPARTURE {
+            self.occupied = false;
+            self.scene = None;
+            if self.manual == Manual::Off && elapsed >= MANUAL_OFF_VACANCY {
+                self.manual = Manual::Auto;
             }
-            Reading::Unknown => {
-                self.first_hit = None;
-                self.absent_since = None;
-                None
-            }
-        };
-        action.filter(|_| self.manual == Manual::Auto)
+            return (self.managed && self.manual == Manual::Auto).then_some(Action::Off);
+        }
+        None
     }
 
     fn drive(&mut self, action: Option<Action>, actual: Option<bool>, now: Instant) -> Option<Action> {
         let action = action?;
-        if actual == Some(action.powered()) {
-            self.managed &= action.powered();
+        let on = action.powered();
+        let acknowledged = actual == Some(on);
+        if acknowledged {
+            self.managed &= on;
             self.attempt = self.attempt.filter(|attempt| attempt.action == action);
-            if let Some(attempt) = &mut self.attempt
-                && attempt.due(action, now)
-            {
-                attempt.retry_at = None;
-            }
+        } else if on && actual.is_none() && self.attempt.is_none() {
+            // A missing light is not evidence it needs to be turned on.
             return None;
         }
-        // An unavailable light isn't evidence it needs to be turned on.
-        if action.powered() && actual.is_none() && self.attempt.is_none() {
-            return None;
-        }
-        if let Some(attempt) = self.attempt.as_mut().filter(|attempt| attempt.action == action) {
-            if !attempt.due(action, now) {
+        let retry = self.attempt.as_mut().filter(|attempt| attempt.action == action);
+        if let Some(retry) = retry {
+            if !retry.due(action, now) {
                 return None;
             }
-            attempt.retry_at = None;
-        } else {
-            self.managed |= action.powered();
+            retry.retry_at = None;
+        } else if !acknowledged {
+            self.managed |= on;
             self.attempt = Some(Attempt { action, retry_at: Some(now + RETRY) });
         }
-        Some(action)
+        (!acknowledged).then_some(action)
     }
 }
 

@@ -1,5 +1,5 @@
 //! Analytic soft shadows with tile-binned lights and blockers.
-use super::illumination::{self, Blocker, Map, Slice, Source, TILE, load};
+use super::illumination::{self, Blocker, Grid, Map, Slice, Source, TILE, load};
 use crate::render::{
     Sun,
     geometry::rays::{EMPTY, rounded_span, slab, slabs, span_intersection, span_union},
@@ -47,8 +47,8 @@ pub fn activity_changed(old: &[Source], new: &[Source]) -> bool {
 }
 
 #[expect(clippy::missing_const_for_fn, reason = "shader slice loads are runtime operations")]
-fn path_at(paths: &[u32], offset: usize) -> UVec3 {
-    uvec3(paths[offset], paths[offset + 1], paths[offset + 2])
+fn path_at(paths: Slice<'_, u32>, offset: usize) -> UVec3 {
+    uvec3(load(paths, offset), load(paths, offset + 1), load(paths, offset + 2))
 }
 
 /// Tile and source records are triples; the much larger blocker lists store single indices.
@@ -89,18 +89,15 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
         for slot in (begin..end).step_by(PATH_WORDS) {
             let emitter = emitters[paths[slot] as usize];
             let center = (emitter.min + emitter.max) * 0.5;
-            let half = (emitter.max - emitter.min) * 0.5;
+            let half = emitter.size() * 0.5;
             let across = (center - point).normalize_or_zero().perp();
             let width = tile_half.max(half).dot(across.abs());
-            let bounds = Rect::new(tile.min.min(emitter.min), tile.max.max(emitter.max));
+            let bounds = tile.union(emitter);
             candidates.clear();
             for (index, &(_, wall, _)) in walls.iter().enumerate() {
                 let offset = (wall.min + wall.max) * 0.5 - point;
-                let half = (wall.max - wall.min) * 0.5;
-                if wall.min.cmple(bounds.max).all()
-                    && wall.max.cmpge(bounds.min).all()
-                    && offset.dot(across).abs() <= width + half.dot(across.abs())
-                {
+                let half = wall.size() * 0.5;
+                if !wall.intersection(bounds).is_empty() && offset.dot(across).abs() <= width + half.dot(across.abs()) {
                     candidates.push((offset.length_squared(), index as u32));
                 }
             }
@@ -184,12 +181,13 @@ fn circle_interval(center: Vec2, radius: f32, near: f32, end: f32) -> Vec2 {
     if low >= high {
         return EMPTY;
     }
-    let rim = |x: f32| (radius * radius - (x - center.x).powi(2)).max(0.0).sqrt();
-    let a = vec2(center.y - rim(low), center.y + rim(low)) / low;
-    let b = vec2(center.y - rim(high), center.y + rim(high)) / high;
-    let mut bounds = span_union(a, b);
-    let distance = center.length_squared();
     let r2 = radius * radius;
+    let slopes_at = |x: f32| {
+        let rim = (r2 - (x - center.x).powi(2)).max(0.0).sqrt();
+        vec2(center.y - rim, center.y + rim) / x
+    };
+    let mut bounds = span_union(slopes_at(low), slopes_at(high));
+    let distance = center.length_squared();
     if distance > r2 {
         let base = center * (1.0 - r2 / distance);
         let offset = center.perp() * (radius * (distance - r2).sqrt() / distance);
@@ -459,115 +457,113 @@ fn window(receiver: Vec3, normal: Vec3, source: Source, sun: Sun, occluders: Occ
             * visibility::<false>(receiver, (source.center + landing).extend(z), 0.065, occluders)
 }
 
-pub fn incident(
-    map: Map,
-    paths: &[u32],
-    blockers: &[Blocker],
-    sources: &[Source],
-    point: Vec3,
-    normal: Vec3,
-    sun: Sun,
-) -> Vec3 {
-    let surface = Surface { receiver: point.truncate(), height: point.z * HEIGHT_SCALE, normal, ..Surface::EMPTY };
-    lighting::<false>(map, paths, blockers, sources, surface, Vec3::Z, sun).0
+/// Lights and the geometry they illuminate in one render query.
+#[derive(Clone, Copy)]
+pub struct Lights<'a> {
+    pub map: Map,
+    pub geometry: Grid<'a, Blocker>,
+    pub paths: Slice<'a, u32>,
+    pub sources: Slice<'a, Source>,
+    pub sun: Sun,
 }
 
-pub fn lighting<const REFLECTIONS: bool>(
-    map: Map,
-    paths: &[u32],
-    blockers: &[Blocker],
-    sources: &[Source],
-    surface: Surface,
-    view: Vec3,
-    sun: Sun,
-) -> (Vec3, Vec3) {
-    let point = surface.receiver;
-    let tile = map.tile(point);
-    if tile == u32::MAX {
-        return (Vec3::ZERO, Vec3::ZERO);
+impl Lights<'_> {
+    pub fn incident(self, point: Vec3, normal: Vec3) -> Vec3 {
+        let surface = Surface { receiver: point.truncate(), height: point.z * HEIGHT_SCALE, normal, ..Surface::EMPTY };
+        self.illuminate::<false>(surface, Vec3::Z).0
     }
-    let bounds = path_at(paths, tile as usize * PATH_WORDS);
-    let use_mask = bounds.y - bounds.x <= u32::BITS * PATH_WORDS as u32;
-    let mut active = bounds.z;
-    let mut next = bounds.x;
-    let normal = surface.finish.truncate();
-    let reflected = normal * (2.0 * normal.dot(view)) - view;
-    let height = surface.height / HEIGHT_SCALE;
-    let receiver = point.extend(height + surface.normal.z * 0.004);
-    let glossy = REFLECTIONS && surface.finish.w > 0.0;
-    let mut diffuse = Vec3::ZERO;
-    let mut reflection = Vec3::ZERO;
-    while next < bounds.y {
-        let slot = if use_mask {
-            if active == 0 {
-                break;
-            }
-            let bit = active.trailing_zeros();
-            active &= active - 1;
-            bounds.x + bit * PATH_WORDS as u32
-        } else {
-            next
-        };
-        next = slot + PATH_WORDS as u32;
-        let path = path_at(paths, slot as usize);
-        let source = sources[path.x as usize];
-        let occluders = Occluders { span: path.yz(), paths, blockers };
-        if source.half_width > 0.0 {
-            if sun.sky.max_element() <= 0.0 && sun.radiance.max_element() <= 0.0 {
-                continue;
-            }
-            let delta = source.center - point;
-            let fade = 1.0 - delta.length_squared().smoothstep(4.45f32.powi(2), WINDOW_REACH.powi(2));
-            if fade <= 0.0 {
-                continue;
-            }
-            diffuse += window(receiver, surface.normal, source, sun, occluders) * fade;
-            if !glossy {
-                continue;
-            }
-            let depth = delta.dot(source.outward);
-            if depth <= 0.0 || sun.sky.max_element() <= 0.0 {
-                continue;
-            }
-            // Sample the closest part of the window to the mirror ray, softened by surface roughness.
-            let reach = depth / reflected.truncate().dot(source.outward).max(0.055);
-            let across = source.outward.perp();
-            let along =
-                ((reflected.truncate() * reach - delta).dot(across)).clamp(-source.half_width, source.half_width);
-            let aperture = source.center + across * along;
-            let z = (height + reflected.z * reach)
-                .clamp(source.height - source.half_height, source.height + source.half_height);
-            let ray = (aperture - point).extend(z - height);
-            let direction = ray.normalize_or_zero();
-            let sheen = reflected.dot(direction).max(0.0).powi(12) * 0.10;
-            let strength = specular(surface.finish, view, direction) + sheen;
-            if strength > 0.001 {
-                let sky = sun.sky / (sun.sky.max_element() + 28.0);
-                let area = (source.half_width * source.half_height / (0.14 + ray.length_squared())).min(0.88);
-                reflection += sky
-                    * (strength * area * 1.6 * fade)
-                    * visibility::<false>(receiver, aperture.extend(z), 0.14, occluders);
-            }
-        } else if source.color.max_element() > 0.0 {
-            let target = source.center.extend(source.height);
-            let ray = target - receiver;
-            let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
-            if fade <= 0.0001 || (source.beam_exponent > 0.0 && ray.z <= 0.0) {
-                continue;
-            }
-            let direction = ray.normalize_or_zero();
-            let beam = if source.beam_exponent > 0.0 { direction.z.max(0.0).powf(source.beam_exponent) } else { 1.0 };
-            let diffuse_weight = surface.normal.dot(direction).max(0.0);
-            let highlight = if glossy { specular(surface.finish, view, direction) } else { 0.0 };
-            if beam * fade > 0.0001 && (diffuse_weight > 0.0 || highlight > 0.001) {
-                let visible = electric_visibility(receiver, ray, source, occluders);
-                let irradiance = source.color * (visible * fade * beam / (ray.length_squared() + 0.42));
-                diffuse += irradiance * diffuse_weight;
-                reflection += irradiance * (0.179 * highlight);
+
+    pub fn illuminate<const REFLECTIONS: bool>(self, surface: Surface, view: Vec3) -> (Vec3, Vec3) {
+        let Self { map, geometry, paths, sources, sun } = self;
+        let point = surface.receiver;
+        let tile = map.tile(point);
+        if tile == u32::MAX {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let bounds = path_at(paths, tile as usize * PATH_WORDS);
+        let use_mask = bounds.y - bounds.x <= u32::BITS * PATH_WORDS as u32;
+        let mut active = bounds.z;
+        let mut next = bounds.x;
+        let normal = surface.finish.truncate();
+        let reflected = normal * (2.0 * normal.dot(view)) - view;
+        let height = surface.height / HEIGHT_SCALE;
+        let receiver = point.extend(height + surface.normal.z * 0.004);
+        let glossy = REFLECTIONS && surface.finish.w > 0.0;
+        let mut diffuse = Vec3::ZERO;
+        let mut reflection = Vec3::ZERO;
+        while next < bounds.y {
+            let slot = if use_mask {
+                if active == 0 {
+                    break;
+                }
+                let bit = active.trailing_zeros();
+                active &= active - 1;
+                bounds.x + bit * PATH_WORDS as u32
+            } else {
+                next
+            };
+            next = slot + PATH_WORDS as u32;
+            let path = path_at(paths, slot as usize);
+            let source = load(sources, path.x as usize);
+            let occluders = Occluders { span: path.yz(), paths, blockers: geometry.items };
+            if source.half_width > 0.0 {
+                if sun.sky.max_element() <= 0.0 && sun.radiance.max_element() <= 0.0 {
+                    continue;
+                }
+                let delta = source.center - point;
+                let fade = 1.0 - delta.length_squared().smoothstep(4.45f32.powi(2), WINDOW_REACH.powi(2));
+                if fade <= 0.0 {
+                    continue;
+                }
+                diffuse += window(receiver, surface.normal, source, sun, occluders) * fade;
+                if !glossy {
+                    continue;
+                }
+                let depth = delta.dot(source.outward);
+                if depth <= 0.0 || sun.sky.max_element() <= 0.0 {
+                    continue;
+                }
+                // Sample the closest part of the window to the mirror ray, softened by surface roughness.
+                let reach = depth / reflected.truncate().dot(source.outward).max(0.055);
+                let across = source.outward.perp();
+                let along =
+                    ((reflected.truncate() * reach - delta).dot(across)).clamp(-source.half_width, source.half_width);
+                let aperture = source.center + across * along;
+                let z = (height + reflected.z * reach)
+                    .clamp(source.height - source.half_height, source.height + source.half_height);
+                let ray = (aperture - point).extend(z - height);
+                let direction = ray.normalize_or_zero();
+                let sheen = reflected.dot(direction).max(0.0).powi(12) * 0.10;
+                let strength = specular(surface.finish, view, direction) + sheen;
+                if strength > 0.001 {
+                    let sky = sun.sky / (sun.sky.max_element() + 28.0);
+                    let area = (source.half_width * source.half_height / (0.14 + ray.length_squared())).min(0.88);
+                    reflection += sky
+                        * (strength * area * 1.6 * fade)
+                        * visibility::<false>(receiver, aperture.extend(z), 0.14, occluders);
+                }
+            } else if source.color.max_element() > 0.0 {
+                let target = source.center.extend(source.height);
+                let ray = target - receiver;
+                let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
+                if fade <= 0.0001 || (source.beam_exponent > 0.0 && ray.z <= 0.0) {
+                    continue;
+                }
+                let direction = ray.normalize_or_zero();
+                let beam =
+                    if source.beam_exponent > 0.0 { direction.z.max(0.0).powf(source.beam_exponent) } else { 1.0 };
+                let diffuse_weight = surface.normal.dot(direction).max(0.0);
+                let highlight = if glossy { specular(surface.finish, view, direction) } else { 0.0 };
+                if beam * fade > 0.0001 && (diffuse_weight > 0.0 || highlight > 0.001) {
+                    let visible = electric_visibility(receiver, ray, source, occluders);
+                    let irradiance = source.color * (visible * fade * beam / (ray.length_squared() + 0.42));
+                    diffuse += irradiance * diffuse_weight;
+                    reflection += irradiance * (0.179 * highlight);
+                }
             }
         }
+        (diffuse, reflection)
     }
-    (diffuse, reflection)
 }
 
 #[cfg(test)]
@@ -601,8 +597,8 @@ mod tests {
         assert!(!activity_changed(&on, &[lamp(0.5), lamp(1.0), lamp(0.0)]));
     }
 
-    fn blocker(mark: Mark) -> Blocker {
-        Blocker { quad: mark.light_footprint(), radius: mark.radius, heights: vec2(0.0, 2.4), albedo: mark.color }
+    fn blocker(mark: Mark, height: f32) -> Blocker {
+        Blocker { quad: mark.light_footprint(), radius: mark.radius, heights: vec2(0.0, height), albedo: mark.color }
     }
 
     fn occluders(blockers: &[Blocker]) -> Occluders<'_> {
@@ -613,7 +609,7 @@ mod tests {
     fn overhead_shadow() {
         let mark =
             Mark::new(Object::new(Kind::Bed, vec3(0.0, 0.0, 0.35), vec3(1.0, 1.0, 0.7), Material::Wood), FURNITURE);
-        let block = Blocker { heights: vec2(0.0, 0.7), ..blocker(mark) };
+        let block = blocker(mark, 0.7);
         let visibility = |x| overhead_visibility(vec3(x, 0.0, 0.0), vec3(0.0, 0.0, 2.4), 0.22, occluders(&[block]));
         assert!(visibility(0.40) < 0.001);
         assert!((visibility(0.50) - 0.5).abs() < 0.001);
@@ -634,7 +630,7 @@ mod tests {
     fn area_penumbra() {
         let wall = Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.08, 1.0, 2.4), Material::Paint), WALL);
         let at = |y: f32, target: f32| {
-            visibility::<false>(vec3(0.0, y, 0.0), vec3(target, 0.0, 0.0), 0.2, occluders(&[blocker(wall)]))
+            visibility::<false>(vec3(0.0, y, 0.0), vec3(target, 0.0, 0.0), 0.2, occluders(&[blocker(wall, 2.4)]))
         };
         assert!(at(0.0, 2.0) < 0.001);
         let penumbra = at(1.0, 2.0);
@@ -654,7 +650,7 @@ mod tests {
             },
             FURNITURE,
         );
-        let blockers = [jamb(0.55), jamb(-0.55), door].map(blocker);
+        let blockers = [jamb(0.55), jamb(-0.55), door].map(|mark| blocker(mark, 2.4));
         let visible = |count| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, occluders(&blockers[..count]));
         assert!(visible(2) > 0.4);
         assert!(visible(3) < 0.001);
@@ -664,7 +660,7 @@ mod tests {
     fn low_blocker() {
         let mark =
             Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.20, 1.0, 0.24), Material::Wood), FURNITURE);
-        let block = Blocker { heights: vec2(0.0, 0.24), ..blocker(mark) };
+        let block = blocker(mark, 0.24);
         let visibility_at = |height| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, height), 0.2, occluders(&[block]));
         assert!(visibility_at(0.10) < 0.001);
         assert!(visibility_at(2.40) > 0.999);

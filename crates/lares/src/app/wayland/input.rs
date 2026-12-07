@@ -1,5 +1,6 @@
 //! Pointer and touch events in the render buffer's coordinate space.
-use super::{Runtime, Wayland, dispatch};
+use super::{Wayland, dispatch};
+use crate::app::App;
 use isthmus::glam::{Vec2, vec2};
 use wayland_client::{
     Proxy as _, WEnum, delegate_noop,
@@ -47,24 +48,19 @@ impl Wayland {
     fn move_pointer(&mut self, x: f64, y: f64, hover: bool) {
         let size = Vec2::from_array(self.pixel_size().map(|pixels| pixels as f32));
         let logical = Vec2::from_array(self.logical.map(|points| points as f32));
-        self.with_input(|runtime| {
-            runtime.app.pointer_moved(vec2(x as f32, y as f32) * (size / logical), size);
+        self.with_input(|app| {
+            app.pointer_moved(vec2(x as f32, y as f32) * (size / logical), size);
             if !hover {
-                runtime.app.pointer_left();
+                app.pointer_left();
             }
         });
         self.update_cursor();
     }
 
     fn press_pointer(&mut self, pressed: bool) {
-        self.with_input(|runtime| {
-            if pressed {
-                runtime.app.pointer_pressed();
-            } else {
-                runtime.app.pointer_released();
-                runtime.send_commands();
-            }
-        });
+        if let Some(runtime) = &mut self.runtime {
+            runtime.input(!pressed, |app| if pressed { app.pointer_pressed() } else { app.pointer_released() });
+        }
         self.update_cursor();
     }
 
@@ -77,17 +73,16 @@ impl Wayland {
 
     pub(super) fn release_input(&mut self) {
         self.input.touch_id = None;
-        self.with_input(|runtime| {
-            runtime.app.pointer_left();
-            runtime.app.pointer_cancelled();
+        self.with_input(|app| {
+            app.pointer_left();
+            app.pointer_cancelled();
         });
         self.update_cursor();
     }
 
-    fn with_input(&mut self, action: impl FnOnce(&mut Runtime)) {
+    fn with_input(&mut self, action: impl FnOnce(&mut App)) {
         if let Some(runtime) = &mut self.runtime {
-            action(runtime);
-            runtime.redraw();
+            runtime.input(false, action);
         }
     }
 }
@@ -142,7 +137,7 @@ dispatch!(Wayland, WlPointer, |state, _proxy, event, _queue| {
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. }
                 if value != 0.0 =>
             {
-                state.with_input(|runtime| runtime.app.scrolled(value.signum() as f32));
+                state.with_input(|app| app.scrolled(value.signum() as f32));
             }
             _ => {}
         },

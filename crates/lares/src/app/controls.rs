@@ -173,21 +173,21 @@ impl App {
     }
 
     pub(crate) fn light_deadline(&self) -> Option<Instant> {
-        match self.gesture {
-            Gesture::Level(press) if self.slider.is_none() => press.deadline,
-            _ => None,
-        }
+        self.pending_slider().map(|(_, deadline)| deadline)
+    }
+
+    fn pending_slider(&self) -> Option<(LightPress, Instant)> {
+        let Gesture::Level(press) = self.gesture else { return None };
+        press.deadline.filter(|_| self.slider.is_none()).map(|deadline| (press, deadline))
     }
 
     pub(crate) fn advance_light_press(&mut self, now: Instant) {
-        if let Gesture::Level(press) = self.gesture
-            && self.light_deadline().is_some_and(|deadline| now >= deadline)
+        if let Some((press, deadline)) = self.pending_slider()
+            && now >= deadline
         {
             self.open_slider(press, self.pointer.y, now);
         }
-        if self.slider.as_ref().is_some_and(|slider| slider.closing(now) >= 1.0) {
-            self.slider = None;
-        }
+        let _ = self.slider.take_if(|slider| slider.closing(now) >= 1.0);
     }
 
     fn open_slider(&mut self, press: LightPress, grab_y: f32, now: Instant) {
@@ -236,17 +236,17 @@ impl LightSlider {
         let (projected, radius) = scene.control_marker(camera, press.fixture);
         let center = projected + viewport * 0.5;
         let fan = Purifier::from_entity(press.group);
-        let radius = if fan.is_some() { 16.0 } else { (radius * 1.14).clamp(11.0, 24.0) };
         let auto = fan.is_some_and(|fan| scene.purifier_in_auto(fan));
         let initial_level = (!auto).then(|| scene.control_level(press.fixture, fan));
         let level = initial_level.unwrap_or_default();
-        let auto_left = if fan.is_some() { 16.0 + 2.0 * radius } else { 0.0 };
-        let shift = if auto { auto_left } else { 0.0 };
-        let rail_x = if fan.is_some() {
+        let (radius, auto_left, shift, rail_x) = if fan.is_some() {
+            let radius = 16.0;
+            let auto_left = 16.0 + 2.0 * radius;
+            let shift = if auto { auto_left } else { 0.0 };
             let min_x = auto_left + 24.0;
-            (center.x + shift).clamp(min_x, (viewport.x - 24.0).max(min_x))
+            (radius, auto_left, shift, (center.x + shift).clamp(min_x, (viewport.x - 24.0).max(min_x)))
         } else {
-            center.x
+            ((radius * 1.14).clamp(11.0, 24.0), 0.0, 0.0, center.x)
         };
         let length = (viewport.y * 0.23)
             .clamp(96.0, 220.0)

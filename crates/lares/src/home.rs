@@ -151,7 +151,7 @@ impl Object {
 }
 
 bitflags::bitflags! {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct Walls: u32 { const LEFT=1; const TOP=2; const RIGHT=4; const BOTTOM=8; }
 }
 
@@ -165,6 +165,7 @@ pub(crate) struct Door {
     pub outward: bool,
 }
 
+#[derive(Default)]
 pub struct Room {
     pub position: Vec2,
     pub outline: Vec<Vec2>,
@@ -213,13 +214,7 @@ impl Room {
             outline: outline.iter().copied().map(Vec2::from_array).collect(),
             floor,
             walls: Walls::all(),
-            furniture: vec![],
-            cuts: vec![],
-            opening_walls: vec![],
-            doors: vec![],
-            power_meter: false,
-            lights: vec![],
-            motions: vec![],
+            ..Self::default()
         }
     }
 

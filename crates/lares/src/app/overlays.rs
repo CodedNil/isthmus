@@ -30,11 +30,10 @@ impl App {
 
         let over_meter = self.scene.energy.watts.is_some() && hovered.is_some() && hovered == power_room;
         let over_readout = self.power_pinned || active && (inside_panel || over_meter);
-        if let Some(graph) = graph.filter(|graph| graph.plot.expanded(5.0).contains(self.pointer)) {
-            self.power_probe = graph.time_at(self.pointer);
-        } else if !self.power_pinned {
-            self.power_probe = -1.0;
-        }
+        let idle_probe = if self.power_pinned { self.power_probe } else { -1.0 };
+        self.power_probe = graph
+            .filter(|graph| graph.plot.expanded(5.0).contains(self.pointer))
+            .map_or(idle_probe, |graph| graph.time_at(self.pointer));
         approach(&mut self.power_hover, f32::from(u8::from(over_readout)), dt / 0.24);
 
         let pointer = (active && !self.power_pinned && !inside_panel).then_some(self.pointer);
@@ -45,19 +44,17 @@ impl App {
         self.scene.room_at(camera.sightline(self.pointer - viewport * 0.5).0)
     }
 
-    fn over_power_room(&self) -> bool {
-        self.scene.energy.watts.is_some()
-            && self.scene.power_meter.is_some_and(|(_, room)| {
-                self.room_beneath_pointer(self.camera.perspective(self.viewport), self.viewport) == Some(room)
-            })
-    }
-
     pub(super) fn pin_power_readout(&mut self) -> bool {
+        let viewport = self.viewport;
         let probe = self
-            .power_graph(self.viewport)
+            .power_graph(viewport)
             .filter(|graph| graph.panel.contains(self.pointer))
             .map(|graph| graph.time_at(self.pointer))
-            .or_else(|| self.over_power_room().then_some(-1.0));
+            .or_else(|| {
+                let (_, meter) = self.scene.power_meter?;
+                let room = self.room_beneath_pointer(self.camera.perspective(viewport), viewport);
+                (self.scene.energy.watts.is_some() && room == Some(meter)).then_some(-1.0)
+            });
         self.power_pinned = probe.is_some();
         if let Some(probe) = probe {
             self.power_probe = probe;

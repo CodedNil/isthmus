@@ -52,15 +52,16 @@ impl Presence {
             let gap = now.duration_since(last).as_secs_f32().clamp(0.2, 2.0);
             self.interval = if self.interval > 0.0 { self.interval.mul_add(0.7, gap * 0.3) } else { gap };
         }
-        for detection in &mut self.detections {
-            detection.visible = false;
-        }
-        for track in tracks.iter().take(20) {
+        self.detections.iter_mut().for_each(|detection| detection.visible = false);
+        let tracks = tracks.iter().take(20).filter_map(|track| {
             let point = Vec2::from_array(track.position);
-            if !point.is_finite() || point.abs().max_element() > 25.0 {
-                continue;
-            }
-            let height = track.height.map(Vec2::from_array);
+            (point.is_finite() && point.abs().max_element() <= 25.0).then_some((
+                track,
+                point,
+                track.height.map(Vec2::from_array),
+            ))
+        });
+        for (track, point, height) in tracks {
             if let Some(detection) = self.detections.iter_mut().find(|d| d.id == track.id) {
                 // A new glide starts from wherever the last one got to, so motion never jumps.
                 if detection.ghost.position.distance_squared(point) > 4.0 {
@@ -76,12 +77,8 @@ impl Presence {
                 }
             } else {
                 if self.detections.len() >= 20 {
-                    let oldest = self
-                        .detections
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.ghost.opacity.total_cmp(&b.ghost.opacity))
-                        .map_or(0, |(i, _)| i);
+                    let opacity = |index: usize| self.detections[index].ghost.opacity;
+                    let oldest = (0..self.detections.len()).min_by(|&a, &b| opacity(a).total_cmp(&opacity(b))).unwrap();
                     self.detections.remove(oldest);
                 }
                 self.detections.push(Detection {
@@ -126,23 +123,25 @@ impl Presence {
         let stale = self.received.is_none_or(|last| last.elapsed().as_secs_f32() > 5.0);
         let mut moving = false;
         self.detections.retain_mut(|detection| {
+            let ghost = &mut detection.ghost;
             detection.visible &= !stale;
             let target_opacity = f32::from(u8::from(detection.visible));
             detection.progress = (detection.progress + dt / self.interval.max(0.2)).min(1.0);
-            detection.ghost.position = detection.from.lerp(detection.target, detection.progress);
-            let visible = detection.ghost.opacity > 0.002;
-            detection.ghost.opacity += (target_opacity - detection.ghost.opacity) * blend;
-            moving |= visible != (detection.ghost.opacity > 0.002);
-            moving |= detection.progress < 1.0 || (target_opacity - detection.ghost.opacity).abs() > 0.005;
-            if detection.ghost.opacity > 0.002 {
-                if let (Some(current), Some(target)) = (&mut detection.ghost.height_bounds, detection.target_height) {
+            ghost.position = detection.from.lerp(detection.target, detection.progress);
+            let was_visible = ghost.opacity > 0.002;
+            ghost.opacity += (target_opacity - ghost.opacity) * blend;
+            let visible = ghost.opacity > 0.002;
+            moving |=
+                was_visible != visible || detection.progress < 1.0 || (target_opacity - ghost.opacity).abs() > 0.005;
+            if visible {
+                if let Some((current, target)) = ghost.height_bounds.as_mut().zip(detection.target_height) {
                     moving |= approach(current, target, blend);
                 }
-                let target = detection.ghost.height_bounds.map_or(Vec2::ONE, posture_profile);
-                moving |= approach(&mut detection.ghost.profile, target, posture_blend);
-                self.ghosts.push(detection.ghost);
+                moving |=
+                    approach(&mut ghost.profile, ghost.height_bounds.map_or(Vec2::ONE, posture_profile), posture_blend);
+                self.ghosts.push(*ghost);
             }
-            detection.visible || detection.ghost.opacity > 0.002
+            detection.visible || visible
         });
         moving
     }

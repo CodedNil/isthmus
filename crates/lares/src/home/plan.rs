@@ -22,20 +22,84 @@ pub fn rooms() -> Vec<Room> {
 }
 
 fn furnished_room(id: RoomId) -> Room {
+    let floor = match id {
+        RoomId::Bedroom | RoomId::Spare => Material::Carpet,
+        RoomId::Ensuite | RoomId::Bathroom => Material::Tile,
+        _ => Material::Floorboards,
+    };
+    let mut room = Room::from_plan(id, floor);
     match id {
-        RoomId::Hall => hall(),
-        RoomId::Lounge => lounge(),
-        RoomId::Kitchen => kitchen(),
+        RoomId::Hall => room
+            .walls(Walls::TOP)
+            .downlights("light.hall_downlights", &[(-1.675, 0.0), (0.0, 0.0), (1.675, 0.0), (-1.7, 1.55)])
+            .opening(vec2(-1.7, 2.55), 0.0, 0.8, 0.0, DOOR_HEIGHT)
+            .furniture(Kind::EntryDoor, (-1.7, 2.55, 0.0), (0.79, 0.045, DOOR_HEIGHT), 0.0)
+            .furniture(Kind::Radiator, (-0.425, 0.45, 0.0), (1.2, 0.1, 0.6), 0.0)
+            .furniture(Kind::ShoeStorage, (-1.30, 1.47, 0.0), (0.96, 0.17, 0.90), 90.0)
+            .furniture(Kind::Alocasia, (-1.35, 1.70, 0.902), (0.58, 0.58, 0.82), 0.0),
+        RoomId::Lounge => lounge(room),
+        RoomId::Kitchen => kitchen(room),
         RoomId::EntranceStorage | RoomId::Storage => {
-            let mut room = storage(id);
             room.power_meter = id == RoomId::EntranceStorage;
-            room
+            room.door(vec2(0.75, 0.0), -90.0)
         }
-        RoomId::Bedroom => bedroom(),
-        RoomId::Ensuite => ensuite(),
-        RoomId::Boiler => boiler_room(),
-        RoomId::Spare => spare_room(),
-        RoomId::Bathroom => bathroom(),
+        RoomId::Bedroom => room
+            .downlights("light.bedroom_downlights", &[(-0.95, -0.95), (0.95, -0.95), (-0.95, 0.15), (0.95, 0.15)])
+            .door(vec2(-0.25, 1.35), 90.0)
+            .window(vec2(0.0, -1.8), 0.0)
+            .furniture(Kind::Bed, BED_POSITION, BED_SIZE, BED_YAW)
+            .furniture(Kind::Headboard, HEADBOARD_POS, HEADBOARD_SIZE, 90.0)
+            .furniture(Kind::Nightstand, (1.625, -1.45, 0.0), (0.4, 0.55, 0.5), 90.0)
+            .furniture_material(Kind::Wardrobe, (1.225, 1.45, 0.0), (1.35, 0.6, WALL_HEIGHT), 0.0, Material::Maple)
+            .furniture(Kind::Dresser, (-1.69, 0.08, 0.0), (1.54, 0.48, 0.8), -90.0)
+            .furniture(Kind::Radiator, (0.0, -1.7, 0.0), (1.4, 0.1, 0.6), 0.0)
+            .furniture(Kind::DresserPlant, (-1.64, 0.60, 0.80), (0.30, 0.30, 0.36), 0.0)
+            .furniture(Kind::DresserSucculent, (-1.64, -0.35, 0.80), (0.23, 0.23, 0.29), 0.0)
+            .furniture_material(Kind::AirMonitor, (-1.55, 0.36, 0.80), (0.075, 0.056, 0.080), 90.0, Material::Paint)
+            .furniture_material(Kind::StandingPurifier, (-1.67, 0.035, 0.80), (0.19, 0.46, 0.53), 0.0, Material::Paint)
+            .furniture_material(Kind::Blossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0, Material::Ceramic)
+            .furniture(Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0),
+        RoomId::Ensuite => room
+            .downlights(None, &[(0.0, -0.4), (-0.4, 0.7)])
+            .door(vec2(0.8, -0.85), -90.0)
+            .window_width(vec2(0.0, -1.35), 0.0, 0.8)
+            .furniture(Kind::Shower, (-0.4, 0.65, 0.0), (0.7, 1.3, SHOWER_TRAY_HEIGHT), 0.0)
+            .furniture(Kind::Toilet, (-0.425, -0.9, 0.0), (0.40, 0.65, 0.80), -90.0)
+            .furniture(Kind::PedestalSink, (0.35, 0.075, 0.0), (0.49, 0.45, 0.85), 0.0)
+            .furniture(Kind::GlassPane, (-0.4, 0.025, SHOWER_TRAY_HEIGHT), (0.65, 0.006, SHOWER_GLASS_HEIGHT), 0.0)
+            .furniture(Kind::GlassPane, (-0.075, 0.65, SHOWER_TRAY_HEIGHT), (0.006, 1.24, SHOWER_GLASS_HEIGHT), 0.0)
+            .furniture(Kind::SillGrass, (-0.22, -1.35, 1.0), (0.22, 0.22, 0.29), 0.0),
+        RoomId::Boiler => room.door_with_swing(vec2(0.0, 0.5), 180.0, 0.6, true).furniture(
+            Kind::Boiler,
+            (0.0, -0.1, 0.0),
+            (0.6, 0.6, 1.6),
+            180.0,
+        ),
+        RoomId::Spare => room
+            .downlights("light.spare_downlights", &[(-0.725, -0.1), (0.725, -0.1)])
+            .door(vec2(-1.1, -0.9), 0.0)
+            .window(vec2(1.6, 0.0), -90.0)
+            .furniture_material(Kind::Cupboard, (0.0, 0.75, 0.0), (3.1, 0.6, WALL_HEIGHT), 0.0, Material::Maple)
+            .furniture(Kind::Radiator, (1.5, 0.0, 0.0), (0.75, 0.1, 0.6), 90.0),
+        RoomId::Bathroom => {
+            let size = vec2(2.4, 2.0);
+            let vanity = vec2(0.49, 0.46);
+            let vanity_height = 0.65;
+            let vanity_y = (WALL_THICKNESS + vanity.y - size.y) * 0.5;
+            room
+                .downlights(None, &[(0.0, 0.0), (0.85, 0.55)])
+                .door(vec2(0.7, -1.0), 180.0)
+                .furniture(Kind::Shower, (0.85, 0.525, 0.0), (0.6, 0.85, SHOWER_TRAY_HEIGHT), 0.0)
+                // The bath ends at the face of the wall nib, 24 cm out from the end wall.
+                .furniture(Kind::Bath, (-0.75, -0.095, 0.0), (0.8, 1.71, 0.55), 0.0)
+                .furniture(Kind::Toilet, (0.075, 0.625, 0.0), (0.40, 0.65, 0.80), 0.0)
+                .furniture(Kind::Sink, (0.0, vanity_y, vanity_height), vanity.extend(0.20), -180.0)
+                .furniture(Kind::Vanity, (0.0, vanity_y, 0.0), vanity.extend(vanity_height), -180.0)
+                .furniture(Kind::Radiator, (1.1, -0.375, 0.0), (0.7, 0.1, 0.6), 90.0)
+                .furniture(Kind::GlassPane, (0.85, 0.12, SHOWER_TRAY_HEIGHT), (0.55, 0.006, SHOWER_GLASS_HEIGHT), 0.0)
+                .furniture(Kind::GlassPane, (0.575, 0.525, SHOWER_TRAY_HEIGHT), (0.006, 0.80, SHOWER_GLASS_HEIGHT), 0.0)
+                .furniture_material(Kind::Box, (-0.775, 0.88, 0.0), (0.85, 0.24, WALL_HEIGHT), 0.0, Material::Paint)
+        }
     }
 }
 
@@ -73,21 +137,9 @@ fn add_sensors(mut rooms: Vec<Room>) -> Vec<Room> {
     rooms
 }
 
-fn hall() -> Room {
-    Room::from_plan(RoomId::Hall, Material::Floorboards)
-        .walls(Walls::TOP)
-        .downlights("light.hall_downlights", &[(-1.675, 0.0), (0.0, 0.0), (1.675, 0.0), (-1.7, 1.55)])
-        .opening(vec2(-1.7, 2.55), 0.0, 0.8, 0.0, DOOR_HEIGHT)
-        .furniture(Kind::EntryDoor, (-1.7, 2.55, 0.0), (0.79, 0.045, DOOR_HEIGHT), 0.0)
-        .furniture(Kind::Radiator, (-0.425, 0.45, 0.0), (1.2, 0.1, 0.6), 0.0)
-        .furniture(Kind::ShoeStorage, (-1.30, 1.47, 0.0), (0.96, 0.17, 0.90), 90.0)
-        .furniture(Kind::Alocasia, (-1.35, 1.70, 0.902), (0.58, 0.58, 0.82), 0.0)
-}
-
-fn lounge() -> Room {
+fn lounge(room: Room) -> Room {
     let dining_chair = (0.44, 0.49, 0.94);
-    Room::from_plan(RoomId::Lounge, Material::Floorboards)
-        .walls(Walls::LEFT | Walls::BOTTOM)
+    room.walls(Walls::LEFT | Walls::BOTTOM)
         .downlights("light.lounge_left_downlights", &[(0.70, -0.65), (2.10, -0.65), (0.70, 0.65), (2.10, 0.65)])
         .downlights("light.lounge_right_downlights", &[(-2.10, -0.65), (-0.70, -0.65), (-2.10, 0.65), (-0.70, 0.65)])
         .cut_wall(vec2(-2.2, 1.35), vec2(1.6, 0.3))
@@ -135,7 +187,7 @@ fn upper(room: Room, x: f32, y: f32, length: f32, rotation: f32) -> Room {
     room.furniture_material(Kind::KitchenUpper, (x, y, UPPER_BASE), size, rotation, Material::Maple)
 }
 
-fn kitchen() -> Room {
+fn kitchen(room: Room) -> Room {
     let fridge_y = -0.32;
     let fridge_width = 0.65;
     let back_edge = 1.50;
@@ -152,7 +204,7 @@ fn kitchen() -> Room {
     let upper_end = back_edge - UPPER_DEPTH;
     let left_center = f32::midpoint(-1.25, back_edge);
     let left_worktop = (back_edge + 1.25, 0.55, 0.9);
-    let mut room = Room::from_plan(RoomId::Kitchen, Material::Floorboards)
+    let mut room = room
         .walls(Walls::LEFT | Walls::RIGHT | Walls::TOP)
         .downlights("light.kitchen_downlights", &[(-0.5, 0.0), (0.7, 0.0)])
         .cut_wall(vec2(1.35, -1.10), vec2(0.42, 1.02))
@@ -178,80 +230,6 @@ fn kitchen() -> Room {
         room = upper(room, f32::midpoint(left, right), back_edge - UPPER_DEPTH * 0.5, right - left, 0.0);
     }
     room
-}
-
-fn storage(id: RoomId) -> Room {
-    Room::from_plan(id, Material::Floorboards).door(vec2(0.75, 0.0), -90.0)
-}
-
-fn bedroom() -> Room {
-    Room::from_plan(RoomId::Bedroom, Material::Carpet)
-        .downlights("light.bedroom_downlights", &[(-0.95, -0.95), (0.95, -0.95), (-0.95, 0.15), (0.95, 0.15)])
-        .door(vec2(-0.25, 1.35), 90.0)
-        .window(vec2(0.0, -1.8), 0.0)
-        .furniture(Kind::Bed, BED_POSITION, BED_SIZE, BED_YAW)
-        .furniture(Kind::Headboard, HEADBOARD_POS, HEADBOARD_SIZE, 90.0)
-        .furniture(Kind::Nightstand, (1.625, -1.45, 0.0), (0.4, 0.55, 0.5), 90.0)
-        .furniture_material(Kind::Wardrobe, (1.225, 1.45, 0.0), (1.35, 0.6, WALL_HEIGHT), 0.0, Material::Maple)
-        .furniture(Kind::Dresser, (-1.69, 0.08, 0.0), (1.54, 0.48, 0.8), -90.0)
-        .furniture(Kind::Radiator, (0.0, -1.7, 0.0), (1.4, 0.1, 0.6), 0.0)
-        .furniture(Kind::DresserPlant, (-1.64, 0.60, 0.80), (0.30, 0.30, 0.36), 0.0)
-        .furniture(Kind::DresserSucculent, (-1.64, -0.35, 0.80), (0.23, 0.23, 0.29), 0.0)
-        .furniture_material(Kind::AirMonitor, (-1.55, 0.36, 0.80), (0.075, 0.056, 0.080), 90.0, Material::Paint)
-        .furniture_material(Kind::StandingPurifier, (-1.67, 0.035, 0.80), (0.19, 0.46, 0.53), 0.0, Material::Paint)
-        .furniture_material(Kind::Blossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0, Material::Ceramic)
-        .furniture(Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
-}
-
-fn ensuite() -> Room {
-    Room::from_plan(RoomId::Ensuite, Material::Tile)
-        .downlights(None, &[(0.0, -0.4), (-0.4, 0.7)])
-        .door(vec2(0.8, -0.85), -90.0)
-        .window_width(vec2(0.0, -1.35), 0.0, 0.8)
-        .furniture(Kind::Shower, (-0.4, 0.65, 0.0), (0.7, 1.3, SHOWER_TRAY_HEIGHT), 0.0)
-        .furniture(Kind::Toilet, (-0.425, -0.9, 0.0), (0.40, 0.65, 0.80), -90.0)
-        .furniture(Kind::PedestalSink, (0.35, 0.075, 0.0), (0.49, 0.45, 0.85), 0.0)
-        .furniture(Kind::GlassPane, (-0.4, 0.025, SHOWER_TRAY_HEIGHT), (0.65, 0.006, SHOWER_GLASS_HEIGHT), 0.0)
-        .furniture(Kind::GlassPane, (-0.075, 0.65, SHOWER_TRAY_HEIGHT), (0.006, 1.24, SHOWER_GLASS_HEIGHT), 0.0)
-        .furniture(Kind::SillGrass, (-0.22, -1.35, 1.0), (0.22, 0.22, 0.29), 0.0)
-}
-
-fn boiler_room() -> Room {
-    Room::from_plan(RoomId::Boiler, Material::Floorboards).door_with_swing(vec2(0.0, 0.5), 180.0, 0.6, true).furniture(
-        Kind::Boiler,
-        (0.0, -0.1, 0.0),
-        (0.6, 0.6, 1.6),
-        180.0,
-    )
-}
-
-fn spare_room() -> Room {
-    Room::from_plan(RoomId::Spare, Material::Carpet)
-        .downlights("light.spare_downlights", &[(-0.725, -0.1), (0.725, -0.1)])
-        .door(vec2(-1.1, -0.9), 0.0)
-        .window(vec2(1.6, 0.0), -90.0)
-        .furniture_material(Kind::Cupboard, (0.0, 0.75, 0.0), (3.1, 0.6, WALL_HEIGHT), 0.0, Material::Maple)
-        .furniture(Kind::Radiator, (1.5, 0.0, 0.0), (0.75, 0.1, 0.6), 90.0)
-}
-
-fn bathroom() -> Room {
-    let size = vec2(2.4, 2.0);
-    let vanity = vec2(0.49, 0.46);
-    let vanity_height = 0.65;
-    let vanity_y = (WALL_THICKNESS + vanity.y - size.y) * 0.5;
-    Room::from_plan(RoomId::Bathroom, Material::Tile)
-        .downlights(None, &[(0.0, 0.0), (0.85, 0.55)])
-        .door(vec2(0.7, -1.0), 180.0)
-        .furniture(Kind::Shower, (0.85, 0.525, 0.0), (0.6, 0.85, SHOWER_TRAY_HEIGHT), 0.0)
-        // The bath ends at the face of the wall nib, 24 cm out from the end wall.
-        .furniture(Kind::Bath, (-0.75, -0.095, 0.0), (0.8, 1.71, 0.55), 0.0)
-        .furniture(Kind::Toilet, (0.075, 0.625, 0.0), (0.40, 0.65, 0.80), 0.0)
-        .furniture(Kind::Sink, (0.0, vanity_y, vanity_height), vanity.extend(0.20), -180.0)
-        .furniture(Kind::Vanity, (0.0, vanity_y, 0.0), vanity.extend(vanity_height), -180.0)
-        .furniture(Kind::Radiator, (1.1, -0.375, 0.0), (0.7, 0.1, 0.6), 90.0)
-        .furniture(Kind::GlassPane, (0.85, 0.12, SHOWER_TRAY_HEIGHT), (0.55, 0.006, SHOWER_GLASS_HEIGHT), 0.0)
-        .furniture(Kind::GlassPane, (0.575, 0.525, SHOWER_TRAY_HEIGHT), (0.006, 0.80, SHOWER_GLASS_HEIGHT), 0.0)
-        .furniture_material(Kind::Box, (-0.775, 0.88, 0.0), (0.85, 0.24, WALL_HEIGHT), 0.0, Material::Paint)
 }
 
 #[cfg(all(test, feature = "server"))]

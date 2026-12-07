@@ -444,6 +444,8 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
     } else {
         Vec4::ZERO
     };
+    let inset = |center, size, radius| inset(p, center, size, radius, pixel);
+    let circle = |center, radius| coverage(Shape::circle(center, radius).distance_at(p), pixel);
     match mark.kind {
         Kind::PurifierTable => {
             let bevel = 1.0 - coverage(distance + 0.014, pixel);
@@ -451,12 +453,12 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color *= 1.0 + bevel * (edge_light * 0.25 - 0.13);
         }
         Kind::AirMonitor => {
-            let rim = inset(p, Vec2::ZERO, q.size * 0.84, 0.008, pixel);
-            let grille = inset(p, vec2(0.0, -0.008), q.size * vec2(0.68, 0.40), 0.004, pixel);
             let slots = band(((p.x / 0.006 + 0.5).fract_gl() - 0.5) * 0.006, 0.0008, pixel);
-            let window = inset(p, Vec2::Y * 0.017, q.size * vec2(0.52, 0.17), 0.003, pixel);
-            color = color.lerp(mark.color * 1.12, rim).lerp(vec3(0.26, 0.28, 0.26), grille * slots);
-            color = color.lerp(vec3(0.17, 0.22, 0.21), window);
+            color = fixtures::coat(color, [
+                (inset(Vec2::ZERO, q.size * 0.84, 0.008), mark.color * 1.12),
+                (inset(vec2(0.0, -0.008), q.size * vec2(0.68, 0.40), 0.004) * slots, vec3(0.26, 0.28, 0.26)),
+                (inset(Vec2::Y * 0.017, q.size * vec2(0.52, 0.17), 0.003), vec3(0.17, 0.22, 0.21)),
+            ]);
         }
         Kind::Bed => color *= woven(p, pixel, 0.0072),
         Kind::BedPillow => {
@@ -493,7 +495,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color = fabric * (1.12 - 0.32 * puff - 0.19 * seam);
         }
         Kind::Chair | Kind::DiningChair => {
-            let seat = inset(p, q.size * vec2(0.0, 0.09), q.size * vec2(0.83, 0.70), 0.067, pixel);
+            let seat = inset(q.size * vec2(0.0, 0.09), q.size * vec2(0.83, 0.70), 0.067);
             let fabric = if mark.kind == Kind::DiningChair { vec3(0.45, 0.43, 0.39) } else { color * 1.24 };
             color = (color * 0.70).lerp(fabric * woven(p, pixel, 0.0092), seat);
             if seat > 0.5 {
@@ -501,7 +503,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             }
         }
         Kind::ChairBack => {
-            let upholstery = inset(p, Vec2::ZERO, q.size * vec2(0.87, 0.75), 0.036, pixel);
+            let upholstery = inset(Vec2::ZERO, q.size * vec2(0.87, 0.75), 0.036);
             color = color.lerp(mark.color * 1.30 * woven(p, pixel, 0.0078), upholstery);
         }
         Kind::ChairFoot => {
@@ -527,40 +529,37 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
         Kind::Bath | Kind::Sink | Kind::PedestalSink | Kind::Toilet => {
             (color, finish) = fixtures::ceramic(mark, p, distance, lean, pixel);
         }
-        Kind::AirFryer | Kind::Kettle | Kind::Microwave | Kind::Toaster => {
+        kind if fixtures::is_appliance(kind) => {
             (color, finish) = fixtures::appliance_cap(mark, p, distance, pixel);
         }
         Kind::Shower => {
-            let well = inset(p, Vec2::ZERO, (q.size - Vec2::splat(0.078)).max(q.size * 0.5), 0.034, pixel);
+            let well = inset(Vec2::ZERO, (q.size - Vec2::splat(0.078)).max(q.size * 0.5), 0.034);
             color = color.lerp(vec3(0.50, 0.61, 0.60), well);
         }
-        Kind::ToiletTank => {
-            let button = Shape::circle(Vec2::ZERO, 0.018).distance_at(p);
-            color = color.lerp(vec3(0.28, 0.36, 0.36), coverage(button, pixel));
-        }
+        Kind::ToiletTank => color = color.lerp(vec3(0.28, 0.36, 0.36), circle(Vec2::ZERO, 0.018)),
         Kind::Radiator => {
             let inset = coverage(distance + 0.014, pixel);
             color *= 1.0 - inset * radiator_flutes(p.x, pixel) * 0.23;
         }
         Kind::Boiler => color += Vec3::splat(0.09) * band(distance + 0.018, 0.0036, pixel),
         Kind::TowerFan => {
-            let panel = inset(p, vec2(0.0, -0.018), vec2(0.075, 0.036), 0.013, pixel);
-            let dial = Shape::circle(vec2(0.0, -0.018), 0.009).distance_at(p);
-            let indicator = Shape::circle(vec2(0.023, -0.018), 0.003).distance_at(p);
-            color = color.lerp(vec3(0.30, 0.34, 0.36), panel);
-            color = color.lerp(vec3(0.69, 0.70, 0.69), coverage(dial, pixel));
-            color = color.lerp(vec3(0.19, 0.42, 0.32), coverage(indicator, pixel));
+            let center = vec2(0.0, -0.018);
+            color = fixtures::coat(color, [
+                (inset(center, vec2(0.075, 0.036), 0.013), vec3(0.30, 0.34, 0.36)),
+                (circle(center, 0.009), vec3(0.69, 0.70, 0.69)),
+                (circle(vec2(0.023, -0.018), 0.003), vec3(0.19, 0.42, 0.32)),
+            ]);
         }
         Kind::DeskHeater => {
             let rim = band(distance + 0.009, 0.002, pixel);
             color += vec3(0.17, 0.18, 0.20) * rim;
         }
         Kind::DisplayShelf => {
-            let recess = inset(p, Vec2::ZERO, q.size - vec2(0.039, 0.045), 0.009, pixel);
+            let recess = inset(Vec2::ZERO, q.size - vec2(0.039, 0.045), 0.009);
             let (grain, _) = furniture(p + q.center, q.axis, false, pixel);
             let shelf = vec3(0.22, 0.125, 0.069) * grain * (1.0 - 0.24 * (uv.y + 0.5));
             color = (color * grain * 1.48).lerp(shelf, recess);
-            let divider = inset(p, vec2(0.048, 0.0), vec2(0.020, q.size.y - 0.046), 0.003, pixel);
+            let divider = inset(vec2(0.048, 0.0), vec2(0.020, q.size.y - 0.046), 0.003);
             color = color.lerp(vec3(0.15, 0.083, 0.046), divider);
             let slot = ((p.x + 0.274) / 0.058).floor();
             if (0.0..5.0).contains(&slot) {
@@ -573,20 +572,20 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
                 };
                 let x = (slot + 0.5) * 0.058 - 0.274;
                 let length = 0.18 + 0.041 * hash(vec2(slot, 6.0));
-                let book = inset(p, vec2(x, 0.111 - length * 0.5), vec2(0.051, length), 0.004, pixel);
+                let book = inset(vec2(x, 0.111 - length * 0.5), vec2(0.051, length), 0.004);
                 let headband = band(p.y - 0.088, 0.004, pixel);
                 let paper = coverage(0.011 - (p.x - x), pixel) * coverage(p.y - 0.077, pixel);
                 color = color.lerp(tint.lerp(vec3(0.58, 0.49, 0.37), (headband * 0.20 + paper * 0.65).min(1.0)), book);
             }
-            let tray = inset(p, vec2(0.181, 0.007), vec2(0.165, 0.215), 0.025, pixel);
-            let tray_inner = inset(p, vec2(0.181, 0.007), vec2(0.139, 0.189), 0.018, pixel);
+            let tray = inset(vec2(0.181, 0.007), vec2(0.165, 0.215), 0.025);
+            let tray_inner = inset(vec2(0.181, 0.007), vec2(0.139, 0.189), 0.018);
             color = color.lerp(vec3(0.33, 0.22, 0.12).lerp(vec3(0.16, 0.103, 0.061), tray_inner), tray);
         }
         Kind::BlueBin | Kind::BlackBin => {
             let lip = band(distance + 0.006, 0.0028, pixel);
-            let lid = inset(p, vec2(0.0, 0.003), q.size - vec2(0.026, 0.047), 0.020, pixel);
-            let hinge = inset(p, vec2(0.0, -0.112), vec2(0.117, 0.027), 0.006, pixel);
-            let grip = inset(p, vec2(0.0, 0.106), vec2(0.080, 0.024), 0.008, pixel);
+            let lid = inset(vec2(0.0, 0.003), q.size - vec2(0.026, 0.047), 0.020);
+            let hinge = inset(vec2(0.0, -0.112), vec2(0.117, 0.027), 0.006);
+            let grip = inset(vec2(0.0, 0.106), vec2(0.080, 0.024), 0.008);
             color = (color * (1.12 + 0.21 * lid + 0.64 * lip)).lerp(mark.color * 0.42, hinge.max(grip));
         }
         Kind::Oven => {
@@ -594,11 +593,11 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color += Vec3::splat(0.17) * band(d - 0.071, 0.007, pixel);
         }
         Kind::Workstation => {
-            let mat = inset(p, q.size * vec2(0.0, 0.16), q.size * vec2(0.77, 0.51), 0.015, pixel);
-            let stand = inset(p, vec2(-0.10, -0.17), vec2(0.22, 0.11), 0.025, pixel);
-            let keyboard = inset(p, vec2(-0.095, 0.045), vec2(0.40, 0.125), 0.014, pixel);
-            let mouse = inset(p, vec2(0.32, 0.066), vec2(0.066, 0.105), 0.031, pixel);
-            let keys = inset(p, vec2(-0.095, 0.045), vec2(0.36, 0.093), 0.006, pixel);
+            let mat = inset(q.size * vec2(0.0, 0.16), q.size * vec2(0.77, 0.51), 0.015);
+            let stand = inset(vec2(-0.10, -0.17), vec2(0.22, 0.11), 0.025);
+            let keyboard = inset(vec2(-0.095, 0.045), vec2(0.40, 0.125), 0.014);
+            let mouse = inset(vec2(0.32, 0.066), vec2(0.066, 0.105), 0.031);
+            let keys = inset(vec2(-0.095, 0.045), vec2(0.36, 0.093), 0.006);
             let grid = ((p + vec2(0.095, -0.045)) / vec2(0.023, 0.019)).fract_gl() - 0.5;
             let key_gap = band((grid.abs() * vec2(0.023, 0.019)).min_element(), 0.0012, pixel);
             color = color.lerp(vec3(0.32, 0.14, 0.10), mat);

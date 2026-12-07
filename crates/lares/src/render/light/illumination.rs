@@ -1,7 +1,7 @@
 //! Diffuse lighting through the extruded floor plan.
-use super::shadows;
+use super::shadows::Lights;
 use crate::render::{
-    Sun, WALL_HEIGHT,
+    WALL_HEIGHT,
     geometry::rays::{rounded_span, slab, slabs, span_intersection},
     surface,
 };
@@ -69,18 +69,17 @@ pub(super) fn load<T: ShaderData>(slice: Slice<'_, T>, index: usize) -> T {
 /// The packed tile ranges and item index shared by floor, mark and blocker queries.
 #[derive(Clone, Copy)]
 pub struct Grid<'a, T: ShaderData> {
-    items: Slice<'a, T>,
-    bins: Slice<'a, UVec2>,
-    indices: Slice<'a, u32>,
+    pub(super) items: Slice<'a, T>,
+    tiles: Slice<'a, u32>,
 }
 
 impl<'a, T: ShaderData> Grid<'a, T> {
-    pub fn new(items: Slice<'a, T>, bins: Slice<'a, UVec2>, indices: Slice<'a, u32>) -> Self {
-        Self { items, bins, indices }
+    pub fn new(items: Slice<'a, T>, tiles: Slice<'a, u32>) -> Self {
+        Self { items, tiles }
     }
 
     pub fn index(self, slot: u32) -> u32 {
-        load(self.indices, slot as usize)
+        load(self.tiles, slot as usize)
     }
 
     pub fn get(self, index: u32) -> T {
@@ -96,7 +95,12 @@ impl<'a, T: ShaderData> Grid<'a, T> {
     }
 
     pub fn range(self, tile: u32) -> UVec2 {
-        if tile == u32::MAX { UVec2::ZERO } else { load(self.bins, tile as usize) }
+        if tile == u32::MAX {
+            UVec2::ZERO
+        } else {
+            let header = tile as usize * 2;
+            uvec2(load(self.tiles, header), load(self.tiles, header + 1))
+        }
     }
 }
 
@@ -264,18 +268,8 @@ fn hemisphere_ray(normal: Vec3, sample: Vec2) -> Vec3 {
 }
 
 /// Traces bounce lighting and near-field occlusion together.
-pub fn transport(
-    map: Map,
-    grid: Grid<'_, Blocker>,
-    floors: Grid<'_, Floor>,
-    blockers: &[Blocker],
-    paths: &[u32],
-    sources: &[Source],
-    heights: &Image,
-    sun: Sun,
-    has_light: bool,
-    point: Vec2,
-) -> Vec4 {
+pub fn transport(lights: Lights<'_>, floors: Grid<'_, Floor>, heights: &Image, has_light: bool, point: Vec2) -> Vec4 {
+    let Lights { map, geometry, .. } = lights;
     const PATHS: u32 = 24;
     if floor_albedo(map, floors, point) == Vec3::ZERO {
         return Vec4::ZERO;
@@ -299,7 +293,7 @@ pub fn transport(
             let plane = if direction.z > 0.0 { WALL_HEIGHT } else { 0.0 };
             let plane_distance = (plane - from.z) / direction.z;
             let limit = plane_distance.min(if has_light { RAY_RANGE } else { 0.48 });
-            let (distance, mut normal, mut albedo) = trace::<false>(map, grid, from, direction, limit);
+            let (distance, mut normal, mut albedo) = trace::<false>(map, geometry, from, direction, limit);
             if bounce == 0 {
                 occlusion += 2.0 * elevation * (1.0 - distance / 0.48).max(0.0).powi(2);
                 if !has_light {
@@ -326,7 +320,7 @@ pub fn transport(
                 break;
             }
             from = hit + normal * RAY_BIAS;
-            irradiance += throughput * shadows::incident(map, paths, blockers, sources, from, normal, sun);
+            irradiance += throughput * lights.incident(from, normal);
             let sequence = seed + (bounce + 1) as f32 * 13.37;
             let sample = (vec2(0.754_878, 0.569_840) * sequence + rotation).fract_gl();
             direction = hemisphere_ray(normal, vec2(sample.x.sqrt(), sample.y));

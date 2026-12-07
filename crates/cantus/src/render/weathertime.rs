@@ -5,14 +5,18 @@ use crate::{
     render::{
         GAP, PANEL_RADIUS, PANEL_START, SUPPORT_BLEND, TEXT_BODY, TEXT_COLOR, TEXT_DISPLAY, TEXT_HEADING, TEXT_SHADOW,
         TEXT_SMALL, TEXT_TITLE, UNIT, UiContext,
-        sdf::{VISIBLE_ALPHA, deform, glass, hash, refract, sample_deformation, simplex_noise},
+        sdf::{VISIBLE_ALPHA, deform, glass, refract, sample_deformation},
         support_row,
     },
     timer::Timer,
 };
 use arrayvec::{ArrayString, ArrayVec};
 use core::{array::from_fn, f32::consts::PI, fmt::Write};
-use isthmus_2d::prelude::*;
+use isthmus_2d::{
+    noise::{hash, simplex_noise},
+    prelude::*,
+    sky::{cloud_appearance, cloud_noise, gradient},
+};
 use jiff::{
     Span, Timestamp, ZonedDateTime,
     civil::{DateTime, Time},
@@ -40,36 +44,18 @@ const TEXT_SHADOW_STRENGTH: f32 = 1.7;
 const WEEKDAY_COUNT: usize = 7;
 const TITLE: Vec2 = Vec2::new(WIDTH * 0.5, UNIT * 10.0);
 const WEEKDAYS: [&str; WEEKDAY_COUNT] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const ORDINALS: [&str; 10] = ["th", "st", "nd", "rd", "th", "th", "th", "th", "th", "th"];
+pub type WeatherCondition = isthmus_2d::sky::WeatherCondition;
 
-#[derive(Clone, Copy, Default, ShaderData)]
-#[shader_data(unorm16)]
-pub struct WeatherCondition {
-    pub fog: f32,
-    pub cloud: f32,
-    pub rain: f32,
-    pub snow: f32,
-    pub lightning: f32,
-    pub hail: f32,
+pub fn sky_phase(sun_y: f32) -> Vec3 {
+    isthmus_2d::sky::sky_phase(sun_y)
 }
+
+const ORDINALS: [&str; 10] = ["th", "st", "nd", "rd", "th", "th", "th", "th", "th", "th"];
 
 #[derive(Clone, Copy, Default, ShaderData)]
 pub struct StatusSky {
     pub sun_height: f32,
     pub conditions: WeatherCondition,
-}
-
-impl WeatherCondition {
-    fn lerp(self, to: Self, amount: f32) -> Self {
-        Self {
-            fog: self.fog.lerp(to.fog, amount),
-            cloud: self.cloud.lerp(to.cloud, amount),
-            rain: self.rain.lerp(to.rain, amount),
-            snow: self.snow.lerp(to.snow, amount),
-            lightning: self.lightning.lerp(to.lightning, amount),
-            hail: self.hail.lerp(to.hail, amount),
-        }
-    }
 }
 
 fn grid_cell(index: usize) -> Vec2 {
@@ -190,34 +176,10 @@ fn precipitation(background: Vec3, p: Vec2, time: f32, kind: i32, strength: f32)
     background.lerp(color, (particle * strength * if snow { 0.92 } else { 0.7 }).saturate())
 }
 
-/// Three cloud octaves.
-fn cloud_noise(mut p: Vec2) -> f32 {
-    let mut density = simplex_noise(p) * 0.5;
-    for octave in 0..2 {
-        p = vec2(p.x * 1.6 + p.y * 1.2, p.y * 1.6 - p.x * 1.2);
-        density += simplex_noise(p) * if octave == 0 { 0.25 } else { 0.125 };
-    }
-    0.5 + density * 0.5
-}
-
-/// Daylight, blue-hour and twilight palette weights for a sun height.
-pub fn sky_phase(sun_y: f32) -> Vec3 {
-    let daylight = sun_y.smoothstep(-0.04, 0.2);
-    vec3(
-        daylight,
-        sun_y.smoothstep(-0.32, -0.08) * (1.0 - daylight),
-        sun_y.smoothstep(-0.18, 0.0) * sun_y.smoothstep(0.2, 0.02),
-    )
-}
-
 pub fn scene(time: f32, cloud_scale: f32, p: Vec2, width: f32, phase: Vec3, weather: WeatherCondition) -> Vec3 {
     let sky_y = p.y / cloud_scale;
     let vertical = sky_y.smoothstep(1.0, 0.0);
-    let mut color = vec3(0.006, 0.012, 0.035)
-        .lerp(vec3(0.025, 0.04, 0.095), vertical)
-        .lerp(vec3(0.08, 0.34, 0.62).lerp(vec3(0.32, 0.67, 0.87), vertical), phase.x)
-        .lerp(vec3(0.10, 0.16, 0.30).lerp(vec3(0.22, 0.25, 0.45), vertical), phase.y * 0.8)
-        .lerp(vec3(0.78, 0.30, 0.20).lerp(vec3(0.38, 0.22, 0.42), vertical), phase.z * 0.9);
+    let mut color = gradient(vertical, phase);
 
     if phase.x < 0.99 && weather.cloud < 0.99 {
         let star_cell = (p / 18.0).floor();
@@ -231,14 +193,7 @@ pub fn scene(time: f32, cloud_scale: f32, p: Vec2, width: f32, phase: Vec3, weat
     if weather.cloud > VISIBLE_ALPHA {
         let mass = cloud_noise(p / cloud_scale * 0.14 + vec2(time * 0.012, 6.1));
         let billows = cloud_noise(p / cloud_scale * 0.8 + vec2(time * 0.018, -3.7));
-        let threshold = 0.68 - weather.cloud * 0.4;
-        let cloud_shape = (mass + (billows - 0.5) * 0.18).smoothstep(threshold - 0.04, threshold + 0.2);
-        // Broad, low-contrast light keeps the clouds soft.
-        let cloud_light = (billows * 0.35 + mass * 0.65).smoothstep(0.28, 0.82);
-        let cloud_color = vec3(0.20, 0.24, 0.31)
-            .lerp(vec3(0.30, 0.34, 0.41), cloud_light)
-            .lerp(vec3(0.74, 0.79, 0.84).lerp(vec3(0.88, 0.91, 0.94), cloud_light), phase.x)
-            .lerp(vec3(0.58, 0.43, 0.46).lerp(vec3(0.73, 0.58, 0.57), cloud_light), phase.z * 0.45);
+        let (cloud_color, cloud_shape) = cloud_appearance(mass, billows, phase, weather.cloud);
         let cloud_coverage = weather.rain.smoothstep(0.0, 0.025);
         let cloud_amount = (cloud_shape * (0.75 + weather.cloud * 0.2)).lerp(0.98, cloud_coverage);
         color = color.lerp(cloud_color, cloud_amount);
@@ -347,50 +302,39 @@ mod monitor {
         sunset: [DateTime; 6],
     }
 
-    macro_rules! weather_codes {
-($($code:literal => $name:literal { $($field:ident: $value:literal),* };)*) => {
     pub(super) fn weather(code: u8) -> (&'static str, WeatherCondition) {
-        match code {
-            $($code => ($name, WeatherCondition {
-                $($field: $value,)*
-                ..Default::default()
-            }),)*
-            _ => ("Unknown weather", Default::default()),
-        }
-    }
-};
-}
-
-    // Looks are guessed from the weather type: showers keep gaps, rain sits under stratus, heavy rain adds haze.
-    weather_codes! {
-        0 => "Clear" { };
-        1 => "Mainly Clear" { cloud: 0.25 };
-        2 => "Partly Cloudy" { cloud: 0.55 };
-        3 => "Overcast" { cloud: 1.0 };
-        45 => "Fog" { fog: 0.6, cloud: 0.45 };
-        48 => "Rime Fog" { fog: 0.75, cloud: 0.5 };
-        51 => "Light Drizzle" { rain: 0.15, cloud: 0.85, fog: 0.08 };
-        53 => "Moderate Drizzle" { rain: 0.3, cloud: 0.95, fog: 0.14 };
-        55 => "Dense Drizzle" { rain: 0.45, cloud: 1.0, fog: 0.22 };
-        56 => "Light Freezing Drizzle" { rain: 0.2, cloud: 0.9, fog: 0.12 };
-        57 => "Dense Freezing Drizzle" { rain: 0.4, cloud: 1.0, fog: 0.24 };
-        61 => "Light Rain" { rain: 0.3, cloud: 0.8, fog: 0.04 };
-        63 => "Moderate Rain" { rain: 0.6, cloud: 0.95, fog: 0.1 };
-        65 => "Heavy Rain" { rain: 1.0, cloud: 1.0, fog: 0.25 };
-        66 => "Light Freezing Rain" { rain: 0.35, cloud: 0.9, fog: 0.08 };
-        67 => "Heavy Freezing Rain" { rain: 0.9, cloud: 1.0, fog: 0.24 };
-        71 => "Light Snow" { snow: 0.3, cloud: 0.85, fog: 0.08 };
-        73 => "Moderate Snow" { snow: 0.6, cloud: 0.95, fog: 0.2 };
-        75 => "Heavy Snow" { snow: 1.0, cloud: 1.0, fog: 0.45 };
-        77 => "Snow Grains" { snow: 0.25, cloud: 0.9, fog: 0.16 };
-        80 => "Light Rain Showers" { rain: 0.35, cloud: 0.6, fog: 0.02 };
-        81 => "Moderate Rain Showers" { rain: 0.65, cloud: 0.75, fog: 0.08 };
-        82 => "Violent Rain Showers" { rain: 1.0, cloud: 0.95, fog: 0.22 };
-        85 => "Light Snow Showers" { snow: 0.35, cloud: 0.65, fog: 0.06 };
-        86 => "Heavy Snow Showers" { snow: 0.9, cloud: 0.9, fog: 0.32 };
-        95 => "Thunderstorm" { rain: 0.7, cloud: 1.0, fog: 0.12, lightning: 1.0 };
-        96 => "Thunderstorm Light Hail" { rain: 0.75, cloud: 1.0, fog: 0.16, lightning: 1.0, hail: 0.6 };
-        99 => "Thunderstorm Heavy Hail" { rain: 0.85, cloud: 1.0, fog: 0.3, lightning: 1.0, hail: 1.0 };
+        let name = match code {
+            0 => "Clear",
+            1 => "Mainly Clear",
+            2 => "Partly Cloudy",
+            3 => "Overcast",
+            45 => "Fog",
+            48 => "Rime Fog",
+            51 => "Light Drizzle",
+            53 => "Moderate Drizzle",
+            55 => "Dense Drizzle",
+            56 => "Light Freezing Drizzle",
+            57 => "Dense Freezing Drizzle",
+            61 => "Light Rain",
+            63 => "Moderate Rain",
+            65 => "Heavy Rain",
+            66 => "Light Freezing Rain",
+            67 => "Heavy Freezing Rain",
+            71 => "Light Snow",
+            73 => "Moderate Snow",
+            75 => "Heavy Snow",
+            77 => "Snow Grains",
+            80 => "Light Rain Showers",
+            81 => "Moderate Rain Showers",
+            82 => "Violent Rain Showers",
+            85 => "Light Snow Showers",
+            86 => "Heavy Snow Showers",
+            95 => "Thunderstorm",
+            96 => "Thunderstorm Light Hail",
+            99 => "Thunderstorm Heavy Hail",
+            _ => "Unknown weather",
+        };
+        (name, isthmus_2d::sky::condition(code))
     }
 
     pub(super) async fn run(timezones: Vec<String>, background: Background) {

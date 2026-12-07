@@ -29,8 +29,7 @@ struct Endpoint {
 
 impl Endpoint {
     fn load() -> io::Result<Self> {
-        let address = server_address();
-        let mut endpoint = Self::parse(&address)?;
+        let mut endpoint = Self::parse(&server_address())?;
         endpoint.token = access_token().map_err(|error| {
             io::Error::new(error.kind(), format!("could not load the Lares access token ({error})"))
         })?;
@@ -140,7 +139,7 @@ async fn follow(
 }
 
 pub async fn list_lights() -> io::Result<()> {
-    let Connection { lights: mut state, .. } = subscribe();
+    let mut state = subscribe().lights;
     let snapshot = timeout(Duration::from_secs(20), state.wait_for(|snapshot| snapshot.connected))
         .await?
         .map_err(io::Error::other)?;
