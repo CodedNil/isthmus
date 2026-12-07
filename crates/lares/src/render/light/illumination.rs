@@ -1,17 +1,18 @@
 //! Diffuse lighting through the extruded floor plan.
-use super::shadows::Lights;
-use crate::render::{
-    WALL_HEIGHT,
-    geometry::rays::{rounded_span, slab, slabs, span_intersection},
-    surface,
+use super::{
+    rays::{rounded_span, slab, slabs, span_intersection},
+    shadows::Lights,
 };
-use core::f32::consts::TAU;
+use crate::render::{WALL_HEIGHT, surface};
+use core::f32::consts::{SQRT_2, TAU};
 use isthmus_2d::prelude::*;
 
 pub const TEXEL: f32 = 0.085;
-pub const TILE: f32 = 0.48;
+pub const TILE: f32 = 0.24;
 const RAY_BIAS: f32 = 0.003;
 const RAY_RANGE: f32 = 4.5;
+/// A diagonal ray crosses a tile edge on each axis.
+const MAX_STEPS: u32 = (RAY_RANGE / TILE * SQRT_2) as u32 + 2;
 
 #[derive(Clone, Copy, ShaderData)]
 pub struct Map {
@@ -51,12 +52,12 @@ impl Map {
 
 // GPU builds select the last alias as the shader extractor walks this module.
 #[cfg(not(target_arch = "spirv"))]
-pub(super) type Slice<'data, T> = &'data [T];
+pub type Slice<'data, T> = &'data [T];
 #[cfg(target_arch = "spirv")]
-pub(super) type Slice<'data, T> = isthmus::__private::ShaderSlice<'data, T>;
+pub type Slice<'data, T> = isthmus::__private::ShaderSlice<'data, T>;
 
 #[expect(clippy::missing_const_for_fn, reason = "shader slice loads are runtime operations")]
-pub(super) fn load<T: ShaderData>(slice: Slice<'_, T>, index: usize) -> T {
+pub fn load<T: ShaderData>(slice: Slice<'_, T>, index: usize) -> T {
     #[cfg(not(target_arch = "spirv"))]
     {
         slice[index]
@@ -70,7 +71,7 @@ pub(super) fn load<T: ShaderData>(slice: Slice<'_, T>, index: usize) -> T {
 /// The packed tile ranges and item index shared by floor, mark and blocker queries.
 #[derive(Clone, Copy)]
 pub struct Grid<'data, T: ShaderData> {
-    pub(super) items: Slice<'data, T>,
+    pub items: Slice<'data, T>,
     tiles: Slice<'data, u32>,
 }
 
@@ -105,7 +106,7 @@ impl<'data, T: ShaderData> Grid<'data, T> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, ShaderData)]
+#[derive(Clone, Copy, Default, PartialEq, ShaderData)]
 pub struct Source {
     pub center: Vec2,
     /// Exterior normal for window apertures; zero for electric fixtures.
@@ -114,7 +115,7 @@ pub struct Source {
     pub height: f32,
     pub half_height: f32,
     pub radius: f32,
-    /// Cosine exponent for a downward spotlight; zero for an omnidirectional source.
+    /// Cosine exponent of the downward beam.
     pub beam_exponent: f32,
     pub color: Vec3,
 }
@@ -131,7 +132,7 @@ pub fn reflectance(color: Vec3) -> Vec3 {
     color.lerp(color.sqrt(), 0.45)
 }
 
-pub(in crate::render) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
+pub fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
     let q = blocker.quad;
     let point = q.local(start.truncate());
     let xy = vec2(ray.truncate().dot(q.axis), ray.truncate().dot(q.axis.perp()));
@@ -190,7 +191,7 @@ fn trace<const ANY_HIT: bool>(
     let travels = xy.abs().cmpgt(Vec2::splat(0.000_001));
     let inverse = Vec2::select(travels, xy, Vec2::splat(0.000_001)).recip();
     let mut travel = 0.0;
-    for _ in 0..20 {
+    for _ in 0..MAX_STEPS {
         let point = start.truncate() + xy * (travel + 0.000_2);
         let cell = ((point - map.origin) / TILE).floor();
         let tile = map.tile_at(cell);
@@ -222,12 +223,12 @@ fn trace<const ANY_HIT: bool>(
     (best, normal, albedo)
 }
 
-pub(in crate::render) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
+pub fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
     let edge = blocker.quad.local(point).abs() - blocker.quad.size * 0.5 + blocker.radius;
     edge.max(Vec2::ZERO).length() + edge.max_element().min(0.0) - blocker.radius
 }
 
-pub(in crate::render) fn probe_height(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> f32 {
+pub fn probe_height(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> f32 {
     let range = grid.range(map.tile(point));
     let mut height: f32 = 0.0;
     for index in range.x..range.y {

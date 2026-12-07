@@ -1,21 +1,21 @@
 //! Ray intervals for projected caps and light blockers.
 use isthmus::prelude::*;
 
-pub(in crate::render) const EMPTY: Vec2 = vec2(f32::MAX, f32::MIN);
+pub const EMPTY: Vec2 = vec2(f32::MAX, f32::MIN);
 
-pub(in crate::render) fn slabs(point: Vec2, ray: Vec2, half: Vec2) -> (Vec2, Vec2) {
+pub fn slabs(point: Vec2, ray: Vec2, half: Vec2) -> (Vec2, Vec2) {
     (slab(point.x, ray.x, -half.x, half.x), slab(point.y, ray.y, -half.y, half.y))
 }
 
-pub(in crate::render) const fn span_intersection(a: Vec2, b: Vec2) -> Vec2 {
+pub const fn span_intersection(a: Vec2, b: Vec2) -> Vec2 {
     vec2(a.x.max(b.x), a.y.min(b.y))
 }
 
-pub(in crate::render) const fn span_union(a: Vec2, b: Vec2) -> Vec2 {
+pub const fn span_union(a: Vec2, b: Vec2) -> Vec2 {
     vec2(a.x.min(b.x), a.y.max(b.y))
 }
 
-pub(in crate::render) fn slab(point: f32, ray: f32, low: f32, high: f32) -> Vec2 {
+pub fn slab(point: f32, ray: f32, low: f32, high: f32) -> Vec2 {
     if ray.abs() < 0.000_001 {
         return if point >= low && point <= high { vec2(f32::MIN, f32::MAX) } else { EMPTY };
     }
@@ -46,7 +46,7 @@ fn circle_span(point: Vec2, direction: Vec2, radius: f32) -> Vec2 {
     vec2(center - reach, center + reach)
 }
 
-pub(in crate::render) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
+pub fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
     if core == Vec2::ZERO {
         return circle_span(point, direction, radius);
     }

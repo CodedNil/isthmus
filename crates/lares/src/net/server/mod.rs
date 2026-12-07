@@ -1,11 +1,11 @@
 //! Publish Home Assistant snapshots and relay client commands.
 use super::{
-    AirMetric, Command, LevelAction, LevelCommand, Purifier, Snapshot, Update, access_token,
-    lighting::ha::{Conditions, Lighting, SERVICE_EVENTS},
+    AirSensor, Command, LOCAL_ADDRESS, LevelAction, LevelCommand, Purifier, Snapshot, Update, access_token,
+    lighting::ha::{Conditions, Lighting},
     radar::{self, Frame},
-    secret, service_command,
+    secret,
     tracks::Track,
-    websocket::{Message, Socket, invalid},
+    websocket::{Socket, invalid},
 };
 use data::{apply_history, apply_state, update};
 use jiff::Timestamp;
@@ -28,15 +28,6 @@ const HEATER_SWITCH: &str = "switch.desk_heater_switch_2";
 const HEATER_METER: &str = "sensor.desk_heater_power_2";
 const HEATER_CYCLE: Duration = Duration::from_millis(500);
 const HISTORY_WINDOW: i64 = 24 * 60 * 60;
-const HISTORY_ENTITIES: [&str; 7] = [
-    POWER_ENTITY,
-    Purifier::Lounge.pm_entity(),
-    Purifier::Bedroom.pm_entity(),
-    AirMetric::Particles.entity(),
-    AirMetric::Temperature.entity(),
-    AirMetric::Humidity.entity(),
-    AirMetric::Voc.entity(),
-];
 
 struct Config {
     url: String,
@@ -55,28 +46,29 @@ impl Config {
         );
         let contents = fs::read_to_string(path).unwrap_or_default();
         let value = |name: &str| {
-            env::var(name)
-                .ok()
-                .or_else(|| {
-                    contents.lines().find_map(|line| {
-                        let (key, value) = line.trim().split_once('=')?;
-                        (key.trim() == name).then(|| value.trim().trim_matches(['"', '\'']).to_owned())
-                    })
+            let stored = || {
+                contents.lines().find_map(|line| {
+                    let (key, value) = line.trim().split_once('=')?;
+                    (key.trim() == name).then(|| value.trim().trim_matches(['"', '\'']).to_owned())
                 })
-                .filter(|value| !value.is_empty())
+            };
+            env::var(name).ok().or_else(stored).filter(|value| !value.is_empty())
         };
         let Some(token) = secret("HA_ACCESS_TOKEN")?.or_else(|| value("HA_ACCESS_TOKEN")) else { return Ok(None) };
-        Ok(Some(Self {
-            url: value("HA_WS_URL").unwrap_or_else(|| HA_URL.to_owned()),
-            token,
-            aliases: value("LARES_LIGHT_MAP").map_or_else(BTreeMap::new, |raw| {
-                serde_json::from_str(&raw).unwrap_or_else(|_| {
-                    warn!("LARES_LIGHT_MAP must be a JSON object mapping Lares groups to Home Assistant light IDs");
-                    BTreeMap::new()
-                })
-            }),
-        }))
+        let aliases = value("LARES_LIGHT_MAP").and_then(|raw| {
+            let parsed = serde_json::from_str(&raw).ok();
+            if parsed.is_none() {
+                warn!("LARES_LIGHT_MAP must be a JSON object mapping Lares groups to Home Assistant light IDs");
+            }
+            parsed
+        });
+        let url = value("HA_WS_URL").unwrap_or_else(|| HA_URL.to_owned());
+        Ok(Some(Self { url, token, aliases: aliases.unwrap_or_default() }))
     }
+}
+
+pub async fn bind() -> io::Result<TcpListener> {
+    TcpListener::bind(env::var("LARES_LISTEN_ADDR").as_deref().unwrap_or(LOCAL_ADDRESS)).await
 }
 
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
@@ -103,12 +95,9 @@ async fn serve_with(
     }
     loop {
         let (stream, _) = listener.accept().await?;
-        let state = subscription.clone();
-        let tracks = radar.clone();
-        let commands = commands.clone();
-        let token = token.clone();
+        let subscriber = publish(stream, subscription.clone(), radar.clone(), commands.clone(), token.clone());
         tokio::spawn(async move {
-            if let Err(error) = publish(stream, state, tracks, commands, token.as_deref()).await {
+            if let Err(error) = subscriber.await {
                 debug!(%error, "Lares subscriber disconnected");
             }
         });
@@ -120,50 +109,207 @@ async fn publish(
     mut state: watch::Receiver<Snapshot>,
     mut tracks: watch::Receiver<Frame>,
     commands: mpsc::Sender<Command>,
-    token: Option<&str>,
+    token: Option<Arc<str>>,
 ) -> io::Result<()> {
-    let mut socket = timeout(TIMEOUT, Socket::accept_at(stream, "/", token)).await??;
-    let snapshot = |state: &mut watch::Receiver<_>| {
-        serde_json::to_string(&Update::<_, Vec<Track>>::Snapshot(&*state.borrow_and_update()))
-    };
-    let presence = |tracks: &mut watch::Receiver<Frame>| {
-        serde_json::to_string(&Update::<Snapshot, _>::Presence { tracks: &tracks.borrow_and_update().tracks })
-    };
-    timeout(TIMEOUT, socket.text(snapshot(&mut state)?)).await??;
-    timeout(TIMEOUT, socket.text(presence(&mut tracks)?)).await??;
+    let mut socket = timeout(TIMEOUT, Socket::accept(stream, "/", token.as_deref())).await??;
+    // A new subscriber starts with the current snapshot, then the current tracks.
+    state.mark_changed();
+    tracks.mark_changed();
     loop {
-        let packet = tokio::select! {
-            update = state.changed() => {
-                if update.is_err() { break; }
-                timeout(TIMEOUT, socket.text(snapshot(&mut state)?)).await??;
-                continue;
+        let update = tokio::select! {
+            biased;
+            changed = state.changed() => {
+                changed.map_err(io::Error::other)?;
+                serde_json::to_string(&Update::<_, Vec<Track>>::Snapshot(&*state.borrow_and_update()))?
             }
-            update = tracks.changed() => {
-                if update.is_err() { break; }
-                timeout(TIMEOUT, socket.text(presence(&mut tracks)?)).await??;
-                continue;
+            changed = tracks.changed() => {
+                changed.map_err(io::Error::other)?;
+                serde_json::to_string(&Update::<Snapshot, _>::Presence(&tracks.borrow_and_update().tracks))?
             }
-            packet = socket.message() => packet?,
-        };
-        match packet {
-            Message::Ping => socket.flush().await?,
-            Message::Pong => {}
-            Message::Close => return socket.flush().await,
-            Message::Text(text) => {
-                let Ok(command) = serde_json::from_str(&text) else {
-                    return socket.reject().await;
-                };
+            text = socket.next() => {
+                let Some(text) = text? else { return Ok(()) };
+                let Ok(command) = serde_json::from_str(&text) else { return socket.reject().await };
                 if state.borrow().connected {
                     commands.try_send(command).map_err(io::Error::other)?;
                 }
+                continue;
+            }
+        };
+        timeout(TIMEOUT, socket.text(update)).await??;
+    }
+}
+
+/// An authenticated Home Assistant connection, which numbers each request after the last.
+struct Bridge {
+    socket: Socket,
+    next_id: u64,
+    heater_since: Option<Timestamp>,
+}
+
+impl Bridge {
+    async fn send(&mut self, request: Value) -> io::Result<u64> {
+        timeout(TIMEOUT, self.socket.json(&request)).await??;
+        let id = self.next_id;
+        self.next_id += 1;
+        Ok(id)
+    }
+
+    async fn receive(&mut self) -> io::Result<Value> {
+        timeout(TIMEOUT, self.socket.receive()).await?
+    }
+
+    /// Sends a setup request and waits for its result, keeping the events that overtake it.
+    async fn request(&mut self, mut request: Value, buffered: &mut Vec<Value>) -> io::Result<Option<Value>> {
+        request["id"] = self.next_id.into();
+        let id = self.send(request).await?;
+        timeout(TIMEOUT, async {
+            loop {
+                let mut message = self.receive().await?;
+                if message["type"] == "result" && message["id"] == id {
+                    return Ok((message["success"] == true).then(|| message["result"].take()));
+                }
+                if message["type"] == "event" {
+                    buffered.push(message);
+                }
+            }
+        })
+        .await?
+    }
+
+    async fn open(config: &Config, lighting: &mut Lighting) -> io::Result<(Self, Snapshot)> {
+        if !config.url.starts_with("ws://") {
+            return Err(invalid("HA_WS_URL must use ws://"));
+        }
+        let denied = |message| io::Error::new(io::ErrorKind::PermissionDenied, message);
+        let socket = timeout(TIMEOUT, Socket::connect(&config.url, None)).await??;
+        let mut bridge = Self { socket, next_id: 0, heater_since: None };
+        if bridge.receive().await?["type"] != "auth_required" {
+            return Err(invalid("Home Assistant did not request authentication"));
+        }
+        // Authentication carries no ID, so the subscriptions below start from one.
+        bridge.send(json!({"type": "auth", "access_token": config.token})).await?;
+        if bridge.receive().await?["type"] != "auth_ok" {
+            return Err(denied("Home Assistant rejected authentication"));
+        }
+        let mut buffered = Vec::new();
+        let subscribed = bridge.request(subscribe_events("state_changed"), &mut buffered).await?;
+        subscribed.ok_or_else(|| invalid("Home Assistant rejected the state subscription"))?;
+        let states = bridge.request(json!({"type": "get_states"}), &mut buffered).await?;
+        let states = states.ok_or_else(|| invalid("Home Assistant rejected the state snapshot"))?;
+        let items = states.as_array().ok_or_else(|| invalid("invalid Home Assistant state snapshot"))?;
+        bridge.request(subscribe_events("call_service"), &mut buffered).await?.ok_or_else(|| {
+            denied("Home Assistant rejected the service event subscription; HA_ACCESS_TOKEN must belong to an admin")
+        })?;
+        let mut state = Snapshot { connected: true, aliases: config.aliases.clone(), ..Snapshot::default() };
+        let mut conditions = Conditions::default();
+        // The heater's meter reading only counts once its switch is known to be on.
+        let (switch, others): (Vec<_>, Vec<_>) = items.iter().partition(|item| item["entity_id"] == HEATER_SWITCH);
+        for item in switch.into_iter().chain(others) {
+            if let Some(entity) = item["entity_id"].as_str() {
+                apply_state(&mut state, entity, item, &mut bridge.heater_since);
+                conditions.observe(entity, item);
+            }
+        }
+        for event in &buffered {
+            update(event, &mut state, &mut bridge.heater_since);
+        }
+        lighting.reconnect(conditions, &state, Instant::now());
+        for event in buffered {
+            lighting.message(&event, &state, Instant::now());
+        }
+        Ok((bridge, state))
+    }
+
+    /// Asks for the last day of readings, returning the request's ID and when the window starts.
+    async fn request_history(&mut self) -> io::Result<(u64, i64)> {
+        let end = Timestamp::now().as_second();
+        let start = end - HISTORY_WINDOW;
+        let [from, to] = [start, end].map(|second| Timestamp::from_second(second).map(|time| time.to_string()));
+        let entities: Vec<_> = AirSensor::ALL.iter().map(|(_, entity)| *entity).chain([POWER_ENTITY]).collect();
+        let request = json!({
+            "id": self.next_id, "type": "history/history_during_period", "entity_ids": entities,
+            "start_time": from.map_err(io::Error::other)?, "end_time": to.map_err(io::Error::other)?,
+            "minimal_response": true, "no_attributes": true, "significant_changes_only": false
+        });
+        Ok((self.send(request).await?, start))
+    }
+
+    async fn follow(
+        &mut self,
+        latest: &watch::Sender<Snapshot>,
+        incoming: &mut mpsc::Receiver<Command>,
+        restore_at: &mut Option<Instant>,
+        lighting: &mut Lighting,
+        radar: &watch::Receiver<Frame>,
+    ) -> io::Result<()> {
+        let mut heartbeat = interval(Duration::from_secs(25));
+        heartbeat.tick().await;
+        let mut history_timer = interval(Duration::from_secs(300));
+        history_timer.tick().await;
+        let mut history = self.request_history().await?;
+        let mut restoring = None;
+        let mut zone_tick = interval(Duration::from_millis(100));
+        zone_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let text = tokio::select! {
+                text = self.socket.next() => text?.ok_or(io::ErrorKind::ConnectionAborted)?,
+                Some(request) = incoming.recv() => {
+                    let command = match request {
+                        Command::Level(request) => level_command(&latest.borrow(), self.next_id, &request),
+                        Command::StopHeater if restore_at.is_none() && latest.borrow().heater.heating() => {
+                            *restore_at = Some(Instant::now() + HEATER_CYCLE);
+                            Some(heater_command(self.next_id, "turn_off"))
+                        }
+                        Command::StopHeater => None,
+                    };
+                    if let Some(command) = command {
+                        lighting.manual_command(&command, &latest.borrow(), Instant::now());
+                        self.send(command).await?;
+                    }
+                    continue;
+                }
+                _ = zone_tick.tick() => {
+                    let actions = lighting.actions(&latest.borrow(), &radar.borrow(), Instant::now(), self.next_id);
+                    for action in actions {
+                        self.send(action).await?;
+                    }
+                    continue;
+                }
+                () = sleep_until(restore_at.unwrap_or_else(Instant::now)), if restore_at.is_some() => {
+                    restoring = Some(self.send(heater_command(self.next_id, "turn_on")).await?);
+                    *restore_at = Some(Instant::now() + TIMEOUT);
+                    continue;
+                }
+                _ = heartbeat.tick() => {
+                    timeout(TIMEOUT, self.socket.heartbeat()).await??;
+                    continue;
+                }
+                _ = history_timer.tick() => {
+                    history = self.request_history().await?;
+                    continue;
+                }
+            };
+            let message: Value = serde_json::from_str(&text)?;
+            lighting.message(&message, &latest.borrow(), Instant::now());
+            if message["type"] != "result" {
+                latest.send_if_modified(|state| update(&message, state, &mut self.heater_since));
+                continue;
+            }
+            let id = message["id"].as_u64();
+            if restoring.is_some() && restoring == id {
+                restoring = None;
+                *restore_at = (message["success"] != true).then(|| {
+                    warn!("Home Assistant could not restore power to the desk heater; retrying");
+                    Instant::now() + Duration::from_secs(2)
+                });
+            }
+            if id == Some(history.0) {
+                latest.send_modify(|state| apply_history(state, &message["result"], history.1));
+            } else if message["success"] == false {
+                warn!(id, "Home Assistant rejected a service call");
             }
         }
     }
-    Ok(())
-}
-
-async fn send_json(socket: &mut Socket, value: &(impl Serialize + Sync)) -> io::Result<()> {
-    timeout(TIMEOUT, socket.json(value)).await?
 }
 
 async fn follow_home_assistant(
@@ -176,16 +322,14 @@ async fn follow_home_assistant(
     let mut delay = 1;
     let mut restore_at = None;
     while !incoming.is_closed() {
-        match open(&config, &mut lighting).await {
-            Ok((mut socket, state, heater_since)) => {
+        match Bridge::open(&config, &mut lighting).await {
+            Ok((mut bridge, state)) => {
                 info!(lights = state.lights.len(), "Connected to Home Assistant");
                 while incoming.try_recv().is_ok() {}
                 restore_at = restore_at.map(|_| Instant::now());
                 latest.send_replace(state);
                 delay = 1;
-                if let Err(error) =
-                    follow(&mut socket, &latest, &mut incoming, &mut restore_at, heater_since, &mut lighting, &radar)
-                        .await
+                if let Err(error) = bridge.follow(&latest, &mut incoming, &mut restore_at, &mut lighting, &radar).await
                 {
                     warn!(%error, "Home Assistant light stream disconnected");
                 }
@@ -198,219 +342,40 @@ async fn follow_home_assistant(
     }
 }
 
-async fn open(config: &Config, lighting: &mut Lighting) -> io::Result<(Socket, Snapshot, Option<Timestamp>)> {
-    let url = config.url.strip_prefix("ws://").ok_or_else(|| invalid("HA_WS_URL must use ws://"))?;
-    let (authority, path) = url.split_once('/').ok_or_else(|| invalid("HA_WS_URL needs a path"))?;
-    let path = format!("/{path}");
-    let mut socket = timeout(TIMEOUT, Socket::connect(authority, &path)).await??;
-    if receive(&mut socket).await?["type"] != "auth_required" {
-        return Err(invalid("Home Assistant did not request authentication"));
-    }
-    send_json(&mut socket, &json!({"type": "auth", "access_token": config.token})).await?;
-    if receive(&mut socket).await?["type"] != "auth_ok" {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home Assistant rejected authentication"));
-    }
-    send_json(&mut socket, &subscribe_events(1, "state_changed")).await?;
-    let subscribed = receive(&mut socket).await?;
-    if subscribed["id"] != 1 || subscribed["success"] != true {
-        return Err(invalid("Home Assistant rejected the state subscription"));
-    }
-    send_json(&mut socket, &json!({"id": 2, "type": "get_states"})).await?;
-    let mut buffered = Vec::new();
-    let reply = handshake_result(&mut socket, 2, &mut buffered).await?;
-    if reply["success"] != true {
-        return Err(invalid("Home Assistant rejected the state snapshot"));
-    }
-    let items = reply["result"].as_array().ok_or_else(|| invalid("invalid Home Assistant state snapshot"))?;
-    send_json(&mut socket, &subscribe_events(SERVICE_EVENTS, "call_service")).await?;
-    if handshake_result(&mut socket, SERVICE_EVENTS, &mut buffered).await?["success"] != true {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Home Assistant rejected the service event subscription; HA_ACCESS_TOKEN must belong to an admin",
-        ));
-    }
-    let mut state = Snapshot { connected: true, aliases: config.aliases.clone(), ..Snapshot::default() };
-    let mut heater_since = None;
-    let mut conditions = Conditions::default();
-    let switch = items.iter().find(|item| item["entity_id"] == HEATER_SWITCH);
-    for item in switch.into_iter().chain(items.iter().filter(|item| item["entity_id"] != HEATER_SWITCH)) {
-        if let Some(entity) = item["entity_id"].as_str() {
-            apply_state(&mut state, entity, item, &mut heater_since);
-            conditions.observe(entity, item);
-        }
-    }
-    for event in &buffered {
-        update(event, &mut state, &mut heater_since);
-    }
-    lighting.reconnect(conditions, &state, Instant::now());
-    for event in buffered {
-        lighting.message(&event, &state, Instant::now());
-    }
-    Ok((socket, state, heater_since))
-}
-
-fn subscribe_events(id: u64, event: &str) -> Value {
-    json!({"id": id, "type": "subscribe_events", "event_type": event})
-}
-
-async fn handshake_result(socket: &mut Socket, id: u64, buffered: &mut Vec<Value>) -> io::Result<Value> {
-    timeout(TIMEOUT, async {
-        loop {
-            let message = receive(socket).await?;
-            if message["type"] == "result" && message["id"] == id {
-                return Ok(message);
-            }
-            if message["type"] == "event" {
-                buffered.push(message);
-            }
-        }
-    })
-    .await?
-}
-
-async fn follow(
-    socket: &mut Socket,
-    latest: &watch::Sender<Snapshot>,
-    incoming: &mut mpsc::Receiver<Command>,
-    restore_at: &mut Option<Instant>,
-    mut heater_since: Option<Timestamp>,
-    lighting: &mut Lighting,
-    radar: &watch::Receiver<Frame>,
-) -> io::Result<()> {
-    let mut heartbeat = interval(Duration::from_secs(25));
-    heartbeat.tick().await;
-    let mut awaiting_pong = false;
-    let mut history_timer = interval(Duration::from_secs(300));
-    history_timer.tick().await;
-    let mut id = SERVICE_EVENTS + 1;
-    let mut history = (id, request_history(socket, id).await?);
-    id += 1;
-    let mut restoring = None;
-    let mut zone_tick = interval(Duration::from_millis(100));
-    zone_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        let packet = tokio::select! {
-            packet = socket.message() => packet?,
-            Some(request) = incoming.recv() => {
-                let command = match request {
-                    Command::LevelCommand(request) => level_command(&latest.borrow(), id, &request),
-                    Command::StopHeater if restore_at.is_none() && latest.borrow().heater.heating() => {
-                        *restore_at = Some(Instant::now() + HEATER_CYCLE);
-                        Some(heater_command(id, "turn_off"))
-                    }
-                    Command::StopHeater => None,
-                };
-                if let Some(command) = command {
-                    lighting.manual_command(&command, &latest.borrow(), Instant::now());
-                    send_json(socket, &command).await?;
-                    id += 1;
-                }
-                continue;
-            }
-            _ = zone_tick.tick() => {
-                let actions = lighting.actions(&latest.borrow(), &radar.borrow(), Instant::now(), id);
-                for action in actions {
-                    send_json(socket, &action).await?;
-                    id += 1;
-                }
-                continue;
-            }
-            () = sleep_until(restore_at.unwrap_or_else(Instant::now)), if restore_at.is_some() => {
-                let command = heater_command(id, "turn_on");
-                send_json(socket, &command).await?;
-                restoring = Some(id);
-                *restore_at = Some(Instant::now() + TIMEOUT);
-                id += 1;
-                continue;
-            }
-            _ = heartbeat.tick() => {
-                if awaiting_pong {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
-                }
-                timeout(TIMEOUT, socket.ping(b"lares")).await??;
-                awaiting_pong = true;
-                continue;
-            }
-            _ = history_timer.tick() => {
-                history = (id, request_history(socket, id).await?);
-                id += 1;
-                continue;
-            }
-        };
-        match packet {
-            Message::Text(text) => {
-                let message: Value = serde_json::from_str(&text)?;
-                lighting.message(&message, &latest.borrow(), Instant::now());
-                if message["type"] == "result" {
-                    let result_id = message["id"].as_u64();
-                    if restoring.is_some() && restoring == result_id {
-                        restoring = None;
-                        *restore_at = if message["success"] == true {
-                            None
-                        } else {
-                            warn!("Home Assistant could not restore power to the desk heater; retrying");
-                            Some(Instant::now() + Duration::from_secs(2))
-                        };
-                    }
-                    if result_id == Some(history.0) {
-                        latest.send_modify(|state| apply_history(state, &message["result"], history.1));
-                    } else if message["success"] == false {
-                        warn!(id = result_id, "Home Assistant rejected a service call");
-                    }
-                } else {
-                    latest.send_if_modified(|state| update(&message, state, &mut heater_since));
-                }
-            }
-            Message::Ping => timeout(TIMEOUT, socket.flush()).await??,
-            Message::Pong => awaiting_pong = false,
-            Message::Close => {
-                timeout(TIMEOUT, socket.flush()).await??;
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-        }
-    }
-}
-
-async fn request_history(socket: &mut Socket, id: u64) -> io::Result<i64> {
-    let end = Timestamp::now().as_second();
-    let start = end - HISTORY_WINDOW;
-    let timestamp = Timestamp::from_second(start).map_err(io::Error::other)?;
-    let end = Timestamp::from_second(end).map_err(io::Error::other)?;
-    let request = json!({
-        "id": id, "type": "history/history_during_period", "entity_ids": HISTORY_ENTITIES,
-        "start_time": timestamp.to_string(), "end_time": end.to_string(),
-        "minimal_response": true, "no_attributes": true, "significant_changes_only": false
-    });
-    send_json(socket, &request).await?;
-    Ok(start)
+fn subscribe_events(event: &str) -> Value {
+    json!({"type": "subscribe_events", "event_type": event})
 }
 
 fn level_command(state: &Snapshot, id: u64, request: &LevelCommand) -> Option<Value> {
     let group = &request.group;
-    let fan = Purifier::from_entity(group);
-    let (domain, entity, dimmable) = match fan {
-        Some(fan) => state.adjustable(group).then_some(("fan", fan.entity(), true))?,
-        None => ("light", state.entity(group), state.light(group)?.dimmable),
-    };
-    let fan_on = fan.is_some_and(|fan| {
-        let slot = fan as usize;
-        state.purifier_auto[slot] || state.purifiers[slot].is_some_and(|level| level > 0.0)
-    });
-    let (service, data) = match (fan, request.action) {
-        (Some(_), LevelAction::Toggle) if fan_on => ("turn_off", None),
-        (Some(_), LevelAction::Toggle | LevelAction::Auto) => {
-            (if fan_on { "set_preset_mode" } else { "turn_on" }, Some(json!({"preset_mode": "auto"})))
+    let (domain, entity, service, data) = if let Some(fan) = Purifier::from_entity(group) {
+        let current = state.fans[fan as usize];
+        if !current.available() {
+            return None;
         }
-        (None, LevelAction::Toggle) => ("toggle", None),
-        (fan, LevelAction::Set(level)) if dimmable && (0.0..=1.0).contains(&level) => match fan {
-            Some(_) => match (Purifier::snap(level) * 100.0).round() as u8 {
-                0 => ("turn_off", None),
-                level => ("set_percentage", Some(json!({"percentage": level}))),
-            },
-            None if level == 0.0 => ("turn_off", None),
-            None => ("turn_on", Some(json!({"brightness": (level * 255.0).round().max(1.0) as u8}))),
-        },
-        _ => return None,
+        let on = current.auto || current.level.is_some_and(|level| level > 0.0);
+        let percentage = |level: f32| (Purifier::snap(level) * 100.0).round() as u8;
+        let (service, data) = match request.action {
+            LevelAction::Toggle if on => ("turn_off", None),
+            LevelAction::Toggle | LevelAction::Auto => {
+                (if on { "set_preset_mode" } else { "turn_on" }, Some(json!({"preset_mode": "auto"})))
+            }
+            LevelAction::Set(level) if !(0.0..=1.0).contains(&level) => return None,
+            LevelAction::Set(level) if percentage(level) == 0 => ("turn_off", None),
+            LevelAction::Set(level) => ("set_percentage", Some(json!({"percentage": percentage(level)}))),
+        };
+        ("fan", fan.entity(), service, data)
+    } else {
+        let dimmable = state.light(group)?.dimmable;
+        let (service, data) = match request.action {
+            LevelAction::Toggle => ("toggle", None),
+            LevelAction::Set(0.0) if dimmable => ("turn_off", None),
+            LevelAction::Set(level) if dimmable && (0.0..=1.0).contains(&level) => {
+                ("turn_on", Some(json!({"brightness": (level * 255.0).round().max(1.0) as u8})))
+            }
+            LevelAction::Auto | LevelAction::Set(_) => return None,
+        };
+        ("light", state.entity(group), service, data)
     };
     Some(service_command(id, domain, entity, service, data))
 }
@@ -419,8 +384,20 @@ fn heater_command(id: u64, service: &str) -> Value {
     service_command(id, "switch", HEATER_SWITCH, service, None)
 }
 
-async fn receive(socket: &mut Socket) -> io::Result<Value> {
-    timeout(TIMEOUT, socket.receive()).await?
+pub(super) fn service_command(
+    id: u64,
+    domain: &str,
+    entity: impl Serialize,
+    service: &str,
+    data: Option<Value>,
+) -> Value {
+    let mut command = json!({
+        "id": id, "type": "call_service", "domain": domain, "service": service, "target": {"entity_id": entity},
+    });
+    if let Some(data) = data {
+        command["service_data"] = data;
+    }
+    command
 }
 
 #[cfg(test)]

@@ -1,14 +1,16 @@
 //! Screen-resolution direct lighting with a world-space cache for diffuse bounce light.
 use super::{
-    Frame, Globals, Perspective, Renderer, Scene, Sun,
-    geometry::{layout, motion::Mover},
+    Frame, Globals, Renderer, layout,
     light::{
-        illumination::{self, Blocker, Floor, Grid, Map, Source},
+        illumination::{self, Blocker, Floor, Grid, Map, Source, TILE},
         photometry,
         shadows::{self, Lights},
     },
-    overlay::{air_quality, airflow, badges, dimmer, forecast, heater, monitor, power::PowerPlot, presence},
+    motion::Mover,
+    overlay::{Overlays, air_quality, airflow, badges, dimmer, forecast, heater, monitor, power, presence},
+    scene::Scene,
     surface::{FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, plants::is_plant},
+    weather::WeatherCondition,
 };
 use crate::{
     home::{Kind, Object},
@@ -17,83 +19,94 @@ use crate::{
 use isthmus::{RenderError, Resident, SurfaceHandle};
 use isthmus_2d::{install_fonts, prelude::*};
 use paint::{background, shade};
-use spatial::Spatial;
-use std::{ops::Range, sync::OnceLock};
+use std::{ops::Range, sync::Once};
 
 mod paint;
-mod spatial;
 
-fn plant_obstacles(scene: &Scene) -> Vec<Rect> {
-    let walls = scene.walls.iter().map(|wall| Rect::from_center_size(wall.pos.truncate(), wall.size.truncate()));
-    let panes = scene
-        .objects
-        .iter()
-        .filter(|item| item.kind == Kind::Window)
-        .map(|&item| Rect::from(Mark::new(item, FURNITURE).window()[1].quad));
-    walls.chain(panes).collect()
+/// Items with a list of the ones in each tile: a range into the same buffer per tile, then their indices.
+struct Spatial<T: ShaderData> {
+    items: Resident<T>,
+    tiles: Resident<u32>,
+}
+
+impl<T: ShaderData> Spatial<T> {
+    fn new(renderer: &mut Renderer, map: Map, objects: impl Iterator<Item = (T, Rect)>) -> Self {
+        let mut items = Vec::new();
+        let mut contents = vec![Vec::new(); (map.tiles.x * map.tiles.y) as usize];
+        let tile = |p: Vec2| ((p - map.origin) / TILE).as_uvec2().min(map.tiles - 1);
+        for (item, bounds) in objects {
+            let (min, max) = (tile(bounds.min), tile(bounds.max));
+            for y in min.y..=max.y {
+                for x in min.x..=max.x {
+                    contents[(y * map.tiles.x + x) as usize].push(items.len() as u32);
+                }
+            }
+            items.push(item);
+        }
+        let mut tiles = vec![0; contents.len() * 2];
+        for (tile, contents) in contents.into_iter().enumerate() {
+            tiles[tile * 2] = tiles.len() as u32;
+            tiles.extend(contents);
+            tiles[tile * 2 + 1] = tiles.len() as u32;
+        }
+        Self { items: renderer.resident(items), tiles: renderer.resident(tiles) }
+    }
 }
 
 fn object_marks(item: Object, obstacles: &[Rect]) -> impl Iterator<Item = Mark> {
     let mut mark = Mark::new(item, if item.kind == Kind::Rug { RUG } else { FURNITURE });
     if is_plant(mark.kind) {
         let reach = mark.quad.size.min_element() * 0.55 + 0.07;
-        mark.plant_clearance = layout::plant_clearance(mark.quad.center, reach, obstacles.iter().copied());
+        mark.plant_clearance = layout::plant_clearance(mark.quad.center, reach, obstacles);
     }
     mark.parts()
 }
 
 fn blocker(mark: Mark) -> Option<Blocker> {
-    let architectural = mark.blocks_light();
     let solid = mark.solid
         && mark.layer == FURNITURE
-        && mark.kind != Kind::GlassPane
-        && !matches!(mark.kind, Kind::Lamp | Kind::Downlight | Kind::Bedcover | Kind::BedPillow);
-    if !architectural && (!solid || mark.top - mark.base < HEIGHT_SCALE * 0.045) {
-        return None;
-    }
-    let heights = vec2(mark.base, mark.top) / HEIGHT_SCALE;
-    let quad = mark.light_footprint();
-    Some(Blocker {
-        quad,
-        radius: mark.radius.min(quad.size.min_element() * 0.5),
-        heights,
-        albedo: illumination::reflectance(mark.color),
+        && !matches!(mark.kind, Kind::GlassPane | Kind::Lamp | Kind::Bedcover | Kind::BedPillow)
+        && mark.top - mark.base >= HEIGHT_SCALE * 0.045;
+    (solid || mark.blocks_light()).then(|| {
+        let quad = mark.light_footprint();
+        Blocker {
+            quad,
+            radius: mark.radius.min(quad.size.min_element() * 0.5),
+            heights: vec2(mark.base, mark.top) / HEIGHT_SCALE,
+            albedo: illumination::reflectance(mark.color),
+        }
     })
 }
 
-fn motion_bounds(quad: Quad, reach: f32) -> Rect {
-    if reach >= 0.0 {
-        Rect::from_center_size(quad.center, Vec2::splat(quad.size.length() + 2.0 * reach))
-    } else {
-        Rect::from(quad)
-    }
+/// Encloses a moving object wherever it goes.
+fn motion_bounds(quad: Quad, reach: Option<f32>) -> Rect {
+    reach.map_or_else(
+        || quad.into(),
+        |reach| Rect::from_center_size(quad.center, Vec2::splat(quad.size.length() + 2.0 * reach)),
+    )
 }
 
 fn sources(scene: &Scene) -> Vec<Source> {
     // IKEA TRÅDFRI GU10 colour and white spectrum. Keep the existing soft shadow radius.
-    let (gu10_beam, gu10_peak) = photometry::spotlight(345.0, 40.0);
-    // Expose the electric lighting for an indoor-adapted view.
-    let gu10_intensity = gu10_peak * 1.65;
+    let (beam_exponent, peak) = photometry::spotlight(345.0, 40.0);
     scene
         .light_sources()
         .map(|item| {
-            let window = item.kind == Kind::Window;
-            let outward = if window { vec2(-item.rotation.x, item.rotation.y) } else { Vec2::ZERO };
-            let (radius, beam_exponent, intensity) = match item.kind {
-                Kind::Lamp => (0.24, 0.0, 2.584),
-                Kind::Downlight => (0.22, gu10_beam, gu10_intensity),
-                _ => (0.0, 0.0, 0.0),
-            };
-            let aperture = if window { item.size.xz() * 0.48 } else { Vec2::ZERO };
-            Source {
-                center: item.pos.truncate() - outward * 0.075,
-                outward,
-                half_width: aperture.x,
-                height: item.pos.z,
-                half_height: aperture.y,
-                radius,
-                beam_exponent,
-                color: item.emission_color * (item.emission * intensity),
+            let (center, height) = (item.pos.truncate(), item.pos.z);
+            if item.kind == Kind::Window {
+                let outward = item.axis.perp();
+                Source {
+                    center: center - outward * 0.075,
+                    outward,
+                    half_width: item.size.x * 0.48,
+                    height,
+                    half_height: item.size.z * 0.48,
+                    ..Source::default()
+                }
+            } else {
+                // Expose the electric lighting for an indoor-adapted view.
+                let color = item.emission_color * (item.emission * peak * 1.65);
+                Source { center, height, radius: 0.22, beam_exponent, color, ..Source::default() }
             }
         })
         .collect()
@@ -101,9 +114,7 @@ fn sources(scene: &Scene) -> Vec<Source> {
 
 #[derive(Clone, Copy, PartialEq)]
 struct PlanStamp {
-    camera: Perspective,
-    viewport: Vec2,
-    sun: Sun,
+    globals: Globals,
     revisions: (u64, u64),
 }
 
@@ -111,88 +122,77 @@ pub struct View {
     map: Map,
     mesh: Spatial<Mark>,
     floors: Resident<Floor>,
+    /// Where the marks of the floors end, then those of the walls.
     architecture: UVec2,
     sources: Resident<Source>,
     paths: Resident<u32>,
     blockers: Spatial<Blocker>,
+    /// The blocker for each mark.
     blocker_slots: Vec<Option<usize>>,
     probe_heights: (SurfaceHandle, Image),
     transport: (SurfaceHandle, Image),
     indirect: (SurfaceHandle, Image),
     plan: Option<(SurfaceHandle, Image)>,
     rendered_plan: Option<PlanStamp>,
+    /// The objects that move or light up, as last drawn, and their marks.
     dynamic_objects: Vec<(usize, Object, Range<usize>)>,
-    power: PowerPlot,
-    room_vertices: Resident<Vec2>,
-    room_ranges: Vec<UVec2>,
-    collection_bins: [Option<Mark>; 2],
 }
 
 impl View {
     pub fn new(gpu: &mut Renderer, scene: &Scene) -> Self {
-        static PLAN_FONT: OnceLock<()> = OnceLock::new();
-        PLAN_FONT.get_or_init(|| {
+        static PLAN_FONT: Once = Once::new();
+        PLAN_FONT.call_once(|| {
             install_fonts([include_bytes!("../../../../cantus/assets/NotoSans-Variable.ttf").as_slice()]);
         });
-        let (min, max) = scene.bounds;
-        let extent = max - min + 1.8;
-        let pixels = (extent / illumination::TEXEL).ceil().as_uvec2();
+        let pixels = ((scene.bounds.size() + 1.8) / illumination::TEXEL).ceil().as_uvec2();
         let size = pixels.as_vec2() * illumination::TEXEL;
         let map = Map {
-            origin: (min + max - size) * 0.5,
+            origin: scene.bounds.center() - size * 0.5,
             size,
-            tiles: (size / illumination::TILE).ceil().as_uvec2(),
+            tiles: (size / TILE).ceil().as_uvec2(),
             probes: pixels,
         };
-        let mut order: Vec<_> = (0..scene.objects.len()).collect();
-        let top = |index: usize| scene.objects[index].pos.z + scene.objects[index].size.z * 0.5;
-        order.sort_by(|&a, &b| top(a).total_cmp(&top(b)));
-        let mut marks: Vec<_> = scene.floors.iter().map(|&item| (Mark::new(item, FLOOR), -1.0)).collect();
-        let floors = gpu.resident(
-            marks
-                .iter()
-                .map(|(mark, _)| Floor {
-                    center: mark.quad.center,
-                    half: mark.quad.size * 0.5,
-                    reflectance: illumination::reflectance(mark.color),
-                })
-                .collect(),
-        );
-        marks.extend(scene.walls.iter().map(|&item| (Mark::new(item, WALL), -1.0)));
+        let mut marks: Vec<_> = scene.floors.iter().map(|&item| (Mark::new(item, FLOOR), None)).collect();
+        let floors = marks.iter().map(|(mark, _)| Floor {
+            center: mark.quad.center,
+            half: mark.quad.size * 0.5,
+            reflectance: illumination::reflectance(mark.color),
+        });
+        let floors = gpu.resident(floors.collect());
+        marks.extend(scene.walls.iter().map(|&item| (Mark::new(item, WALL), None)));
         let architecture = uvec2(floors.len() as u32, marks.len() as u32);
-        marks.extend(scene.wall_faces.iter().map(|&item| (Mark::new(item, WALL), -1.0)));
+        marks.extend(scene.wall_faces.iter().map(|&item| (Mark::new(item, WALL), None)));
+        let panes = scene.objects.iter().filter(|item| item.kind == Kind::Window);
+        let panes = panes.map(|&item| Rect::from(Mark::new(item, FURNITURE).window()[1].quad));
+        let obstacles: Vec<_> = scene.walls.iter().map(layout::footprint).chain(panes).collect();
+        let mut order: Vec<_> = scene.objects.iter().copied().enumerate().collect();
+        let top = |item: Object| item.pos.z + item.size.z * 0.5;
+        order.sort_by(|a, b| top(a.1).total_cmp(&top(b.1)));
         let mut dynamic_objects = Vec::new();
-        let obstacles = plant_obstacles(scene);
-        for index in order {
-            let object = scene.objects[index];
+        for (index, object) in order {
             let start = marks.len();
-            let reach = scene.movers().iter().find(|mover| mover.index() == index).map_or(-1.0, Mover::reach);
+            let reach = scene.movers.iter().find(|mover| mover.index == index).map(Mover::reach);
             marks.extend(object_marks(object, &obstacles).map(|mark| (mark, reach)));
-            if reach >= 0.0 || scene.controls(index) {
+            if reach.is_some() || scene.light_fixtures().any(|light| light == index) {
                 dynamic_objects.push((index, object, start..marks.len()));
             }
         }
+        // Each blocker with its bounds, and whether it is a wall that never moves.
         let mut walls = Vec::new();
         let blocker_slots = marks
             .iter()
             .map(|&(mark, reach)| {
-                blocker(mark).map(|blocker| {
-                    let slot = walls.len();
-                    walls.push((
-                        blocker,
-                        motion_bounds(blocker.quad, reach),
-                        reach < 0.0 && mark.layer == WALL && mark.blocks_light(),
-                    ));
-                    slot
-                })
+                let blocker = blocker(mark)?;
+                let fixed = reach.is_none() && mark.layer == WALL && mark.blocks_light();
+                walls.push((blocker, motion_bounds(blocker.quad, reach), fixed));
+                Some(walls.len() - 1)
             })
             .collect();
-        for wall in &scene.opening_walls {
-            let quad = Quad::new(wall.pos.truncate(), wall.size.truncate(), wall.rotation.yx());
+        walls.extend(scene.opening_walls.iter().map(|wall| {
+            let quad = Quad::new(wall.pos.truncate(), wall.size.truncate(), wall.axis);
             let heights = Vec2::splat(wall.pos.z) + vec2(-0.5, 0.5) * wall.size.z;
-            let albedo = Mark::new(*wall, FURNITURE).color;
-            walls.push((Blocker { quad, radius: 0.0, heights, albedo }, Rect::from(quad), false));
-        }
+            (Blocker { quad, radius: 0.0, heights, albedo: Mark::new(*wall, WALL).color }, Rect::from(quad), false)
+        }));
         let sources = sources(scene);
         let mut paths = shadows::paths(map, &sources, &walls);
         let headers = shadows::active_headers(map, &paths, &sources);
@@ -200,53 +200,29 @@ impl View {
         let [probe_heights, transport, indirect] =
             [TextureFormat::Rgba32Float, TextureFormat::Rgba16Float, TextureFormat::Rgba16Float]
                 .map(|format| gpu.add_image_format(pixels.to_array(), format));
-        let mut room_vertices = Vec::new();
-        let room_ranges = scene
-            .room_regions
-            .iter()
-            .map(|room| {
-                let start = room_vertices.len() as u32;
-                room_vertices.extend(room.rounded_outline());
-                room_vertices.push(room_vertices[start as usize]);
-                UVec2::new(start, room_vertices.len() as u32 - 1)
-            })
-            .collect();
+        let marks = marks.into_iter().map(|(mark, reach)| {
+            let margin = match mark.layer {
+                WALL => 0.49,
+                FLOOR => 0.44,
+                _ => (mark.top * 0.525).max(0.18) + 0.04,
+            };
+            (mark, motion_bounds(mark.quad, reach).expanded(margin))
+        });
         Self {
             map,
+            mesh: Spatial::new(gpu, map, marks),
+            floors,
+            architecture,
+            sources: gpu.resident(sources),
+            paths: gpu.resident(paths),
+            blockers: Spatial::new(gpu, map, walls.into_iter().map(|(wall, rect, _)| (wall, rect.expanded(0.13)))),
+            blocker_slots,
             probe_heights,
             transport,
             indirect,
             plan: None,
             rendered_plan: None,
-            floors,
-            architecture,
-            mesh: Spatial::new(
-                gpu,
-                map,
-                marks.into_iter().map(|(mark, reach)| {
-                    let margin = match mark.layer {
-                        WALL => 0.49,
-                        FLOOR => 0.44,
-                        _ => (mark.top * 0.525).max(0.18) + 0.04,
-                    };
-                    (mark, motion_bounds(mark.quad, reach).expanded(margin))
-                }),
-            ),
-            sources: gpu.resident(sources),
-            paths: gpu.resident(paths),
-            blockers: Spatial::new(
-                gpu,
-                map,
-                walls.into_iter().map(|(blocker, rect, _)| (blocker, rect.expanded(0.13))),
-            ),
-            blocker_slots,
             dynamic_objects,
-            power: PowerPlot::new(gpu),
-            room_vertices: gpu.resident(room_vertices),
-            room_ranges,
-            collection_bins: [Kind::BlueBin, Kind::BlackBin].map(|kind| {
-                scene.objects.iter().find(|item| item.kind == kind).map(|&item| Mark::new(item, FURNITURE))
-            }),
         }
     }
 
@@ -255,69 +231,52 @@ impl View {
         gpu: &mut Renderer,
         globals: Globals,
         scene: &Scene,
+        overlays: &Overlays,
         people: &[Ghost],
         output: SurfaceHandle,
-        size: Vec2,
     ) -> Result<(), RenderError> {
-        if !size.is_finite() || size.min_element() < 1.0 {
-            return Ok(());
-        }
+        let camera = globals.camera;
+        let size = camera.viewport;
+        // The weather is composited behind the cached plan.
         let plan_stamp = PlanStamp {
-            camera: globals.camera,
-            viewport: size,
-            sun: globals.sun,
+            globals: Globals { weather: WeatherCondition::default(), weather_time: 0.0, ..globals },
             revisions: (scene.geometry_revision, scene.lighting_revision),
         };
-        let rendered_revisions = self.rendered_plan.map(|stamp| stamp.revisions);
-        let lights_changed = rendered_revisions.is_none_or(|(_, light)| light != scene.lighting_revision);
-        let mut blockers_changed = rendered_revisions.is_none();
-        if rendered_revisions != Some(plan_stamp.revisions) {
-            let mut obstacles = None;
-            for &mut (index, ref mut prior, ref marks) in &mut self.dynamic_objects {
-                let item = scene.objects[index];
-                if *prior != item {
-                    let obstacles = if is_plant(item.kind) {
-                        obstacles.get_or_insert_with(|| plant_obstacles(scene)).as_slice()
-                    } else {
-                        &[]
-                    };
-                    self.mesh.items.update(marks.clone(), |target| {
-                        for (index, (slot, mark)) in target.iter_mut().zip(object_marks(item, obstacles)).enumerate() {
-                            *slot = mark;
-                            if let Some(slot) = self.blocker_slots[marks.start + index] {
-                                blockers_changed = true;
-                                if let Some(updated) = blocker(mark) {
-                                    self.blockers.items.update(slot..slot + 1, |target| target[0] = updated);
-                                }
-                            }
-                        }
-                    });
-                    *prior = item;
+        let rendered = self.rendered_plan.map(|stamp| stamp.revisions);
+        let lights_changed = rendered.is_none_or(|(_, light)| light != scene.lighting_revision);
+        let mut blockers_changed = rendered.is_none();
+        for &mut (index, ref mut drawn, ref marks) in &mut self.dynamic_objects {
+            let item = scene.objects[index];
+            if *drawn == item {
+                continue;
+            }
+            *drawn = item;
+            for (slot, mark) in marks.clone().zip(object_marks(item, &[])) {
+                self.mesh.items.update(slot..slot + 1, |target| target[0] = mark);
+                if let Some((slot, blocker)) = self.blocker_slots[slot].zip(blocker(mark)) {
+                    blockers_changed = true;
+                    self.blockers.items.update(slot..slot + 1, |target| target[0] = blocker);
                 }
             }
         }
         if lights_changed {
             let sources = sources(scene);
-            if let Some(first) = self.sources.iter().zip(&sources).position(|(old, new)| old != new) {
-                if shadows::activity_changed(&self.sources, &sources) {
-                    let headers = shadows::active_headers(self.map, &self.paths, &sources);
-                    self.paths.update(0..headers.len(), |target| target.copy_from_slice(&headers));
-                }
-                let end =
-                    sources.len() - self.sources.iter().zip(&sources).rev().take_while(|(old, new)| old == new).count();
-                self.sources.update(first..end, |target| target.copy_from_slice(&sources[first..end]));
+            if shadows::activity_changed(&self.sources, &sources) {
+                let headers = shadows::active_headers(self.map, &self.paths, &sources);
+                self.paths.update(0..headers.len(), |target| target.copy_from_slice(&headers));
+            }
+            if *self.sources != *sources {
+                self.sources.update(0..sources.len(), |target| target.copy_from_slice(&sources));
             }
         }
         let map: Map = self.map;
-        let house_bounds: Rect = Rect::new(scene.bounds.0, scene.bounds.1);
-        let bounds = Rect::new(map.origin, map.origin + map.tiles.as_vec2() * illumination::TILE);
-        let projected = globals.camera.project_rect(bounds, size);
-        let plan_region: Rect =
-            Rect::new(projected.min.floor(), projected.max.ceil()).intersection(Rect::new(Vec2::ZERO, size));
+        let house_bounds: Rect = scene.bounds;
+        let projected = camera.project_rect(Rect::new(map.origin, map.origin + map.tiles.as_vec2() * TILE));
+        let plan_region: Rect = Rect::new(projected.min.floor(), projected.max.ceil()).intersection(camera.screen());
         let extent = plan_region.size().max(Vec2::ONE).as_uvec2();
         // Give small pans headroom to reuse the texture when the plan meets the viewport edge.
-        let capacity =
-            UVec2::from_array(extent.to_array().map(|length| length.next_multiple_of(128))).min(size.as_uvec2());
+        let capacity = UVec2::from_array(extent.to_array().map(|length| length.next_multiple_of(128)));
+        let capacity = capacity.min(size.as_uvec2());
         if self.plan.as_ref().is_none_or(|(_, image)| {
             let allocated = UVec2::from_array(image.size());
             allocated.cmplt(extent).any() || allocated.cmpgt(capacity * 2).any()
@@ -325,11 +284,10 @@ impl View {
             if let Some((surface, _)) = self.plan.take() {
                 gpu.remove_surface(surface);
             }
-            self.plan = Some(gpu.add_image_format(capacity.to_array(), TextureFormat::Rgba32Float));
             self.rendered_plan = None;
         }
-        let (plan, interior) = self.plan.as_ref().unwrap();
-        let plan = *plan;
+        let (plan, interior) =
+            self.plan.get_or_insert_with(|| gpu.add_image_format(capacity.to_array(), TextureFormat::Rgba32Float));
         let interior: &Image = interior;
         let redraw_plan = self.rendered_plan != Some(plan_stamp);
         let marks: &[Mark] = &self.mesh.items;
@@ -341,8 +299,6 @@ impl View {
         let heights: &Image = &self.probe_heights.1;
         let floors: &[Floor] = &self.floors;
         let architecture: UVec2 = self.architecture;
-        self.power.refresh(scene, globals.power_hover);
-        let room_vertices: &[Vec2] = &self.room_vertices;
         let result = gpu.render(|render| {
             if blockers_changed {
                 render.surface("Probe heights", self.probe_heights.0, map.size, globals, |mut frame: Frame<'_>| {
@@ -371,20 +327,10 @@ impl View {
                         .with((map, blockers, blocker_tiles, paths, sources, floors, tiles, heights, has_light))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|frame, surface| {
-                            let lights = Lights {
-                                map,
-                                geometry: Grid::new(blockers, blocker_tiles),
-                                paths,
-                                sources,
-                                sun: frame.globals.sun,
-                            };
-                            illumination::transport(
-                                lights,
-                                Grid::new(floors, tiles),
-                                heights,
-                                has_light,
-                                map.origin + surface.pixel,
-                            )
+                            let geometry = Grid::new(blockers, blocker_tiles);
+                            let lights = Lights { map, geometry, paths, sources, sun: frame.globals.sun };
+                            let point = map.origin + surface.pixel;
+                            illumination::transport(lights, Grid::new(floors, tiles), heights, has_light, point)
                         });
                 });
                 let transport: &Image = &self.transport.1;
@@ -396,21 +342,15 @@ impl View {
                         .with((map, blockers, blocker_tiles, heights, transport))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_frame, surface| {
-                            illumination::filter(
-                                map,
-                                Grid::new(blockers, blocker_tiles),
-                                heights,
-                                transport,
-                                map.origin + surface.pixel,
-                            )
+                            let geometry = Grid::new(blockers, blocker_tiles);
+                            illumination::filter(map, geometry, heights, transport, map.origin + surface.pixel)
                         });
                 });
             }
             let light: &Image = &self.indirect.1;
             if redraw_plan {
                 let cache_size = UVec2::from_array(interior.size()).as_vec2();
-                let screen_offset: Vec2 = plan_region.min - size * 0.5;
-                render.surface("Lit floor plan", plan, cache_size, globals, |mut frame: Frame<'_>| {
+                render.surface("Lit floor plan", *plan, cache_size, globals, |mut frame: Frame<'_>| {
                     frame
                         .shader("plan color")
                         .format(TextureFormat::Rgba32Float)
@@ -425,19 +365,14 @@ impl View {
                             light,
                             blocker_tiles,
                             heights,
-                            screen_offset,
+                            plan_region,
                             architecture,
                         ))
                         .bounds(Rect::new(Vec2::ZERO, plan_region.size()))
                         .paint(|frame, surface| {
-                            let lights = Lights {
-                                map,
-                                geometry: Grid::new(blockers, blocker_tiles),
-                                paths,
-                                sources,
-                                sun: frame.globals.sun,
-                            };
-                            let ray = frame.globals.camera.sightline(surface.pixel + screen_offset);
+                            let geometry = Grid::new(blockers, blocker_tiles);
+                            let lights = Lights { map, geometry, paths, sources, sun: frame.globals.sun };
+                            let ray = frame.globals.camera.sightline(surface.pixel + plan_region.min);
                             shade(lights, Grid::new(marks, tiles), light, heights, ray, architecture)
                         });
                 });
@@ -447,34 +382,31 @@ impl View {
                     .shader("plan composite")
                     .blend(Blend::Replace)
                     .with((map, house_bounds, interior, plan_region))
-                    .bounds(Rect::new(Vec2::ZERO, size))
+                    .bounds(camera.screen())
                     .paint(|frame, surface| {
-                        let pixel = surface.pixel;
-                        let plan = if plan_region.contains(pixel) {
-                            interior.texel((pixel - plan_region.min).as_ivec2())
+                        let plan = if plan_region.contains(surface.pixel) {
+                            interior.texel((surface.pixel - plan_region.min).as_ivec2())
                         } else {
                             Vec4::W
                         };
-                        let color = if plan.w > 0.0 {
-                            let (point, _, footprint) = frame.globals.camera.sightline(pixel - frame.screen_size * 0.5);
-                            let sky = background(map, house_bounds, point, footprint, frame.globals);
-                            plan.truncate() + sky * plan.w
-                        } else {
-                            plan.truncate()
-                        };
+                        let mut color = plan.truncate();
+                        if plan.w > 0.0 {
+                            let (point, _, footprint) = frame.globals.camera.sightline(surface.pixel);
+                            color += background(map, house_bounds, point, footprint, frame.globals) * plan.w;
+                        }
                         let mapped = color / (Vec3::ONE + color * 0.72);
                         mapped.max(Vec3::ZERO).sqrt().extend(1.0)
                     });
-                presence::rooms(&mut frame, scene, globals, size, room_vertices, &self.room_ranges);
-                airflow::draw(&mut frame, scene, globals.camera, size, globals.airflow, globals.airflow_phase);
-                presence::people(&mut frame, people, globals, size);
-                heater::controls(&mut frame, scene, globals.camera, size);
-                badges::collections(&mut frame, scene.bin_days, globals, size, &self.collection_bins);
-                self.power.draw(&mut frame, scene, globals, size);
-                forecast::draw(&mut frame, globals, scene, size);
-                air_quality::draw(&mut frame, scene, globals, size);
-                monitor::draw(&mut frame, scene, globals, size);
-                dimmer::draw(&mut frame, globals.dimmer);
+                presence::rooms(&mut frame, scene, camera, overlays);
+                airflow::draw(&mut frame, scene, camera, overlays);
+                presence::people(&mut frame, camera, people);
+                heater::draw(&mut frame, scene, camera);
+                badges::draw(&mut frame, scene, camera);
+                power::draw(&mut frame, scene, camera, overlays);
+                forecast::draw(&mut frame, scene, camera);
+                air_quality::draw(&mut frame, scene, camera, overlays);
+                monitor::draw(&mut frame, scene, camera, overlays);
+                dimmer::draw(&mut frame, overlays.dimmer);
             });
         });
         self.rendered_plan = result.is_ok().then_some(plan_stamp);

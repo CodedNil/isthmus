@@ -139,24 +139,10 @@ fn compile(
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).name(vertex_name?);
     let fragment_stage =
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).name(fragment_name?);
-    // SAFETY: pointers in each stage chain refer to structs that live through compilation.
-    let vertex_stage = unsafe { vertex_stage.extend(&mut vertex_module) };
     // Descriptor sets need no mapping; heaps map the shader's sets and bindings onto the heap.
-    let vertex_stage = if mappings.is_some() {
-        // SAFETY: the mapping points into the live layout and starts an independent chain.
-        unsafe { vertex_stage.extend(&mut vertex_mapping) }
-    } else {
-        vertex_stage
-    };
-    // SAFETY: the fragment module lives through compilation.
-    let fragment_stage = unsafe { fragment_stage.extend(&mut fragment_module) };
-
-    let fragment_stage = if mappings.is_some() {
-        // SAFETY: the fragment stage has its own mapping referencing the live layout.
-        unsafe { fragment_stage.extend(&mut fragment_mapping) }
-    } else {
-        fragment_stage
-    };
+    let heaps = mappings.is_some();
+    extend!(vertex_stage, true => vertex_module, heaps => vertex_mapping);
+    extend!(fragment_stage, true => fragment_module, heaps => fragment_mapping);
     let stages = [vertex_stage, fragment_stage];
     let vertex = vk::PipelineVertexInputStateCreateInfo::default();
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
@@ -192,17 +178,9 @@ fn compile(
     } else {
         vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT
     });
-    // SAFETY: both extension structs live through compilation and start with empty chains.
-    let info = unsafe { info.extend(&mut rendering) };
-    // Heaps say so in the extended flags; descriptor sets use the plain ones.
-    let info = if mappings.is_some() {
-        // SAFETY: the flags extend this graphics pipeline and remain live through compilation.
-        unsafe { info.extend(&mut flags) }
-    } else if statistics {
-        info.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR)
-    } else {
-        info
-    };
+    // Heaps say so in the extended flags, which replace these plain ones.
+    let info = if statistics { info.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) } else { info };
+    extend!(info, true => rendering, heaps => flags);
     // SAFETY: all referenced state is live and the layout matches the shader ABI.
     match unsafe { device.create_graphics_pipelines(cache, &[info], None) } {
         Ok(pipelines) => Ok(pipelines[0]),
@@ -220,29 +198,20 @@ fn compile(
 
 fn blend(mode: Blend) -> vk::PipelineColorBlendAttachmentState {
     let state = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
-    match mode {
-        Blend::Replace | Blend::Raw => state,
-        Blend::Accumulate => state
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD),
-        Blend::Add | Blend::Over => state
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(if mode == Blend::Add {
-                vk::BlendFactor::ONE
-            } else {
-                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
-            })
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD),
-    }
+    let (color, alpha) = match mode {
+        Blend::Replace | Blend::Raw => return state,
+        Blend::Accumulate => (vk::BlendFactor::ONE, vk::BlendFactor::ONE),
+        Blend::Add => (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+        Blend::Over => (vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+    };
+    state
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(color)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(alpha)
+        .alpha_blend_op(vk::BlendOp::ADD)
 }
 
 /// Logs a pipeline's compiled statistics, such as registers per thread, when statistics were requested.

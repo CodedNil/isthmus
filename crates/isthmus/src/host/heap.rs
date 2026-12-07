@@ -3,7 +3,7 @@ use super::{
     buffer::{Buffer, Memory},
     error::RenderError,
     images::{SAMPLED_LAYOUT, Texture, view_info},
-    setup::{Classic, Device},
+    setup::{Classic, Device, sampler_info},
 };
 use ash::{ext, vk};
 use isthmus_abi as abi;
@@ -137,15 +137,9 @@ impl FrameHeap {
             properties.sampler_descriptor_alignment,
             properties.min_sampler_heap_reserved_range,
         )?;
-        let info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let slot = vk::HostAddressRangeEXT::default().address(&mut sampler.buffer.mapped()[..sampler_size as usize]);
         // SAFETY: the new heap is mapped, has room for this sampler, and is idle.
-        unsafe { loader.write_sampler_descriptors(&[info], &[slot]) }?;
+        unsafe { loader.write_sampler_descriptors(&[sampler_info()], &[slot]) }?;
         Ok(Self { layout, resources, sampler, sampled: Vec::new() })
     }
 

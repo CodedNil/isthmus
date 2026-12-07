@@ -1,395 +1,353 @@
-use super::{
-    App,
-    controls::{DIMMER_CLOSE, DIMMER_OPEN, LIGHT_HOLD},
-};
+use super::*;
 use crate::{
-    home::{self, Material, Object, Room},
-    net::{Command, Heater, LevelAction, LevelCommand, Light, Purifier, Snapshot},
-    render::{Scene, SunSettings},
+    home::{self, Kind, Object, Room},
+    net::{Heater, Light, Snapshot},
 };
-use isthmus::glam::Vec2;
-use std::time::{Duration, Instant};
 
-const DESKTOP: Vec2 = Vec2::new(1600.0, 900.0);
-const TABLET: Vec2 = Vec2::new(1100.0, 700.0);
-const PANEL: Vec2 = Vec2::new(1000.0, 600.0);
-const LIGHT_VIEW: Vec2 = Vec2::new(1200.0, 800.0);
+const VIEW: Vec2 = Vec2::new(1100.0, 700.0);
 const SUNLIT: f64 = 1_782_043_200.0;
 
-fn scene(rooms: &[Room], time: f64) -> Scene {
-    Scene::new_at(rooms, time, SunSettings::default())
+fn room() -> Room {
+    let [a, b, c, d] = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)].map(Vec2::from);
+    Room::new(Vec2::ZERO, &[a, b, c, d], Kind::Floorboards)
 }
 
-fn full_plan() -> App {
-    App::from_scene(scene(&home::rooms(), 0.0))
+fn app(rooms: &[Room]) -> App {
+    App { viewport: VIEW, ..App::new(Scene::new(rooms, SUNLIT)) }
 }
 
-fn light_room(positions: &[(f32, f32)]) -> Room {
-    Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards).downlights("light.room", positions)
-}
-
-fn bulbs(positions: &[(f32, f32)], time: f64) -> Scene {
-    scene(&[light_room(positions)], time)
-}
-
-fn click(app: &mut App, now: Instant) {
-    app.begin_press(now);
-    app.finish_press(now + Duration::from_millis(60), true);
-}
-
-fn light_request(app: &App) -> &LevelCommand {
-    let Command::LevelCommand(request) = &app.commands[0] else { panic!("expected light command") };
-    request
-}
-
-#[test]
-fn heater_button() {
-    let mut app = full_plan();
-    app.scene.heater_state = Some(Heater { powered: true, watts: Some(861.0) });
-    let heater = app.scene.objects[app.scene.heater.unwrap()];
-    let (center, _) = app.camera.perspective(TABLET).project(heater.pos.truncate());
-    app.pointer_moved(center + TABLET * 0.5 - Vec2::Y * 5.0, TABLET);
-    app.pointer_pressed();
-    app.pointer_cancelled();
-    assert!(app.commands.is_empty());
-    app.pointer_pressed();
-    app.pointer_released();
-    assert!(matches!(&app.commands[..], [Command::StopHeater]));
-    app.scene.heater_state = Some(Heater { powered: true, watts: Some(0.6) });
-    assert!(!app.over_heater_button());
-}
-
-#[test]
-fn purifier_slider() {
-    for fan in Purifier::ALL {
-        let mut app = full_plan();
-        let mut snapshot = Snapshot { connected: true, purifiers: [Some(0.2); 2], ..Snapshot::default() };
-        app.scene.sync_home(&snapshot);
-        let index = app.scene.purifiers[fan as usize].unwrap();
-        let (origin, _) = app.scene.control_marker(app.camera.perspective(TABLET), index);
-        let origin = origin + TABLET * 0.5;
-        let now = Instant::now();
-        let held = now + LIGHT_HOLD;
-        let hold = |app: &mut App| {
-            app.pointer_moved(origin, TABLET);
-            app.begin_press(now);
-            app.advance_light_press(held);
-            app.globals_at(TABLET, held).dimmer
-        };
-        let dimmer = hold(&mut app);
-        assert!(dimmer.active() && dimmer.fan() && (dimmer.radius - 16.0).abs() < 0.001);
-        app.pointer_moved(origin - Vec2::Y * (dimmer.track.y - dimmer.track.x) * 0.46, TABLET);
-        app.finish_press(held, true);
-        assert_eq!(light_request(&app).group, fan.entity());
-        assert_eq!(light_request(&app).action, LevelAction::Set(0.7));
-        assert!((app.scene.airflow()[1 + fan as usize] - 0.2).abs() < 0.001);
-
-        app.commands.clear();
-        let dimmer = hold(&mut app);
-        let left = origin - Vec2::X * dimmer.auto_left;
-        app.pointer_moved(left, TABLET);
-        assert!(!app.globals(TABLET).dimmer.auto);
-        app.pointer_moved(Vec2::new(left.x, dimmer.track.y), TABLET);
-        assert!(app.globals(TABLET).dimmer.auto);
-        app.finish_press(held, true);
-        assert_eq!(light_request(&app).action, LevelAction::Auto);
-
-        app.commands.clear();
-        snapshot.purifier_auto[fan as usize] = true;
-        app.scene.sync_home(&snapshot);
-        let dimmer = hold(&mut app);
-        assert!(dimmer.auto && dimmer.handle.x < dimmer.rail_x);
-        app.finish_press(held, true);
-        assert!(app.commands.is_empty());
+/// A room with two bulbs on one dimmable group and one that is not controlled.
+fn lit_room(level: impl Into<Option<f32>>) -> (App, [usize; 2]) {
+    let room = room().downlights("light.room", &[(0.0, 0.0), (0.5, 0.0)]).downlights(None, &[(-0.5, 0.0)]);
+    let mut app = app(&[room]);
+    if let Some(level) = level.into() {
+        sync_room(&mut app, level);
     }
+    point_at(&mut app, 0);
+    (app, [0, 1])
 }
 
-#[test]
-fn power_hover() {
-    let mut app = full_plan();
-    let (projected, scale) = app.camera.perspective(TABLET).project(app.scene.power_meter.unwrap().0);
-    app.scene.energy.watts = Some(389.0);
-    app.pointer_moved(projected + TABLET * 0.5 + Vec2::new(0.52, 0.34) * scale, TABLET);
-    app.advance_hover(0.06, TABLET);
-    let opening = app.globals(TABLET).power_hover;
-    assert!((0.0..1.0).contains(&opening));
-    let meter = app.scene.power_meter.unwrap().1;
-    assert!(app.scene.room_regions[meter].glow > 0.0);
-    let plot = app.power_graph(TABLET).unwrap().plot;
-    app.pointer_moved(plot.center(), TABLET);
-    app.advance_hover(0.02, TABLET);
-    assert!((app.globals(TABLET).power_probe - 0.5).abs() < 0.01);
-    app.pointer_moved(projected + TABLET * 0.5 + Vec2::Y * (0.35 * scale), TABLET);
-    app.advance_hover(0.06, TABLET);
-    assert!(app.globals(TABLET).power_hover > opening);
-    app.pointer_left();
-    app.advance_hover(0.1, TABLET);
-    app.advance_hover(0.1, TABLET);
-    assert!(app.globals(TABLET).power_hover <= f32::EPSILON);
-    assert!(app.scene.room_regions[meter].glow <= f32::EPSILON);
-}
-
-#[test]
-fn room_crossfade() {
-    let rooms = [
-        Room::new(Vec2::new(-2.0, 0.0), Vec2::splat(2.0), Material::Paint),
-        Room::new(Vec2::new(2.0, 0.0), Vec2::splat(2.0), Material::Paint),
-    ];
-    let mut app = App::from_scene(scene(&rooms, 0.0));
-    let camera = app.camera.perspective(PANEL);
-    app.pointer_moved(PANEL * 0.5 + camera.project(rooms[0].position).0, PANEL);
-    app.advance_hover(0.1, PANEL);
-    let old_glow = app.scene.room_regions[0].glow;
-    app.pointer_moved(PANEL * 0.5 + camera.project(rooms[1].position).0, PANEL);
-    app.advance_hover(0.05, PANEL);
-    assert!((0.0..old_glow).contains(&app.scene.room_regions[0].glow));
-    assert!(app.scene.room_regions[1].glow > 0.0);
-}
-
-#[test]
-fn graph_scrub() {
-    let mut app = full_plan();
-    let (offset, scale) = app.camera.perspective(PANEL).project(app.scene.power_meter.unwrap().0);
-    app.scene.energy.watts = Some(510.0);
-    let tap = |app: &mut App, point| {
-        app.pointer_moved(point, PANEL);
-        app.pointer_left();
-        app.pointer_pressed();
-        app.pointer_released();
-    };
-    tap(&mut app, PANEL * 0.5 + offset - Vec2::Y * (0.18 * scale));
-    for _ in 0..3 {
-        app.advance_hover(0.1, PANEL);
-    }
-    let plot = app.power_graph(PANEL).unwrap().plot;
-    tap(&mut app, plot.min + plot.size() * Vec2::new(0.75, 0.5));
-    app.advance_hover(0.1, PANEL);
-    assert!(!app.is_dragging());
-    assert!((app.globals(PANEL).power_probe - 0.75).abs() < 0.01);
-}
-
-fn point_at_bulb(app: &mut App) -> usize {
-    let index = app.scene.light_entity_list()[0].1 as usize;
-    let (center, _) = app.scene.control_marker(app.camera.perspective(LIGHT_VIEW), index);
-    app.pointer_moved(center + LIGHT_VIEW * 0.5, LIGHT_VIEW);
-    index
-}
-
-fn room_light(level: impl Into<Option<f32>>, dimmable: bool) -> Snapshot {
+fn light(level: impl Into<Option<f32>>, dimmable: bool) -> Snapshot {
     let level = level.into();
     let light = Light { name: None, level, awaiting_brightness: level.is_none(), kelvin: None, rgb: None, dimmable };
     Snapshot { connected: true, lights: [("light.room".into(), light)].into(), ..Snapshot::default() }
 }
 
 fn sync_room(app: &mut App, level: f32) {
-    app.scene.sync_home(&room_light(level, true));
+    app.scene.sync_home(&light(level, true));
     app.scene.advance_lights(1.0);
 }
 
-#[cfg(not(target_os = "android"))]
+fn point_at(app: &mut App, index: usize) -> Vec2 {
+    let (center, _) = app.scene.marker(app.view(), index);
+    app.pointer_moved(center, VIEW);
+    center
+}
+
+fn dimmer(app: &mut App, now: Instant) -> LightDimmer {
+    app.advance(now, 0.0);
+    app.overlays.dimmer
+}
+
+fn level_action(app: &App) -> (&str, LevelAction) {
+    let [Command::Level(LevelCommand { group, action })] = &app.commands[..] else { panic!("expected one command") };
+    (group, *action)
+}
+
+#[track_caller]
+fn assert_near(value: f32, expected: f32) {
+    assert!((value - expected).abs() < 0.001, "{value} is not {expected}");
+}
+
+#[test]
+fn heater_button() {
+    let mut app = app(&home::rooms());
+    app.scene.home.heater = Heater { powered: true, watts: Some(861.0) };
+    let heater = app.scene.locate(Kind::DeskHeater).unwrap();
+    let cap = point_at(&mut app, heater);
+    app.pointer_moved(cap - Vec2::Y * 5.0, VIEW);
+    let now = Instant::now();
+    for commit in [false, true] {
+        app.press(now);
+        app.release(now, commit);
+        assert_eq!(app.commands.len(), usize::from(commit));
+    }
+    assert!(matches!(app.commands[0], Command::StopHeater));
+    app.scene.home.heater.watts = Some(0.6);
+    assert!(!app.hovering_control());
+}
+
+#[test]
+fn purifier_slider() {
+    for fan in Purifier::ALL {
+        let mut app = app(&home::rooms());
+        app.scene.home.fans[fan as usize].level = Some(0.2);
+        let index = app.scene.purifier(fan).unwrap();
+        let now = Instant::now();
+        let held = now + LIGHT_HOLD;
+        let hold = |app: &mut App| {
+            app.commands.clear();
+            let origin = point_at(app, index);
+            app.press(now);
+            (origin, dimmer(app, held))
+        };
+        let (origin, slider) = hold(&mut app);
+        assert!(slider.active() && slider.fan());
+        assert_near(slider.radius, 16.0);
+        app.pointer_moved(origin - Vec2::Y * (slider.track.y - slider.track.x) * 0.46, VIEW);
+        app.release(held, true);
+        assert_eq!(level_action(&app), (fan.entity(), LevelAction::Set(0.7)));
+        assert_near(app.scene.airflow()[1 + fan as usize], 0.2);
+
+        let (origin, slider) = hold(&mut app);
+        let left = origin.x - slider.auto_left;
+        app.pointer_moved(vec2(left, origin.y), VIEW);
+        assert!(!dimmer(&mut app, held).auto);
+        app.pointer_moved(vec2(left, slider.track.y), VIEW);
+        assert!(dimmer(&mut app, held).auto);
+        app.release(held, true);
+        assert_eq!(level_action(&app).1, LevelAction::Auto);
+
+        app.scene.home.fans[fan as usize].auto = true;
+        let (_, slider) = hold(&mut app);
+        assert!(slider.auto && slider.handle.x < slider.rail_x);
+        app.release(held, true);
+        assert!(app.commands.is_empty());
+    }
+}
+
+/// Opens the meter graph by hovering or tapping the cupboard, then inspects a point on it.
+#[test]
+fn power_graph() {
+    for touch in [false, true] {
+        let mut app = app(&home::rooms());
+        app.scene.home.energy.watts = Some(389.0);
+        let now = Instant::now();
+        let room = app.scene.meter_room().unwrap().bounds;
+        let point = |app: &mut App, point| {
+            app.pointer_moved(point, VIEW);
+            if touch {
+                app.pointer_left();
+                app.press(now);
+                app.release(now, true);
+            }
+        };
+        let meter = app.view().project(room.center(), 0.0).0;
+        point(&mut app, meter);
+        app.advance(now, 0.06);
+        let opening = app.overlays.power.opacity();
+        assert!(opening > 0.0 && opening < 1.0);
+        app.advance(now, 0.1);
+        app.advance(now, 0.1);
+        let plot = power::graph(&app.scene, app.view(), app.overlays.power).unwrap().plot;
+        point(&mut app, plot.point(vec2(0.75, 0.5)));
+        app.advance(now, 0.1);
+        assert!(!app.is_dragging());
+        let time = power::graph(&app.scene, app.view(), app.overlays.power).unwrap().time_at(app.pointer);
+        assert_near(app.overlays.power.probe.unwrap(), time);
+        assert_near(app.overlays.power.opacity(), 1.0);
+        if !touch {
+            app.pointer_left();
+            for _ in 0..3 {
+                app.advance(now, 0.1);
+            }
+            assert_near(app.overlays.power.opacity(), 0.0);
+            assert!(app.overlays.room_glow.iter().sum::<f32>() < 1.0);
+        }
+    }
+}
+
+#[test]
+fn room_crossfade() {
+    let rooms = [-4.0, 4.0].map(|x| Room { position: Vec2::X * x, ..room() });
+    let mut app = app(&rooms);
+    let now = Instant::now();
+    let hover = |app: &mut App, room: usize, dt| {
+        app.pointer_moved(app.view().project(rooms[room].position, 0.0).0, VIEW);
+        app.advance(now, dt);
+        app.overlays.room_glow
+    };
+    let before = hover(&mut app, 0, 0.1);
+    let after = hover(&mut app, 1, 0.05);
+    assert!(after[0] > 0.0 && after[0] < before[0] && after[1] > 0.0);
+}
+
 #[test]
 fn light_cursor() {
-    let mut app = App::from_scene(bulbs(&[(0.0, 0.0)], 0.0));
-    point_at_bulb(&mut app);
+    let (mut app, _) = lit_room(None);
     assert!(!app.hovering_control());
     sync_room(&mut app, 0.0);
     assert!(app.hovering_control());
     app.pointer_left();
     assert!(!app.hovering_control());
-    point_at_bulb(&mut app);
+    point_at(&mut app, 0);
     app.scene.sync_home(&Snapshot::default());
     assert!(!app.hovering_control());
 }
 
 #[test]
 fn light_fade() {
-    let mut scene = bulbs(&[(0.0, 0.0)], 0.0);
-    let index = scene.light_entity_list()[0].1 as usize;
-    scene.sync_home(&room_light(1.0, true));
-    assert!(scene.objects[index].emission < 0.001);
+    let (mut app, _) = lit_room(0.0);
+    let scene = &mut app.scene;
+    scene.sync_home(&light(1.0, true));
+    assert_near(scene.objects[0].emission, 0.0);
     assert!(scene.advance_lights(0.025));
-    let rising = scene.objects[index].emission;
+    let rising = scene.objects[0].emission;
     assert!((0.4..0.6).contains(&rising));
-    scene.sync_home(&room_light(0.0, true));
+    scene.sync_home(&light(0.0, true));
     assert!(scene.advance_lights(0.025));
-    assert!((0.0..rising).contains(&scene.objects[index].emission));
+    assert!((0.0..rising).contains(&scene.objects[0].emission));
     assert!(!scene.advance_lights(1.0));
-    assert!(scene.objects[index].emission < 0.001);
-}
+    assert_near(scene.objects[0].emission, 0.0);
 
-#[test]
-fn missing_brightness() {
-    let mut scene = bulbs(&[(0.0, 0.0)], 0.0);
-    let index = scene.light_entity_list()[0].1 as usize;
-    scene.sync_home(&room_light(0.0, true));
-    scene.sync_home(&room_light(None, true));
+    // A light that reports its power before its brightness must not flash.
+    scene.sync_home(&light(None, true));
     scene.advance_lights(0.056);
-    assert!(scene.objects[index].emission < 0.001);
-
+    assert_near(scene.objects[0].emission, 0.0);
     let dimmed = 29.0 / 255.0;
-    scene.sync_home(&room_light(dimmed, true));
+    scene.sync_home(&light(dimmed, true));
     let mut previous = 0.0;
     for _ in 0..16 {
         scene.advance_lights(0.016);
-        let level = scene.objects[index].emission;
+        let level = scene.objects[0].emission;
         assert!((previous..=dimmed).contains(&level));
         previous = level;
     }
-    assert!((scene.objects[index].emission - dimmed).abs() < 0.001);
+    assert_near(previous, dimmed);
 }
 
 #[test]
 fn group_toggle() {
-    let room = light_room(&[(0.0, 0.0), (0.5, 0.0)]).downlights(None, &[(-0.5, 0.0)]);
-    let mut app = App::from_scene(scene(&[room], SUNLIT));
-    let first = point_at_bulb(&mut app);
-    let second = app.scene.light_entity_list()[1].1 as usize;
-    assert_eq!(app.scene.light_entity_list().len(), 2);
+    let (mut app, bulbs) = lit_room(None);
     assert_eq!(app.scene.light_sources().count(), 2);
-
     let now = Instant::now();
-    click(&mut app, now);
+    let click = |app: &mut App| {
+        app.press(now);
+        app.release(now + Duration::from_millis(60), true);
+    };
+    click(&mut app);
     assert!(app.commands.is_empty(), "controls are disabled before a snapshot");
     sync_room(&mut app, 0.5);
-    click(&mut app, now);
-    assert_eq!(app.commands.len(), 1);
-    assert_eq!(light_request(&app).group, "light.room");
-    assert_eq!(light_request(&app).action, LevelAction::Toggle);
-    assert!((app.scene.objects[first].emission - 0.5).abs() < 0.001);
-    assert!((app.scene.objects[second].emission - 0.5).abs() < 0.001);
-    assert!(app.scene.objects[second + 1].emission.abs() < 0.001);
-
+    click(&mut app);
+    assert_eq!(level_action(&app), ("light.room", LevelAction::Toggle));
+    for (index, expected) in bulbs.into_iter().zip([0.5, 0.5]).chain([(2, 0.0)]) {
+        assert_near(app.scene.objects[index].emission, expected);
+    }
     app.scene.sync_home(&Snapshot::default());
-    assert!(app.scene.objects[first].emission.abs() < 0.001);
-    click(&mut app, now);
+    assert_near(app.scene.objects[0].emission, 0.0);
+    click(&mut app);
     assert_eq!(app.commands.len(), 1, "controls are disabled after disconnect");
 }
 
 #[test]
 fn non_dimmable_lights_still_toggle_after_a_hold() {
-    let mut app = App::from_scene(bulbs(&[(0.0, 0.0)], 0.0));
-    app.scene.sync_home(&room_light(0.0, false));
-    point_at_bulb(&mut app);
+    let (mut app, _) = lit_room(None);
+    app.scene.sync_home(&light(0.0, false));
     let now = Instant::now();
     let released = now + LIGHT_HOLD * 2;
-
-    app.begin_press(now);
-    app.advance_light_press(released);
-    assert!(!app.globals_at(LIGHT_VIEW, released).dimmer.active());
-    app.finish_press(released, true);
-    assert_eq!(light_request(&app).action, LevelAction::Toggle);
+    app.press(now);
+    assert!(!dimmer(&mut app, released).active());
+    app.release(released, true);
+    assert_eq!(level_action(&app).1, LevelAction::Toggle);
 }
 
 #[test]
 fn dimmer_drag() {
-    let mut app = App::from_scene(bulbs(&[(0.0, 0.0), (0.5, 0.0)], SUNLIT));
-    sync_room(&mut app, 0.5);
-    let first = point_at_bulb(&mut app);
-    let second = app.scene.light_entity_list()[1].1 as usize;
+    let (mut app, bulbs) = lit_room(0.5);
     let origin = app.pointer;
     let camera = app.camera;
     let now = Instant::now() + Duration::from_secs(1);
-    app.begin_press(now);
-    app.pointer_moved(origin + Vec2::new(10.0, 1.0), LIGHT_VIEW);
-    assert!(!app.globals(LIGHT_VIEW).dimmer.active());
-    app.pointer_moved(origin - Vec2::Y * 40.0, LIGHT_VIEW);
-    let dimmer = app.globals(LIGHT_VIEW).dimmer;
-    assert!(dimmer.active() && app.camera == camera);
-    let level = 0.5 + 40.0 / (dimmer.track.y - dimmer.track.x);
-    assert!((app.scene.objects[first].emission - 0.5).abs() < 0.001);
-    assert!((app.scene.objects[second].emission - 0.5).abs() < 0.001);
-    app.finish_press(now + Duration::from_millis(60), true);
-    assert!(matches!(light_request(&app).action, LevelAction::Set(value) if (value - level).abs() < 0.001));
-    sync_room(&mut app, level);
-    assert!((app.scene.objects[first].emission - level).abs() < 0.001);
+    app.press(now);
+    app.pointer_moved(origin + Vec2::new(10.0, 1.0), VIEW);
+    assert!(!dimmer(&mut app, now).active());
+    app.pointer_moved(origin - Vec2::Y * 40.0, VIEW);
+    let slider = dimmer(&mut app, now);
+    assert!(slider.active() && app.camera == camera);
+    for index in bulbs {
+        assert_near(app.scene.objects[index].emission, 0.5);
+    }
+    app.release(now + Duration::from_millis(60), true);
+    let level = 0.5 + 40.0 / (slider.track.y - slider.track.x);
+    assert!(matches!(level_action(&app).1, LevelAction::Set(value) if (value - level).abs() < 0.001));
 }
 
 #[test]
 fn dimmer_anchor() {
-    let mut app = App::from_scene(bulbs(&[(0.0, 0.0)], SUNLIT));
-    sync_room(&mut app, 0.5);
-    let index = point_at_bulb(&mut app);
+    let (mut app, _) = lit_room(0.5);
     let origin = app.pointer;
     let now = Instant::now();
-    app.begin_press(now);
-    assert!(!app.globals(LIGHT_VIEW).dimmer.active());
-    app.advance_light_press(now + LIGHT_HOLD);
-    let dimmer = app.globals(LIGHT_VIEW).dimmer;
-    assert!(dimmer.active() && dimmer.handle.distance(origin) < 0.001);
-    let travel = (dimmer.track.y - dimmer.track.x) * 0.25;
-    app.pointer_moved(origin - Vec2::Y * travel, LIGHT_VIEW);
-    assert!((app.scene.objects[index].emission - 0.5).abs() < 0.001);
-    assert!(app.globals(LIGHT_VIEW).dimmer.handle.distance(origin - Vec2::Y * travel) < 0.001);
+    app.press(now);
+    assert!(!dimmer(&mut app, now).active());
+    let slider = dimmer(&mut app, now + LIGHT_HOLD);
+    assert!(slider.active() && slider.handle.distance(origin) < 0.001);
+    let dragged = origin - Vec2::Y * (slider.track.y - slider.track.x) * 0.25;
+    app.pointer_moved(dragged, VIEW);
+    assert!(dimmer(&mut app, now + LIGHT_HOLD).handle.distance(dragged) < 0.001);
     let released = now + LIGHT_HOLD + Duration::from_secs_f32(DIMMER_OPEN);
-    app.finish_press(released, true);
-    let exiting = app.globals_at(LIGHT_VIEW, released + Duration::from_secs_f32(DIMMER_CLOSE * 0.5)).dimmer;
-    assert!(exiting.active() && (exiting.closing - 0.5).abs() < 0.001);
-    assert!(exiting.handle.distance(origin - Vec2::Y * travel) < 0.001);
-    assert!(!app.globals_at(LIGHT_VIEW, released + Duration::from_secs_f32(DIMMER_CLOSE + 0.01)).dimmer.active());
-    assert!((app.scene.objects[index].emission - 0.5).abs() < 0.001);
+    app.release(released, true);
+    let exiting = dimmer(&mut app, released + Duration::from_secs_f32(DIMMER_CLOSE * 0.5));
+    assert!(exiting.active() && exiting.handle.distance(dragged) < 0.001);
+    assert_near(exiting.closing, 0.5);
+    assert!(!dimmer(&mut app, released + Duration::from_secs_f32(DIMMER_CLOSE + 0.01)).active());
+    assert_near(app.scene.objects[0].emission, 0.5);
+    assert!(matches!(level_action(&app).1, LevelAction::Set(value) if (value - 0.75).abs() < 0.001));
 
-    assert!(matches!(light_request(&app).action, LevelAction::Set(value) if (value - 0.75).abs() < 0.001));
-    sync_room(&mut app, 0.32);
-    app.begin_press(now);
-    app.advance_light_press(now + LIGHT_HOLD);
-    app.pointer_moved(origin + Vec2::Y * 300.0, LIGHT_VIEW);
+    point_at(&mut app, 0);
+    app.press(now);
+    dimmer(&mut app, now + LIGHT_HOLD);
+    app.pointer_moved(origin + Vec2::Y * 300.0, VIEW);
     sync_room(&mut app, 0.42);
-    app.finish_press(now + LIGHT_HOLD, false);
-    assert_eq!(app.commands.len(), 1);
-    assert!((app.scene.objects[index].emission - 0.42).abs() < 0.001);
+    app.release(now + LIGHT_HOLD, false);
+    assert_eq!(app.commands.len(), 1, "a cancelled drag sends nothing");
+    assert_near(app.scene.objects[0].emission, 0.42);
 }
 
 #[test]
 fn door_hover() {
-    let room = Room::new(Vec2::ZERO, Vec2::splat(4.0), Material::Floorboards).door(Vec2::new(2.0, 0.0), 90.0);
-    let mut app = App::from_scene(scene(&[room], SUNLIT));
-    let index = app.scene.movers()[0].index();
-    let closed = app.scene.objects[index];
-    let hinge = |door: Object| door.pos.truncate() - Vec2::new(door.rotation.y, door.rotation.x) * door.size.x * 0.5;
-    app.camera.target = closed.pos.truncate();
-    app.pointer_moved(DESKTOP * 0.5, DESKTOP);
-    app.advance_motion(0.10);
+    let mut app = app(&[room().door(Vec2::new(2.0, 0.0), 90.0, 0.8)]);
+    let closed = app.scene.objects[0];
+    let hinge = |door: Object| door.pos.truncate() - door.axis * door.size.x * 0.5;
+    let now = Instant::now();
+    point_at(&mut app, 0);
+    app.advance(now, 0.10);
     assert_eq!(app.scene.geometry_revision, 1);
     for _ in 0..3 {
-        app.advance_motion(0.10);
+        app.advance(now, 0.10);
     }
-    let open = app.scene.objects[index];
+    let open = app.scene.objects[0];
     assert!(open.pos.distance(closed.pos) > 0.10);
     assert!(hinge(open).distance(hinge(closed)) < 0.0001);
     assert_eq!(app.scene.geometry_revision, 3);
     app.pointer_left();
     for _ in 0..3 {
-        app.advance_motion(0.10);
+        app.advance(now, 0.10);
     }
-    assert!(app.scene.objects[index].pos.distance(closed.pos) < 0.0001);
-    assert_eq!(app.scene.geometry_revision, 6);
-    assert_eq!(app.scene.lighting_revision, 0);
+    assert!(app.scene.objects[0].pos.distance(closed.pos) < 0.0001);
+    assert_eq!((app.scene.geometry_revision, app.scene.lighting_revision), (6, 0));
 }
 
 #[test]
 fn drag_anchor() {
-    let mut app = App::from_scene(scene(&[], SUNLIT));
-    let origin = Vec2::new(800.0, 450.0);
-    let initial = app.camera;
-    app.pointer_moved(origin, DESKTOP);
-    app.pointer_pressed();
+    let mut app = app(&[room()]);
+    let origin = VIEW * 0.5;
+    let mut expected = app.camera;
+    app.pointer_moved(origin, VIEW);
+    app.press(Instant::now());
     for step in 0..1000 {
-        app.pointer_moved(origin + Vec2::new(step as f32 * 0.13, 17.0), DESKTOP);
+        app.pointer_moved(origin + Vec2::new(step as f32 * 0.13, 17.0), VIEW);
     }
     let endpoint = origin + Vec2::new(129.87, 17.0);
-    let mut expected = initial;
-    expected.pan(origin, endpoint, DESKTOP);
+    expected.pan(origin, endpoint, VIEW);
     assert!(app.camera.target.distance(expected.target) < 0.00001);
     let held = app.camera;
-    for _ in 0..100 {
-        app.pointer_moved(endpoint, DESKTOP);
-    }
+    app.pointer_moved(app.pointer, VIEW);
     assert!(app.camera == held);
     app.scrolled(-1.0);
     let zoomed = app.camera;
-    app.pointer_moved(endpoint, DESKTOP);
+    assert!(zoomed != held);
+    app.pointer_moved(app.pointer, VIEW);
     assert!(app.camera == zoomed);
-    app.pointer_released();
-    app.pointer_moved(origin, DESKTOP);
+    app.release(Instant::now(), true);
+    app.pointer_moved(origin, VIEW);
     assert!(app.camera == zoomed);
 }

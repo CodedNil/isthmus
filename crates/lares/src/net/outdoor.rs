@@ -1,6 +1,6 @@
 //! Current weather and forecast for the coordinates used by the sun model.
 use crate::render::{
-    SunSettings,
+    light::sun::{LATITUDE, LONGITUDE},
     weather::{WeatherCondition, condition},
 };
 use jiff::civil::Date;
@@ -100,15 +100,14 @@ impl From<Response> for Forecast {
     }
 }
 
-pub fn subscribe(location: SunSettings) -> watch::Receiver<Option<Arc<Forecast>>> {
+pub fn subscribe() -> watch::Receiver<Option<Arc<Forecast>>> {
     let (latest, updates) = watch::channel(None);
     tokio::spawn(async move {
         let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(12)).build() else { return };
         let url = format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&timezone=auto&forecast_days=7\
-             &current=weather_code&hourly=weather_code,temperature_2m,is_day\
-             &daily=weather_code,temperature_2m_max,temperature_2m_min",
-            location.latitude, location.longitude
+            "https://api.open-meteo.com/v1/forecast?latitude={LATITUDE}&longitude={LONGITUDE}&timezone=auto\
+             &forecast_days=7&current=weather_code&hourly=weather_code,temperature_2m,is_day\
+             &daily=weather_code,temperature_2m_max,temperature_2m_min"
         );
         loop {
             let forecast = async { client.get(&url).send().await?.error_for_status()?.json::<Response>().await };

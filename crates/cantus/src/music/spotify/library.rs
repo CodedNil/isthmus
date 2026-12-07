@@ -2,10 +2,7 @@ use super::{
     MusicResult, Session, SpotifyWorker,
     client::PlaylistResult,
     image_url, parse_id,
-    proto::{
-        list_read::Attributes,
-        playlist_edit::{Add, Delta, Item, ListChanges, Operation, OperationKind, Remove},
-    },
+    proto::{Add, Attributes, Delta, Item, ListChanges, Operation, OperationKind, Remove},
 };
 use crate::{
     app::send_update,

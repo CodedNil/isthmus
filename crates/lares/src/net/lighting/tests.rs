@@ -22,7 +22,7 @@ fn map_rooms_and_lounge_halves() {
         ([f32::NAN, 0.0], None),
     ];
     for (point, expected) in cases {
-        assert_eq!(Zone::locate(point), expected, "wrong map zone at {point:?}");
+        assert_eq!(Zone::locate(point.into()), expected, "wrong map zone at {point:?}");
     }
 }
 
@@ -31,7 +31,7 @@ fn position_and_health_are_independent() {
     use Reading::{Empty, Occupied, Unknown};
     let origin = RoomId::plan_origin();
     let now = Instant::now();
-    let track = |id, x, y| Track { id, position: [x - origin[0], origin[1] - y], height: None };
+    let track = |id, x, y| Track { id, position: vec2(x - origin.x, origin.y - y), height: None };
     let frame = Frame {
         tracks: vec![track(1, -4.2, 1.5), track(2, -2.5, -0.8)],
         seen: vec![now, now],
@@ -49,7 +49,7 @@ fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
     for at in [start, arrived] {
         assert_eq!(visit.desired(Reading::Occupied(start), at, action), None, "entry needs another sample");
     }
-    let on = visit.desired(Reading::Occupied(arrived), arrived, action);
+    let on = visit.desired(Reading::Occupied(arrived), arrived, action).unwrap();
     assert_eq!(visit.drive(on, Some(false), arrived), action());
     assert_eq!(visit.drive(on, Some(true), arrived + RETRY), None);
 
@@ -60,17 +60,17 @@ fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
         assert_eq!(visit.desired(reading, at, action), None, "vacancy evidence must be continuous");
     }
     let due = away + DEPARTURE * 3;
-    let off = visit.desired(Reading::Empty, due, action);
+    let off = visit.desired(Reading::Empty, due, action).unwrap();
     for (actual, delay, expected) in [
-        (Some(true), Duration::ZERO, off),
+        (Some(true), Duration::ZERO, Some(off)),
         (None, RETRY.saturating_sub(Duration::from_millis(1)), None),
-        (None, RETRY, off),
+        (None, RETRY, Some(off)),
         (Some(true), RETRY * 2, None),
         (Some(false), RETRY * 2, None),
     ] {
         assert_eq!(visit.drive(off, actual, due + delay), expected, "off retry at {delay:?}");
     }
-    assert_eq!(off, Some(Action::Off));
+    assert_eq!(off, Action::Off);
     assert!(!visit.managed);
 }
 

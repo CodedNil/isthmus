@@ -11,11 +11,9 @@ client = [
     "dep:isthmus",
     "dep:isthmus_2d",
     "dep:isthmus_build",
-    "dep:bitflags",
     "dep:reqwest",
     "dep:jiff",
-    "dep:tokio-rustls",
-    "dep:webpki-roots",
+    "tokio-tungstenite/rustls-tls-webpki-roots",
     "dep:calloop",
     "dep:calloop-wayland-source",
     "dep:wayland-client",
@@ -34,20 +32,15 @@ crate-type = ["rlib", "cdylib"]
 isthmus = { workspace = true, optional = true }
 isthmus_2d = { workspace = true, optional = true }
 
-bitflags = { version = "2.13.2", optional = true }
+glam = { version = "0.34.3", features = ["serde"] }
 
-tokio = { workspace = true, features = ["io-util"] }
+tokio.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = [
     "json",
     "rustls",
 ], optional = true }
-tokio-rustls = { version = "0.26.6", default-features = false, features = [
-    "aws_lc_rs",
-    "tls12",
-], optional = true }
-webpki-roots = { version = "1.0.12", optional = true }
 
 serde.workspace = true
 serde_json.workspace = true

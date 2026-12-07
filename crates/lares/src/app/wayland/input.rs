@@ -2,6 +2,7 @@
 use super::Wayland;
 use crate::app::App;
 use isthmus::glam::{Vec2, vec2};
+use std::time::Instant;
 use wayland_client::{
     Proxy as _, WEnum, delegate_noop,
     protocol::{
@@ -17,18 +18,12 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 
 #[derive(Default)]
 pub(super) struct Input {
-    cursors: Option<WpCursorShapeManagerV1>,
-    cursor: Option<WpCursorShapeDeviceV1>,
-    pointer: Option<WlPointer>,
-    touch: Option<WlTouch>,
-    touch_id: Option<i32>,
-    pointer_focus: Option<(u32, Option<Shape>)>,
-}
-
-impl Input {
-    pub(super) fn new(cursors: Option<WpCursorShapeManagerV1>) -> Self {
-        Self { cursors, ..Self::default() }
-    }
+    pub(super) cursors: Option<WpCursorShapeManagerV1>,
+    pub(super) cursor: Option<WpCursorShapeDeviceV1>,
+    pub(super) pointer: Option<WlPointer>,
+    pub(super) touch: Option<WlTouch>,
+    pub(super) touch_id: Option<i32>,
+    pub(super) pointer_focus: Option<(u32, Option<Shape>)>,
 }
 
 impl Wayland {
@@ -58,8 +53,9 @@ impl Wayland {
     }
 
     fn press_pointer(&mut self, pressed: bool) {
+        self.with_input(|app| if pressed { app.press(Instant::now()) } else { app.release(Instant::now(), true) });
         if let Some(runtime) = &mut self.runtime {
-            runtime.input(!pressed, |app| if pressed { app.pointer_pressed() } else { app.pointer_released() });
+            runtime.send_commands();
         }
         self.update_cursor();
     }
@@ -75,14 +71,15 @@ impl Wayland {
         self.input.touch_id = None;
         self.with_input(|app| {
             app.pointer_left();
-            app.pointer_cancelled();
+            app.release(Instant::now(), false);
         });
         self.update_cursor();
     }
 
     fn with_input(&mut self, action: impl FnOnce(&mut App)) {
         if let Some(runtime) = &mut self.runtime {
-            runtime.input(false, action);
+            action(&mut runtime.app);
+            runtime.redraw();
         }
     }
 }

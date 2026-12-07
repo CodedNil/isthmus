@@ -3,8 +3,9 @@
 use super::{Action, Color, Environment, Visit, Zone, readings};
 use crate::{
     floor_plan::RoomId,
-    net::{Light, Snapshot, radar::Frame, service_command},
+    net::{Light, Snapshot, radar::Frame, server::service_command},
 };
+use glam::Vec2;
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, time::Duration};
@@ -66,7 +67,7 @@ impl Group {
 }
 
 pub(in crate::net) struct Lighting {
-    floor_origin: [f32; 2],
+    floor_origin: Vec2,
     timezone: TimeZone,
     groups: [Group; 5],
     conditions: Conditions,
@@ -157,7 +158,7 @@ impl Lighting {
                 let retry = group.visit.attempt.is_some_and(|try_| try_.due(action, now));
                 let failed = if retry { repair_members(zone, &group.target, state, action) } else { Vec::new() };
                 let actual = if failed.is_empty() { current.map(|light| light.on) } else { Some(false) };
-                group.visit.drive(Some(action), actual, now)?;
+                group.visit.drive(action, actual, now)?;
                 let request = command(id, &group.target, &failed, action);
                 self.echoes.expect(zone, action.powered(), &request, now);
                 id += 1;
@@ -469,9 +470,9 @@ mod tests {
         let group = Zone::Kitchen.devices().target;
         state.lights.insert(group.into(), off.clone());
         lighting.reconnect(Conditions::default(), &state, start);
-        let [ox, oy] = lighting.floor_origin;
+        let origin = lighting.floor_origin;
         let mut frame = Frame {
-            tracks: vec![Track { id: 1, position: [-4.2 - ox, oy - 1.5], height: None }],
+            tracks: vec![Track { id: 1, position: Vec2::new(-4.2 - origin.x, origin.y - 1.5), height: None }],
             seen: vec![start],
             coverage: [Coverage::Tracking(start), Coverage::Empty(start + Duration::from_secs(10)), Coverage::Unknown],
         };

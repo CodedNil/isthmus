@@ -1,5 +1,5 @@
 //! Native xdg-shell window and compositor-paced presentation.
-use super::runtime::{Runtime, background};
+use super::runtime::Runtime;
 use calloop::{EventLoop, channel};
 use input::Input;
 use isthmus::WaylandWindow;
@@ -65,13 +65,8 @@ macro_rules! dispatch {
 
 mod input;
 
-pub fn run() -> Result<(), Box<dyn Error>> {
-    let background = background()?;
-    run_with_background(background.handle())
-}
-
 /// Runs the client on the calling thread using a background Tokio executor for network I/O.
-pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
+pub fn run(background: &Handle) -> Result<(), Box<dyn Error>> {
     let _entered = background.enter();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init::<Wayland>(&connection)?;
@@ -109,7 +104,7 @@ pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
         shell: Shell { surface, toplevel, scaling, decoration },
         runtime: None,
         light_ready,
-        input: Input::new(globals.bind(&queue, 1..=1, ()).ok()),
+        input: Input { cursors: globals.bind(&queue, 1..=1, ()).ok(), ..Input::default() },
         logical: [1280, 800],
         pending: Configure::default(),
         integer_scale: 1,

@@ -1,10 +1,10 @@
 //! The local Shelly live tracking stream.
 use super::{
-    tracks::{RadarTrack, Sensor, Track, fuse_timed},
-    websocket::{Message, Socket},
+    tracks::{RadarTrack, Track, fuse},
+    websocket::Socket,
 };
 use serde::Deserialize as _;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{env, time::Duration};
 use tokio::{
     sync::watch,
@@ -15,7 +15,6 @@ pub(super) const STALE: Duration = Duration::from_secs(5);
 // The Shelly lease is 60 s; renew at 40 s and stop trusting it before it can lapse.
 const RENEW: Duration = Duration::from_secs(40);
 const LEASE_WATCHDOG: Duration = Duration::from_secs(50);
-const LIVE_TRACK: &str = r#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
 
 /// Clear data on disconnect, never report a departed person from a lost radar.
 #[derive(Default)]
@@ -93,17 +92,18 @@ async fn run(authority: String, index: usize, latest: Samples) {
 }
 
 async fn stream(authority: &str, index: usize, latest: &Samples) -> Option<()> {
-    let mut socket = timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await.ok()?.ok()?;
+    let url = format!("ws://{authority}/rpc");
+    let mut socket = timeout(Duration::from_secs(4), Socket::connect(&url, None)).await.ok()?.ok()?;
     let mut renew = interval(RENEW);
     let mut watchdog = interval(Duration::from_secs(1));
     let mut last_evidence = Instant::now();
     let mut requested_at = last_evidence;
     let mut leased_until = None;
     loop {
-        let message = tokio::select! {
+        let text = tokio::select! {
             _ = renew.tick() => {
                 requested_at = Instant::now();
-                socket.text(LIVE_TRACK).await.ok()?;
+                socket.json(&json!({"id": 1, "src": "lares", "method": "Presence.LiveTrack"})).await.ok()?;
                 continue;
             }
             _ = watchdog.tick() => {
@@ -120,20 +120,10 @@ async fn stream(authority: &str, index: usize, latest: &Samples) -> Option<()> {
                 });
                 continue;
             }
-            message = socket.message() => message.ok()?,
+            text = socket.next() => text.ok()??,
         };
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Ping => {
-                socket.flush().await.ok()?;
-                continue;
-            }
-            Message::Pong => continue,
-            Message::Close => return None,
-        };
-        let packet = packet(&text);
         let seen = Instant::now();
-        match packet {
+        match packet(&text) {
             Packet::Lease => {
                 let until = requested_at + LEASE_WATCHDOG;
                 if until <= seen {
@@ -206,8 +196,15 @@ fn parse_tracks(events: &Value) -> Option<Sample> {
 
 pub(super) fn subscribe() -> watch::Receiver<Frame> {
     let (samples, mut changes) = watch::channel(Default::default());
-    for (index, sensor) in Sensor::ALL.into_iter().enumerate() {
-        let (key, default) = sensor.endpoint();
+    // In `Sensor` order.
+    for (index, (key, default)) in [
+        ("LARES_RADAR_KITCHEN_ADDR", "192.168.0.133:80"),
+        ("LARES_RADAR_LOUNGE_ADDR", "192.168.0.145:80"),
+        ("LARES_RADAR_BEDROOM_ADDR", "192.168.0.234:80"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let authority = env::var(key).ok().filter(|address| !address.is_empty()).unwrap_or_else(|| default.into());
         tokio::spawn(run(authority, index, samples.clone()));
     }
@@ -222,7 +219,7 @@ pub(super) fn subscribe() -> watch::Receiver<Frame> {
             // Coalesce near-simultaneous radar frames into one animation update.
             sleep(Duration::from_millis(50)).await;
             let samples = changes.borrow_and_update();
-            let (tracks, seen) = fuse_timed(samples.each_ref().map(|sample| (sample.tracks.as_slice(), sample.seen)))
+            let (tracks, seen) = fuse(samples.each_ref().map(|sample| (sample.tracks.as_slice(), sample.seen)))
                 .into_iter()
                 .filter_map(|(track, seen)| Some((track, seen?)))
                 .unzip();
@@ -235,6 +232,8 @@ pub(super) fn subscribe() -> watch::Receiver<Frame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::Vec2;
+
     fn sample(message: &str) -> Option<Sample> {
         if let Packet::Sample(sample) = packet(message) { Some(sample) } else { None }
     }
@@ -281,8 +280,7 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, 3);
         assert_eq!(tracks[0].y, 5.04);
-        let [min, max] = tracks[0].height_bounds().unwrap();
-        assert!((min - 0.70).abs() < 0.001 && (max - 0.82).abs() < 0.001);
+        assert!(tracks[0].height_bounds().unwrap().abs_diff_eq(Vec2::new(0.70, 0.82), 0.001));
         assert!(
             sample(
                 r#"{"method":"NotifyEvent","params":{"events":[{"component":"presence","event":"track","object":[]}]}}"#

@@ -1,7 +1,9 @@
-//! Live radar tracks mapped into room coordinates.
+//! Live radar tracks, animated between samples.
 use crate::net::tracks::Track;
 use isthmus::glam::{Vec2, vec2};
 use std::time::Instant;
+
+const MAX_PEOPLE: usize = 20;
 
 #[derive(Clone, Copy)]
 pub struct Ghost {
@@ -12,7 +14,8 @@ pub struct Ghost {
     pub profile: Vec2,
 }
 
-fn posture_profile(height: Vec2) -> Vec2 {
+fn posture_profile(height: Option<Vec2>) -> Vec2 {
+    let Some(height) = height else { return Vec2::ONE };
     let span = height.y - height.x;
     if height.y <= 0.62 && span <= 0.48 {
         vec2(1.85, 0.60)
@@ -46,56 +49,41 @@ pub struct Presence {
 }
 
 impl Presence {
-    pub(crate) fn ingest(&mut self, tracks: &[Track]) {
+    pub fn ingest(&mut self, tracks: &[Track]) {
         let now = Instant::now();
         if let Some(last) = self.received.replace(now) {
             let gap = now.duration_since(last).as_secs_f32().clamp(0.2, 2.0);
             self.interval = if self.interval > 0.0 { self.interval.mul_add(0.7, gap * 0.3) } else { gap };
         }
         self.detections.iter_mut().for_each(|detection| detection.visible = false);
-        let tracks = tracks.iter().take(20).filter_map(|track| {
-            let point = Vec2::from_array(track.position);
-            (point.is_finite() && point.abs().max_element() <= 25.0).then_some((
-                track,
-                point,
-                track.height.map(Vec2::from_array),
-            ))
-        });
-        for (track, point, height) in tracks {
-            if let Some(detection) = self.detections.iter_mut().find(|d| d.id == track.id) {
+        for &Track { id, position, height } in tracks.iter().take(MAX_PEOPLE) {
+            if let Some(detection) = self.detections.iter_mut().find(|detection| detection.id == id) {
                 // A new glide starts from wherever the last one got to, so motion never jumps.
-                if detection.ghost.position.distance_squared(point) > 4.0 {
-                    detection.ghost.position = point;
+                if detection.ghost.position.distance_squared(position) > 4.0 {
+                    detection.ghost.position = position;
                 }
                 detection.from = detection.ghost.position;
-                detection.target = point;
+                detection.target = position;
                 detection.progress = 0.0;
                 detection.visible = true;
-                if let Some(height) = height {
-                    detection.ghost.height_bounds.get_or_insert(height);
-                    detection.target_height = Some(height);
-                }
-            } else {
-                if self.detections.len() >= 20 {
-                    let opacity = |index: usize| self.detections[index].ghost.opacity;
-                    let oldest = (0..self.detections.len()).min_by(|&a, &b| opacity(a).total_cmp(&opacity(b))).unwrap();
-                    self.detections.remove(oldest);
-                }
-                self.detections.push(Detection {
-                    id: track.id,
-                    ghost: Ghost {
-                        position: point,
-                        opacity: 0.0,
-                        height_bounds: height,
-                        profile: height.map_or(Vec2::ONE, posture_profile),
-                    },
-                    from: point,
-                    target: point,
-                    progress: 1.0,
-                    visible: true,
-                    target_height: height,
-                });
+                detection.target_height = height.or(detection.target_height);
+                detection.ghost.height_bounds = detection.ghost.height_bounds.or(height);
+                continue;
             }
+            if self.detections.len() >= MAX_PEOPLE {
+                let faintest = self.detections.iter().enumerate();
+                let faintest = faintest.min_by(|(_, a), (_, b)| a.ghost.opacity.total_cmp(&b.ghost.opacity)).unwrap().0;
+                self.detections.remove(faintest);
+            }
+            self.detections.push(Detection {
+                id,
+                ghost: Ghost { position, opacity: 0.0, height_bounds: height, profile: posture_profile(height) },
+                from: position,
+                target: position,
+                progress: 1.0,
+                visible: true,
+                target_height: height,
+            });
         }
     }
 
@@ -108,20 +96,16 @@ impl Presence {
     pub fn advance(&mut self) -> bool {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
-        self.ghosts.clear();
         let approach = |current: &mut Vec2, target: Vec2, blend: f32| {
             let changed = *current != target;
-            if current.distance_squared(target) < 0.0001 {
-                *current = target;
-            } else {
-                *current = current.lerp(target, blend);
-            }
+            *current = if current.distance_squared(target) < 0.0001 { target } else { current.lerp(target, blend) };
             changed
         };
         let blend = 1.0 - (-dt / 0.18).exp();
         let posture_blend = 1.0 - (-dt / 0.38).exp();
         let stale = self.received.is_none_or(|last| last.elapsed().as_secs_f32() > 5.0);
         let mut moving = false;
+        self.ghosts.clear();
         self.detections.retain_mut(|detection| {
             let ghost = &mut detection.ghost;
             detection.visible &= !stale;
@@ -137,8 +121,7 @@ impl Presence {
                 if let Some((current, target)) = ghost.height_bounds.as_mut().zip(detection.target_height) {
                     moving |= approach(current, target, blend);
                 }
-                moving |=
-                    approach(&mut ghost.profile, ghost.height_bounds.map_or(Vec2::ONE, posture_profile), posture_blend);
+                moving |= approach(&mut ghost.profile, posture_profile(ghost.height_bounds), posture_blend);
                 self.ghosts.push(*ghost);
             }
             detection.visible || visible
@@ -149,66 +132,38 @@ impl Presence {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::{
-        home,
-        net::tracks::{self, RadarTrack},
-        presence::*,
-        render::{Scene, SunSettings, geometry::layout},
+        floor_plan::RoomId,
+        home::{self, Kind},
+        net::tracks::room_position,
+        render::scene::Scene,
     };
     use core::time::Duration;
-    use isthmus::glam::vec2;
 
-    fn room_position(x: f32, y: f32) -> Vec2 {
-        Vec2::from_array(tracks::room_position(x, y))
+    fn track(x: f32, y: f32, height: Option<Vec2>) -> [Track; 1] {
+        [Track { id: 1, position: room_position(vec2(x, y)), height }]
     }
 
     #[test]
     fn posture_profiles() {
-        let standing = posture_profile(vec2(0.8, 1.75));
-        let sitting = posture_profile(vec2(0.49, 0.75));
-        let lying = posture_profile(vec2(0.12, 0.46));
+        let [standing, sitting, lying, crouching, reaching] =
+            [(0.8, 1.75), (0.49, 0.75), (0.12, 0.46), (0.03, 0.59), (0.03, 1.31)]
+                .map(|(low, high)| posture_profile(Some(vec2(low, high))));
         assert!(standing.x < sitting.x && sitting.x < lying.x);
         assert!(standing.y > sitting.y && sitting.y > lying.y);
-        assert_eq!(posture_profile(vec2(0.03, 0.59)), Vec2::ONE);
-        assert_eq!(posture_profile(vec2(0.03, 1.31)), Vec2::ONE);
-    }
-
-    #[test]
-    fn radar_fusion() {
-        let first =
-            [RadarTrack { id: 1, x: -1.62, y: 1.07, minz: Some(0.7), maxz: Some(1.5), ..RadarTrack::default() }];
-        let lounge =
-            [RadarTrack { id: 1, x: -0.10, y: 5.97, minz: Some(0.8), maxz: Some(1.7), ..RadarTrack::default() }];
-        let merged = tracks::fuse([&first, &lounge, &[]]);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].id, 1);
-        assert!((Vec2::from_array(merged[0].position) - room_position(-1.62, 1.07)).length() < 0.001);
-        let [min, max] = merged[0].height.unwrap();
-        assert!((min - 0.7).abs() < 0.001 && (max - 1.7).abs() < 0.001);
-        assert_eq!(tracks::fuse([&first, &[], &[]]).len(), 1);
-        assert_eq!(tracks::fuse([&[], &lounge, &[]]).len(), 1);
-    }
-
-    #[test]
-    fn bedroom_tracks() {
-        let track = [RadarTrack { id: 1, y: 1.0, ..RadarTrack::default() }];
-        let merged = tracks::fuse([&track, &[], &track]);
-        assert_eq!(merged.len(), 2);
-        assert_ne!(merged[0].id, merged[1].id);
-        let [x, y] = merged[1].position;
-        assert!((4.6..4.8).contains(&x) && (0.1..0.2).contains(&y));
+        assert_eq!([crouching, reaching], [Vec2::ONE; 2]);
     }
 
     #[test]
     fn ghost_glide() {
-        let track = |x: f32| [Track { id: 1, position: tracks::room_position(x, 4.0), height: None }];
         let ago = |seconds: f32| Instant::now().checked_sub(Duration::from_secs_f32(seconds)).unwrap();
         let mut presence = Presence::default();
-        presence.ingest(&track(0.0));
+        presence.ingest(&track(0.0, 4.0, None));
         let start = presence.detections[0].ghost.position;
         presence.received = Some(ago(1.0));
-        presence.ingest(&track(0.3));
-        let end = room_position(0.3, 4.0);
+        presence.ingest(&track(0.3, 4.0, None));
+        let end = room_position(vec2(0.3, 4.0));
         // Frames are 0.1 s apart, the longest step `advance` accepts.
         for frame in 1..=10 {
             presence.tick = Some(ago(0.1));
@@ -224,11 +179,10 @@ mod tests {
     #[test]
     fn ghost_height() {
         let mut presence = Presence::default();
-        let track = |maxz| [Track { id: 1, position: tracks::room_position(0.5, 4.0), height: Some([0.5, maxz]) }];
-        presence.ingest(&track(0.75));
+        presence.ingest(&track(0.5, 4.0, Some(vec2(0.5, 0.75))));
         presence.advance();
         assert!((presence.ghosts[0].height_bounds.unwrap().y - 0.75).abs() < 0.001);
-        presence.ingest(&track(1.75));
+        presence.ingest(&track(0.5, 4.0, Some(vec2(0.5, 1.75))));
         presence.tick = Instant::now().checked_sub(Duration::from_millis(70));
         assert!(presence.advance());
         let height = presence.ghosts[0].height_bounds.unwrap().y;
@@ -237,16 +191,11 @@ mod tests {
 
     #[test]
     fn radar_alignment() {
-        assert!(room_position(1.49, 5.19).distance(vec2(-0.52, 1.98)) < 0.00001);
-        let rooms = home::rooms();
-        let origin = layout::origin(&rooms);
-        let scene = Scene::new_at(&rooms, 1_782_043_200.0, SunSettings::default());
-        let chair = scene.movers().iter().find(|mover| mover.entity_id == "desk_chair").unwrap();
-        let mut presence = Presence::default();
-        presence.ingest(&[Track { id: 1, position: tracks::room_position(1.49, 5.19), height: None }]);
-        assert!(chair.wanted(&presence));
-        let kitchen = rooms[2].position - origin;
-        assert!(room_position(-1.55, 1.03).distance(vec2(kitchen.x, -kitchen.y)) < 0.00001);
-        assert!(room_position(-1.49, 4.85).distance(vec2(-0.35, -0.35)) < 0.00001);
+        let scene = Scene::new(&home::rooms(), 0.0);
+        let chair = scene.objects[scene.locate(Kind::Chair).unwrap()].pos.truncate();
+        assert!(room_position(vec2(1.49, 5.19)).distance(chair) < 0.45);
+        let kitchen = (RoomId::Kitchen.footprint().0 - RoomId::plan_origin()) * vec2(1.0, -1.0);
+        assert!(room_position(vec2(-1.55, 1.03)).distance(kitchen) < 0.00001);
+        assert!(room_position(vec2(-1.49, 4.85)).distance(vec2(-0.35, -0.35)) < 0.00001);
     }
 }

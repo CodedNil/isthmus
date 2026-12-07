@@ -61,17 +61,8 @@ pub fn fragment<P: Program, S: Primitive>(
     raw: bool,
     out: &mut Vec4,
 ) {
-    let (sample, coverage) = stage(frame).sample(fragment);
-    let color = shade(frame, fragment.sampled(sample, coverage));
-    if coverage <= 0.0 {
-        kill();
-    }
-    *out = if raw {
-        color
-    } else {
-        let alpha = color.w * coverage;
-        (color.truncate() * alpha).extend(alpha)
-    };
+    let shade = |frame, fragment| (shade(frame, fragment), 0.0);
+    fragment_depth::<P, S>(frame, fragment, stage, shade, raw, out, &mut 0.0);
 }
 
 /// [`fragment`] for depth-tested shaders, whose paint also returns the fragment's depth in [0, 1].

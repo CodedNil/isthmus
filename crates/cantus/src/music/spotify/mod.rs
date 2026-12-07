@@ -1,12 +1,8 @@
 use self::{
     library::CachedPlaylist,
     proto::{
-        connect::{
-            Capabilities, Cluster, Device as ConnectDevice, DeviceInfo, PlayerState, ProvidedTrack, PutStateReason,
-            PutStateRequest,
-        },
-        lyrics::SpotifyLyrics,
-        metadata,
+        Album, Capabilities, CatalogTrack, Cluster, Device, DeviceInfo, PlayerState, ProvidedTrack, PutStateReason,
+        PutStateRequest, SpotifyLyrics,
     },
     session::Session,
 };
@@ -51,7 +47,6 @@ pub struct Spotify {
     session: watch::Receiver<Option<Arc<Session>>>,
 }
 
-type CatalogTrack = metadata::Track;
 type Metadata = HashMap<String, Option<CatalogTrack>>;
 
 impl Spotify {
@@ -399,7 +394,7 @@ impl SpotifyWorker {
 
     fn register(&self, reason: PutStateReason) -> impl Future<Output = MusicResult<Cluster>> + use<> {
         let request = PutStateRequest {
-            device: Some(ConnectDevice {
+            device: Some(Device {
                 device_info: Some(DeviceInfo {
                     name: "Cantus".into(),
                     capabilities: Some(Capabilities {
@@ -686,7 +681,7 @@ fn track_from_provided(
             .filter(|track| !track.name().is_empty())
             .map_or_else(|| text("title", ""), |track| track.name().to_owned()),
         artists,
-        album: text("album_title", catalog.and_then(|track| track.album.as_ref()).map_or("", metadata::Album::name)),
+        album: text("album_title", catalog.and_then(|track| track.album.as_ref()).map_or("", Album::name)),
         image: track.metadata.get("image_url").filter(|url| !url.is_empty()).map(|url| image_url(url)).or_else(|| {
             let image = catalog?
                 .album

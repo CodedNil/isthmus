@@ -1,17 +1,11 @@
 use super::{
-    AudioFeatures, CachedPlaylist, CatalogTrack, Metadata, MusicResult, PlaylistId, SpotifyLyrics, TrackId,
+    AudioFeatures, CachedPlaylist, Metadata, MusicResult, PlaylistId, TrackId,
     proto::{
-        collection::{CollectionItem, WriteRequest},
-        connect::{Cluster, PutStateRequest},
-        extended_metadata::{
-            BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionKind, ExtensionQuery,
-        },
-        list_read::{
-            AttributeKind, Attributes, AttributesRequestedFields, GetListRequest, GetListsRequest, GetListsResponse,
-            ItemRequestedFields, ListEntity, ListEntityRequestedFields, ListIdentifier, ListResponseRequestedFields,
-            MetaItemsRequestedFields, RequestOptions, RequestedFields,
-        },
-        playlist_edit::ListChanges,
+        AttributeKind, Attributes, AttributesRequestedFields, BatchedEntityRequest, BatchedExtensionResponse,
+        CatalogTrack, Cluster, CollectionItem, EntityRequest, ExtensionKind, ExtensionQuery, GetListRequest,
+        GetListsRequest, GetListsResponse, ItemRequestedFields, ListChanges, ListEntity, ListEntityRequestedFields,
+        ListIdentifier, ListResponseRequestedFields, MetaItemsRequestedFields, PutStateRequest, RequestOptions,
+        RequestedFields, SpotifyLyrics, WriteRequest,
     },
     session::Session,
     track_id_from_uri,
@@ -296,7 +290,7 @@ fn playlist_fields(root: bool) -> RequestedFields {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::proto::list_read::{GetListResponse, RequestError, ResponseInfo},
+        super::proto::{GetListResponse, RequestError, ResponseInfo},
         *,
     };
 

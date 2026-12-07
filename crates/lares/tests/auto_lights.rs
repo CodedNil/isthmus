@@ -13,21 +13,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc::{self, Receiver},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
-use tokio_tungstenite::tungstenite::Message;
-use websocket::Socket;
-
-#[expect(
-    clippy::redundant_pub_crate,
-    dead_code,
-    reason = "shares the crate's private transport, and only uses its server side"
-)]
-#[path = "../src/net/websocket.rs"]
-mod websocket;
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
 const KITCHEN: &str = "light.kitchen_downlights";
 const SAMPLE: Duration = Duration::from_millis(450);
@@ -45,9 +36,22 @@ async fn bind() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn accept(listener: &TcpListener, path: &str) -> Socket {
-    let (stream, _) = listener.accept().await.unwrap();
-    Socket::accept_at(stream, path, None).await.unwrap()
+struct Socket(Box<WebSocketStream<TcpStream>>);
+
+impl Socket {
+    async fn accept(listener: &TcpListener) -> Self {
+        let (stream, _) = listener.accept().await.unwrap();
+        Self(Box::new(accept_async(stream).await.unwrap()))
+    }
+
+    async fn send(&mut self, value: Value) {
+        self.0.send(Message::text(value.to_string())).await.unwrap();
+    }
+
+    async fn receive(&mut self) -> Option<Value> {
+        let Some(Ok(Message::Text(text))) = self.0.next().await else { return None };
+        Some(serde_json::from_str(&text).unwrap())
+    }
 }
 
 struct Ha {
@@ -67,26 +71,22 @@ impl Drop for Ha {
 
 impl Ha {
     async fn connect(listener: &TcpListener) -> Self {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
-        peer.send(Message::Text(r#"{"type":"auth_required"}"#.into())).await.unwrap();
-        let request = peer.next().await.unwrap().unwrap().into_text().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["access_token"], "fake-home-assistant");
-        peer.send(Message::Text(r#"{"type":"auth_ok"}"#.into())).await.unwrap();
+        let mut peer = Socket::accept(listener).await;
+        peer.send(json!({"type": "auth_required"})).await;
+        assert_eq!(peer.receive().await.unwrap()["access_token"], "fake-home-assistant");
+        peer.send(json!({"type": "auth_ok"})).await;
         let (send, requests) = mpsc::channel(16);
         let (replies, mut incoming) = mpsc::channel::<Value>(16);
         let reader = tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    packet = peer.next() => {
-                        let Some(Ok(Message::Text(text))) = packet else { break };
-                        if send.send(serde_json::from_str(&text).unwrap()).await.is_err() {
+                    request = peer.receive() => {
+                        let Some(request) = request else { break };
+                        if send.send(request).await.is_err() {
                             break;
                         }
                     }
-                    Some(value) = incoming.recv() => {
-                        peer.send(Message::Text(value.to_string().into())).await.unwrap();
-                    }
+                    Some(value) = incoming.recv() => peer.send(value).await,
                 }
             }
         });
@@ -226,9 +226,9 @@ impl Ha {
 
 async fn receive_radars(listeners: [TcpListener; 3]) -> [Socket; 3] {
     async fn radar(listener: TcpListener) -> Socket {
-        let mut peer = accept(&listener, "/rpc").await;
-        assert_eq!(peer.receive::<Value>().await.unwrap()["method"], "Presence.LiveTrack");
-        peer.json(&json!({"id": 1, "result": null})).await.unwrap();
+        let mut peer = Socket::accept(&listener).await;
+        assert_eq!(peer.receive().await.unwrap()["method"], "Presence.LiveTrack");
+        peer.send(json!({"id": 1, "result": null})).await;
         peer
     }
     let [kitchen, lounge, bedroom] = listeners;
@@ -243,7 +243,7 @@ async fn publish(radar: &mut Socket, point: Option<(f32, f32)>) {
         }),
         None => json!({"component": "presence", "event": "no_track"}),
     };
-    radar.json(&json!({"method": "NotifyEvent", "params": {"events": [event]}})).await.unwrap();
+    radar.send(json!({"method": "NotifyEvent", "params": {"events": [event]}})).await;
 }
 
 async fn kitchen_track(radar: &mut Socket) {

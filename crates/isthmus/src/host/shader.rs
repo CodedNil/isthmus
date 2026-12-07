@@ -129,6 +129,18 @@ impl<'draw, P: Program> Shader<'draw, P> {
         self
     }
 
+    /// Depth-tests this draw, and requires depth testing on every draw in the pass.
+    pub const fn depth(mut self) -> Self {
+        self.depth = true;
+        self
+    }
+
+    /// Lower bound on written depth, used for early rejection.
+    pub const fn near(mut self, depth: f32) -> Self {
+        self.near = depth;
+        self
+    }
+
     /// Captures the explicitly typed locals used by shape and paint.
     pub fn with(mut self, values: impl Upload<'draw>) -> Self {
         values.upload(&mut self.record);
@@ -200,19 +212,3 @@ pub trait PaintOutput {}
 impl PaintOutput for Vec4 {}
 
 impl PaintOutput for (Vec4, f32) {}
-
-impl<P: Program> Shader<'_, P> {
-    /// Depth-tests this draw, and requires depth testing on every draw in the pass.
-    pub const fn depth(mut self) -> Self {
-        self.depth = true;
-        self
-    }
-}
-
-impl<P: Program> Shader<'_, P> {
-    /// Lower bound on written depth, used for early rejection.
-    pub const fn near(mut self, depth: f32) -> Self {
-        self.near = depth;
-        self
-    }
-}

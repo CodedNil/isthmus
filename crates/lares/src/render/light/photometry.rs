@@ -75,7 +75,8 @@ pub fn clear_sky(up: f32, day: f32) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use crate::render::light::photometry::*;
+    use super::*;
+
     #[test]
     fn spotlight_beam() {
         let (exponent, peak) = spotlight(345.0, 40.0);

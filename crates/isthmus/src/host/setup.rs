@@ -5,6 +5,7 @@ use ash::{
 };
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::{
+    array::from_fn,
     cell::Cell,
     env,
     ffi::{CStr, CString},
@@ -190,16 +191,9 @@ impl Device {
             let mut indexing = vk::PhysicalDeviceVulkan12Features::default();
             let mut modern = vk::PhysicalDeviceVulkan13Features::default();
             let mut heap_features = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
-            // SAFETY: the feature structs are initialized and live through the query.
-            let features = unsafe { vk::PhysicalDeviceFeatures2::default().extend(&mut indexing) };
-            // SAFETY: the Vulkan 1.3 features start with an empty chain and live through the query.
-            let features = unsafe { features.extend(&mut modern) };
-            let mut features = if heap_extension {
-                // SAFETY: the heap features start with an empty chain and live through the query.
-                unsafe { features.extend(&mut heap_features) }
-            } else {
-                features
-            };
+            let features = vk::PhysicalDeviceFeatures2::default();
+            extend!(features, true => indexing, true => modern, heap_extension => heap_features);
+            let mut features = features;
             // SAFETY: the chain and physical device are live.
             unsafe {
                 instance.get_physical_device_features2(physical, &mut features);
@@ -323,36 +317,16 @@ impl Device {
         let mut core = vk::PhysicalDeviceVulkan14Features::default().maintenance5(true);
         let mut heap_features = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(true);
         let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions);
-        // SAFETY: all feature structs start with empty chains and live through device creation.
-        let info = unsafe { info.extend(&mut modern) };
-        // SAFETY: the Vulkan 1.2 feature struct extends this device create info.
-        let info = unsafe { info.extend(&mut indexing) };
-        let info = if heap_properties.is_some() {
-            // SAFETY: descriptor heaps need Vulkan 1.4, whose feature struct extends this create info.
-            let info = unsafe { info.extend(&mut core) };
-            // SAFETY: the heap feature struct extends this device create info.
-            unsafe { info.extend(&mut heap_features) }
-        } else {
-            info
-        };
-        let info = if present_fences {
-            // SAFETY: the queried presentation extension is enabled and its feature struct is live.
-            unsafe { info.extend(&mut presentation) }
-        } else {
-            info
-        };
-        let info = if fault_reports {
-            // SAFETY: the fault reporting extension is enabled and its feature struct is live.
-            unsafe { info.extend(&mut fault) }
-        } else {
-            info
-        };
-        let info = if statistics {
-            // SAFETY: the statistics extension is enabled and its feature struct is live.
-            unsafe { info.extend(&mut executable) }
-        } else {
-            info
-        };
+        extend!(info,
+            true => modern,
+            true => indexing,
+            // Descriptor heaps need Vulkan 1.4.
+            heap_properties.is_some() => core,
+            heap_properties.is_some() => heap_features,
+            present_fences => presentation,
+            fault_reports => fault,
+            statistics => executable,
+        );
         // SAFETY: the instance and selected device are live, and the requested features are supported.
         let raw = unsafe { instance.create_device(physical, &info, None) }?;
         // SAFETY: queue zero was requested in this family.
@@ -481,26 +455,18 @@ impl Classic {
     fn new(device: &ash::Device, images: u32) -> Result<Self, vk::Result> {
         use isthmus_abi as abi;
         let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-        let buffers: Vec<_> = (0..abi::BUFFER_COUNT as u32)
-            .map(|binding| {
-                vk::DescriptorSetLayoutBinding::default()
-                    .binding(abi::FRAME_BINDING + binding)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(1)
-                    .stage_flags(stages)
-            })
-            .collect();
+        let slot = |binding, kind, count| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(kind)
+                .descriptor_count(count)
+                .stage_flags(stages)
+        };
+        let buffers: [_; abi::BUFFER_COUNT] =
+            from_fn(|index| slot(abi::FRAME_BINDING + index as u32, vk::DescriptorType::STORAGE_BUFFER, 1));
         let image_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(abi::SAMPLER_BINDING)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(stages),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(abi::IMAGE_BINDING)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(images)
-                .stage_flags(stages),
+            slot(abi::SAMPLER_BINDING, vk::DescriptorType::SAMPLER, 1),
+            slot(abi::IMAGE_BINDING, vk::DescriptorType::SAMPLED_IMAGE, images),
         ];
         let image_flags = [vk::DescriptorBindingFlags::empty(), vk::DescriptorBindingFlags::PARTIALLY_BOUND];
         let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&image_flags);
@@ -518,14 +484,18 @@ impl Classic {
         let layout = unsafe {
             device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None)
         }?;
-        let sampler = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         // SAFETY: the sampler create info is valid for this device.
-        let sampler = unsafe { device.create_sampler(&sampler, None) }?;
+        let sampler = unsafe { device.create_sampler(&sampler_info(), None) }?;
         Ok(Self { sets, layout, sampler })
     }
+}
+
+/// The linear, edge-clamped sampler every shader uses.
+pub fn sampler_info() -> vk::SamplerCreateInfo<'static> {
+    vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
 }

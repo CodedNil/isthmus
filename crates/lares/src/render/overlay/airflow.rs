@@ -1,66 +1,46 @@
 //! Animated plumes from the heater and purifiers.
-use super::Frame;
+use super::{Frame, Overlays};
 use crate::{
     home::Kind,
     render::{
-        Perspective, Scene,
+        camera::Perspective,
+        scene::Scene,
         surface::{FURNITURE, HEIGHT_SCALE, Mark},
     },
 };
 use isthmus_2d::prelude::*;
 
-struct Jet {
-    mouth: Vec2,
-    flow: Vec2,
-    bounds: Rect,
-    strength: f32,
-    warm: bool,
-}
-
-fn jets(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> impl Iterator<Item = (usize, Jet)> + '_ {
-    [scene.heater, scene.purifiers[0], scene.purifiers[1]].into_iter().enumerate().filter_map(move |(index, object)| {
-        let level = levels[index];
-        if level <= 0.0 {
-            return None;
-        }
-        let object = scene.objects.get(object?)?;
-        let warm = object.kind == Kind::DeskHeater;
-        let forward = if object.kind == Kind::PurifierTable { vec2(0.8, -0.6) } else { object.rotation.yx() };
-        let (offset, height) = if warm {
-            (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE)
+/// The visible plumes in pixels: which one, its mouth, its direction and reach, and its bounds.
+fn jets(scene: &Scene, camera: Perspective, levels: Vec3) -> impl Iterator<Item = (usize, Vec2, Vec2, Rect)> {
+    let sources = [Kind::DeskHeater, Kind::PurifierTable, Kind::StandingPurifier].into_iter().enumerate();
+    sources.filter(move |(index, _)| levels[*index] > 0.0).filter_map(move |(index, kind)| {
+        let object = scene.objects[scene.locate(kind)?];
+        let forward = if kind == Kind::PurifierTable { vec2(0.8, -0.6) } else { object.axis };
+        let (offset, height, reach) = if kind == Kind::DeskHeater {
+            (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55)
         } else {
-            let body = Mark::new(*object, FURNITURE)
+            let body = Mark::new(object, FURNITURE)
                 .parts()
                 .find(|part| matches!(part.kind, Kind::PurifierDrum | Kind::StandingPurifier))?;
-            (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top))
+            (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top), 0.65)
         };
         let outlet = object.pos.truncate() + forward * offset;
-        let reach = if warm { 0.55 } else { 0.65 };
-        let mouth = camera.project_at(outlet, height).0 + viewport * 0.5;
-        let tip = camera.project_at(outlet + forward * reach, height + 0.10 * HEIGHT_SCALE).0 + viewport * 0.5;
-        let flow = tip - mouth;
-        let bounds = Rect::new(mouth.min(tip), mouth.max(tip))
+        let mouth = camera.project(outlet, height).0;
+        let flow = camera.project(outlet + forward * reach, height + 0.10 * HEIGHT_SCALE).0 - mouth;
+        let bounds = Rect::new(mouth.min(mouth + flow), mouth.max(mouth + flow))
             .expanded(flow.length() * 0.30 + 1.0)
-            .intersection(Rect::new(Vec2::ZERO, viewport));
-        (!bounds.is_empty()).then_some((index, Jet { mouth, flow, bounds, strength: level, warm }))
+            .intersection(camera.screen());
+        (!bounds.is_empty()).then_some((index, mouth, flow, bounds))
     })
 }
 
-pub(in crate::render) fn draw(
-    frame: &mut Frame<'_>,
-    scene: &Scene,
-    camera: Perspective,
-    viewport: Vec2,
-    levels: Vec3,
-    phases: Vec2,
-) {
-    for (index, jet) in jets(scene, camera, viewport, levels) {
-        let Jet { mouth, flow, bounds, strength, warm } = jet;
+pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays: &Overlays) {
+    for (index, mouth, flow, bounds) in jets(scene, camera, overlays.airflow) {
         let mouth: Vec2 = mouth;
         let flow: Vec2 = flow;
-        let strength: f32 = strength;
-        let warm: bool = warm;
-        let phase: f32 = if warm { 0.0 } else { phases[index - 1] };
+        let strength: f32 = overlays.airflow[index];
+        let warm: bool = index == 0;
+        let phase: f32 = if warm { 0.0 } else { overlays.airflow_phase[index - 1] };
         frame.shader("airflow").with((mouth, flow, strength, warm, phase)).bounds(bounds).paint(|frame, surface| {
             let local = surface.pixel - mouth;
             let length = flow.length().max(1.0);
@@ -89,9 +69,10 @@ pub(in crate::render) fn draw(
     }
 }
 
-pub fn visible_levels(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> Vec3 {
-    jets(scene, camera, viewport, levels).fold(Vec3::ZERO, |mut visible, (index, jet)| {
-        visible[index] = jet.strength;
-        visible
-    })
+pub fn visible_levels(scene: &Scene, camera: Perspective, levels: Vec3) -> Vec3 {
+    let mut visible = Vec3::ZERO;
+    for (index, ..) in jets(scene, camera, levels) {
+        visible[index] = levels[index];
+    }
+    visible
 }

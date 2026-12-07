@@ -3,6 +3,7 @@ use crate::{
     config::directory,
     music::{MusicResult, Track},
 };
+use core::ops::Range;
 use parking_lot::Mutex;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -25,21 +26,6 @@ struct LrclibRecord {
     album_name: String,
     duration: Option<f64>,
     lyricsfile: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct UploadEntry {
-    uploaded_at: String,
-    title: String,
-    artist: String,
-    album: String,
-    duration_ms: u32,
-    source: String,
-    timing: String,
-    lines: usize,
-    words: usize,
-    lrclib_status: u16,
-    key: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -153,16 +139,6 @@ fn parse_lyricsfile(source: &str) -> MusicResult<Lyrics> {
     Ok(Lyrics { lines: canonical, timing })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PublishBody<'track> {
-    track_name: &'track str,
-    artist_name: &'track str,
-    album_name: &'track str,
-    duration: u32,
-    lyricsfile: String,
-}
-
 pub(super) async fn publish_lrclib(
     track: &Track,
     lyrics: &Lyrics,
@@ -217,13 +193,13 @@ pub(super) async fn publish_lrclib(
         }),
         lines,
     })?;
-    let body = PublishBody {
-        track_name: track.compact_title(),
-        artist_name: track.primary_artist(),
-        album_name: &track.album,
-        duration: track.duration_ms / 1000,
-        lyricsfile: file,
-    };
+    let body = json!({
+        "trackName": track.compact_title(),
+        "artistName": track.primary_artist(),
+        "albumName": track.album,
+        "duration": track.duration_ms / 1000,
+        "lyricsfile": file,
+    });
     let token = format!("{prefix}:{nonce}");
     let response =
         http.post("https://lrclib.net/api/publish").header("X-Publish-Token", token).json(&body).send().await?;
@@ -244,22 +220,22 @@ fn append_upload_log(track: &Track, lyrics: &Lyrics, source: &str, status: Statu
     let directory = directory();
     fs::create_dir_all(&directory)?;
     let mut file = OpenOptions::new().create(true).append(true).open(directory.join("lyrics-uploads.jsonl"))?;
-    let entry = UploadEntry {
-        uploaded_at: jiff::ZonedDateTime::now().to_string(),
-        title: track.compact_title().to_owned(),
-        artist: track.primary_artist().to_owned(),
-        album: track.album.clone(),
-        duration_ms: track.duration_ms,
-        source: source.to_owned(),
-        timing: lyrics.timing.to_string(),
-        lines: lyrics.lines.len(),
-        words: lyrics.lines.iter().filter_map(|line| line.words.as_ref()).map(Vec::len).sum(),
-        lrclib_status: status.as_u16(),
-        key: upload_key(track, lyrics),
-    };
-    serde_json::to_writer(&mut file, &entry)?;
-    writeln!(file)?;
-    upload_history().lock().insert(entry.key);
+    let key = upload_key(track, lyrics);
+    let entry = json!({
+        "uploaded_at": jiff::ZonedDateTime::now().to_string(),
+        "title": track.compact_title(),
+        "artist": track.primary_artist(),
+        "album": track.album,
+        "duration_ms": track.duration_ms,
+        "source": source,
+        "timing": lyrics.timing.as_ref(),
+        "lines": lyrics.lines.len(),
+        "words": lyrics.lines.iter().flat_map(|line| &line.words).map(Vec::len).sum::<usize>(),
+        "lrclib_status": status.as_u16(),
+        "key": key,
+    });
+    writeln!(file, "{entry}")?;
+    upload_history().lock().insert(key);
     Ok(())
 }
 
@@ -270,8 +246,8 @@ fn upload_history() -> &'static Mutex<HashSet<String>> {
         match File::open(directory().join("lyrics-uploads.jsonl")) {
             Ok(file) => {
                 for line in BufReader::new(file).lines().map_while(Result::ok) {
-                    let Ok(entry) = serde_json::from_str::<UploadEntry>(&line) else { continue };
-                    keys.insert(entry.key);
+                    let entry: Value = serde_json::from_str(&line).unwrap_or_default();
+                    keys.extend(entry["key"].as_str().map(str::to_owned));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -282,33 +258,32 @@ fn upload_history() -> &'static Mutex<HashSet<String>> {
 }
 
 fn upload_key(track: &Track, lyrics: &Lyrics) -> String {
-    let mut hash = Sha256::new();
-    for value in [track.compact_title(), track.primary_artist(), &track.album] {
-        let value = normalize(value);
-        hash.update((value.len() as u64).to_le_bytes());
-        hash.update(value.as_bytes());
+    // Saved keys depend on this exact encoding.
+    fn text(bytes: &mut Vec<u8>, text: &str) {
+        bytes.extend((text.len() as u64).to_le_bytes());
+        bytes.extend(text.as_bytes());
     }
-    hash.update(track.duration_ms.to_le_bytes());
-    hash.update((lyrics.lines.len() as u64).to_le_bytes());
+    fn span(bytes: &mut Vec<u8>, content: &str, time: &Range<f32>) {
+        text(bytes, content);
+        bytes.extend([time.start, time.end].iter().flat_map(|at| (at.round() as i64).to_le_bytes()));
+    }
+    let mut bytes = Vec::new();
+    for value in [track.compact_title(), track.primary_artist(), &track.album] {
+        text(&mut bytes, &normalize(value));
+    }
+    bytes.extend(track.duration_ms.to_le_bytes());
+    bytes.extend((lyrics.lines.len() as u64).to_le_bytes());
     for line in &lyrics.lines {
-        hash.update((line.text.len() as u64).to_le_bytes());
-        hash.update(line.text.as_bytes());
-        hash.update((line.time.start.round() as i64).to_le_bytes());
-        hash.update((line.time.end.round() as i64).to_le_bytes());
+        span(&mut bytes, &line.text, &line.time);
+        bytes.push(u8::from(line.words.is_some()));
         if let Some(words) = &line.words {
-            hash.update([1]);
-            hash.update((words.len() as u64).to_le_bytes());
+            bytes.extend((words.len() as u64).to_le_bytes());
             for word in words {
-                hash.update((word.text.len() as u64).to_le_bytes());
-                hash.update(word.text.as_bytes());
-                hash.update((word.time.start.round() as i64).to_le_bytes());
-                hash.update((word.time.end.round() as i64).to_le_bytes());
+                span(&mut bytes, &word.text, &word.time);
             }
-        } else {
-            hash.update([0]);
         }
     }
-    hex::encode(hash.finalize())
+    hex::encode(Sha256::digest(bytes))
 }
 
 #[cfg(test)]

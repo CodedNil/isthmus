@@ -1,6 +1,6 @@
 //! Plan silhouettes for the plants in the room photographs.
 use super::{coverage, hash};
-use crate::home::{Kind, Material};
+use crate::home::Kind;
 use core::f32::consts::TAU;
 use isthmus_2d::prelude::*;
 
@@ -17,6 +17,7 @@ pub const fn is_plant(kind: Kind) -> bool {
         Kind::Plant
             | Kind::Palm
             | Kind::Blossom
+            | Kind::WhiteBlossom
             | Kind::Alocasia
             | Kind::DeskSillPlant
             | Kind::KitchenPlant
@@ -67,11 +68,11 @@ impl Botanical {
         self.disk(Vec2::ZERO, radius * 0.71, vec3(0.045, 0.036, 0.024));
     }
 
-    /// A pointed leaf, fuller toward the stem when `taper` is positive.
     fn leaf(&mut self, root: Vec2, tip: Vec2, half_width: f32, taper: f32, color: Vec3, vein: f32) {
         self.variegated_leaf(root, tip, half_width, taper, color, vein, 0.0);
     }
 
+    /// A pointed leaf, fuller toward the stem when `taper` is positive.
     fn variegated_leaf(
         &mut self,
         root: Vec2,
@@ -322,15 +323,13 @@ fn compact(brush: &mut Botanical, kind: Kind) {
     }
 }
 
-pub fn paint_plant(kind: Kind, material: Material, point: Vec2, pixel: f32, axis: Vec2, clearance: Vec4) -> Vec4 {
+pub fn paint_plant(kind: Kind, point: Vec2, pixel: f32, axis: Vec2, clearance: Vec4) -> Vec4 {
     let mut brush = Botanical { point, pixel, rgba: Vec4::ZERO, axis, clearance };
     match kind {
         Kind::Plant => tree(&mut brush),
         Kind::Palm => palm(&mut brush),
         Kind::Alocasia => alocasia(&mut brush),
-        Kind::Blossom if material == Material::Ceramic => {
-            blossom(&mut brush, vec3(0.77, 0.73, 0.57), CERAMIC, 0.147, false);
-        }
+        Kind::WhiteBlossom => blossom(&mut brush, vec3(0.77, 0.73, 0.57), CERAMIC, 0.147, false),
         Kind::Blossom => blossom(&mut brush, vec3(0.76, 0.38, 0.48), BLACK_POT, 0.102, true),
         Kind::SillArrangement => sill_arrangement(&mut brush),
         Kind::DiningBouquet => bouquet(&mut brush),

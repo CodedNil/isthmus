@@ -1,10 +1,10 @@
 //! Analytic soft shadows with tile-binned lights and blockers.
-use super::illumination::{self, Blocker, Grid, Map, Slice, Source, TILE, load};
-use crate::render::{
-    Sun,
-    geometry::rays::{EMPTY, rounded_span, slab, slabs, span_intersection, span_union},
-    surface::{HEIGHT_SCALE, granite::specular, projection::Surface},
+use super::{
+    illumination::{self, Blocker, Grid, Map, Slice, Source, TILE, load},
+    rays::{EMPTY, rounded_span, slab, slabs, span_intersection, span_union},
+    sun::Sun,
 };
+use crate::render::surface::{HEIGHT_SCALE, granite::specular, projection::Surface};
 use isthmus_2d::prelude::*;
 
 /// Reject a tile when all rays to the emitter cross the wall.
@@ -91,11 +91,21 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
             let half = emitter.size() * 0.5;
             let across = (center - point).normalize_or_zero().perp();
             let width = tile_half.max(half).dot(across.abs());
-            let bounds = tile.union(emitter);
+            let source = sources[paths[slot] as usize];
+            let lowest = source.height - source.half_height;
             candidates.clear();
-            for (index, &(_, wall, _)) in walls.iter().enumerate() {
-                let offset = (wall.min + wall.max) * 0.5 - point;
+            for (index, &(blocker, wall, _)) in walls.iter().enumerate() {
+                // Rays climb to the emitter, so a low blocker only matters near the receiver.
+                let climb = (blocker.heights.y / lowest + 0.02).min(1.0);
+                let passed = Rect::new(tile.min.lerp(emitter.min, climb), tile.max.lerp(emitter.max, climb));
+                let bounds = tile.union(passed);
+                let offset = wall.center() - point;
                 let half = wall.size() * 0.5;
+                // The wall around a window is behind the plane its rays end on.
+                let behind = (wall.center() - source.center).dot(source.outward) >= half.dot(source.outward.abs());
+                if behind && source.half_width > 0.0 {
+                    continue;
+                }
                 if !wall.intersection(bounds).is_empty() && offset.dot(across).abs() <= width + half.dot(across.abs()) {
                     candidates.push((offset.length_squared(), index as u32));
                 }
@@ -374,7 +384,9 @@ fn overhead_visibility(point: Vec3, ray: Vec3, radius: f32, occluders: Occluders
     1.0 - covered
 }
 
-fn electric_visibility(receiver: Vec3, ray: Vec3, source: Source, occluders: Occluders<'_>) -> f32 {
+/// Takes three samples across the emitter for a detailed shadow, or one for faint light and for bounces, which are
+/// averaged over many receivers.
+fn electric_visibility(receiver: Vec3, ray: Vec3, source: Source, occluders: Occluders<'_>, detailed: bool) -> f32 {
     if occluders.span.x == occluders.span.y {
         return 1.0;
     }
@@ -386,27 +398,26 @@ fn electric_visibility(receiver: Vec3, ray: Vec3, source: Source, occluders: Occ
     }
     let target = source.center.extend(source.height);
     let offset = (ray.truncate().normalize_or_zero() * (source.radius * 0.62)).extend(0.0);
-    // Use one ray evaluator in the compiled shader for the three aperture samples.
-    let mut center = 0.0;
-    let mut sides = 0.0;
-    for index in 0..3 {
-        let (position, radius) = if index == 0 {
-            (target, source.radius)
-        } else {
-            let position = if index == 1 { target - offset } else { target + offset };
-            (position, source.radius * 0.78)
+    let mut visible = 0.0;
+    for index in 0..if detailed { 3 } else { 1 } {
+        let side = if index == 0 { 0.0 } else { index as f32 * 2.0 - 3.0 };
+        let (radius, weight) = match (detailed, index) {
+            (false, _) => (1.0, 1.0),
+            (true, 0) => (1.0, 0.50),
+            (true, _) => (0.78, 0.25),
         };
-        let coverage = visibility::<false>(receiver, position, radius, occluders);
-        if index == 0 {
-            center = coverage;
-        } else {
-            sides += coverage;
-        }
+        visible += weight * visibility::<false>(receiver, target + offset * side, source.radius * radius, occluders);
     }
-    overhead.lerp(center * 0.50 + sides * 0.25, blend)
+    overhead.lerp(visible, blend)
 }
 
-fn window(receiver: Vec3, normal: Vec3, source: Source, sun: Sun, occluders: Occluders<'_>) -> Vec3 {
+fn window<const DETAIL: bool>(
+    receiver: Vec3,
+    normal: Vec3,
+    source: Source,
+    sun: Sun,
+    occluders: Occluders<'_>,
+) -> Vec3 {
     let point = receiver.truncate();
     let delta = point - source.center;
     let depth = -delta.dot(source.outward);
@@ -416,19 +427,26 @@ fn window(receiver: Vec3, normal: Vec3, source: Source, sun: Sun, occluders: Occ
     let tangent = source.outward.perp();
     let across = delta.dot(tangent).clamp(-source.half_width, source.half_width);
     let portal = source.center + tangent * across;
-    let sky = sun.sky / (sun.sky.max_element() + 28.0);
+    let falloff = (depth / (depth + 0.12)) * (0.75 / (0.65 + point.distance_squared(portal)));
+    let sky = sun.sky * (falloff / (sun.sky.max_element() + 28.0));
+    let detailed = DETAIL && sky.max_element() > 0.03;
     let mut sky_visibility = 0.0;
-    for tap in -1..=1 {
+    let taps = i32::from(detailed);
+    for tap in -taps..=taps {
         let along = tap as f32 * 0.774_597 * source.half_width;
         let target = (source.center + tangent * along).extend(source.height);
         let incoming = (target - receiver).normalize_or_zero();
         let facing = (normal.dot(incoming) * 0.72 + 0.28).clamp(0.0, 1.0);
         if facing > 0.0 {
-            let weight = if tap == 0 { 4.0 / 9.0 } else { 5.0 / 18.0 };
+            let weight = match (detailed, tap) {
+                (false, _) => 1.0,
+                (true, 0) => 4.0 / 9.0,
+                (true, _) => 5.0 / 18.0,
+            };
             sky_visibility += weight * facing * visibility::<true>(receiver, target, source.half_height, occluders);
         }
     }
-    let diffuse = sky * sky_visibility * (depth / (depth + 0.12)) * (0.75 / (0.65 + point.distance_squared(portal)));
+    let diffuse = sky * sky_visibility;
 
     let horizontal = sun.direction.truncate();
     let facing = horizontal.dot(source.outward);
@@ -514,7 +532,7 @@ impl Lights<'_> {
                 if fade <= 0.0 {
                     continue;
                 }
-                diffuse += window(receiver, surface.normal, source, sun, occluders) * fade;
+                diffuse += window::<REFLECTIONS>(receiver, surface.normal, source, sun, occluders) * fade;
                 if !glossy {
                     continue;
                 }
@@ -545,19 +563,21 @@ impl Lights<'_> {
                 let target = source.center.extend(source.height);
                 let ray = target - receiver;
                 let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
-                if fade <= 0.0001 || (source.beam_exponent > 0.0 && ray.z <= 0.0) {
+                if fade <= 0.0001 || ray.z <= 0.0 {
                     continue;
                 }
                 let direction = ray.normalize_or_zero();
-                let beam =
-                    if source.beam_exponent > 0.0 { direction.z.max(0.0).powf(source.beam_exponent) } else { 1.0 };
+                let beam = direction.z.max(0.0).powf(source.beam_exponent);
                 let diffuse_weight = surface.normal.dot(direction).max(0.0);
-                let highlight = if glossy { specular(surface.finish, view, direction) } else { 0.0 };
-                if beam * fade > 0.0001 && (diffuse_weight > 0.0 || highlight > 0.001) {
-                    let visible = electric_visibility(receiver, ray, source, occluders);
-                    let irradiance = source.color * (visible * fade * beam / (ray.length_squared() + 0.42));
-                    diffuse += irradiance * diffuse_weight;
-                    reflection += irradiance * (0.179 * highlight);
+                let highlight = if glossy { 0.179 * specular(surface.finish, view, direction) } else { 0.0 };
+                let irradiance = source.color * (fade * beam / (ray.length_squared() + 0.42));
+                // Below these levels the light, then the shape of its shadow, is less than one display step.
+                let strength = irradiance.max_element() * (diffuse_weight + highlight);
+                if strength > 0.002 {
+                    let detailed = REFLECTIONS && strength > 0.02;
+                    let visible = electric_visibility(receiver, ray, source, occluders, detailed);
+                    diffuse += irradiance * (visible * diffuse_weight);
+                    reflection += irradiance * (visible * highlight);
                 }
             }
         }
@@ -569,25 +589,15 @@ impl Lights<'_> {
 mod tests {
     use super::*;
     use crate::{
-        home::{Kind, Material, Object},
-        render::surface::{FURNITURE, Mark, WALL},
+        home::{Kind, Object},
+        render::surface::{FURNITURE, Mark},
     };
-    use isthmus_2d::Quad;
 
     #[test]
     fn source_masks() {
         let map = Map { origin: Vec2::ZERO, size: Vec2::ONE, tiles: UVec2::ONE, probes: UVec2::ONE };
         let paths = [3, 12, 0, 0, 12, 12, 2, 12, 12, 1, 12, 12];
-        let lamp = |level| Source {
-            center: Vec2::ZERO,
-            outward: Vec2::ZERO,
-            half_width: 0.0,
-            height: 2.0,
-            half_height: 0.0,
-            radius: 0.22,
-            beam_exponent: 0.0,
-            color: Vec3::splat(level),
-        };
+        let lamp = |level| Source { radius: 0.22, color: Vec3::splat(level), ..Source::default() };
         let on = [lamp(1.0), lamp(1.0), lamp(0.0)];
         let switched = [lamp(0.0), lamp(0.0), lamp(1.0)];
         assert_eq!(active_headers(map, &paths, &on), [3, 12, 0b101]);
@@ -596,8 +606,9 @@ mod tests {
         assert!(!activity_changed(&on, &[lamp(0.5), lamp(1.0), lamp(0.0)]));
     }
 
-    fn blocker(mark: Mark, height: f32) -> Blocker {
-        Blocker { quad: mark.light_footprint(), radius: mark.radius, heights: vec2(0.0, height), albedo: mark.color }
+    fn blocker(center: Vec2, size: Vec2, height: f32) -> Blocker {
+        let quad = Quad::new(center, size, Vec2::X);
+        Blocker { quad, radius: 0.0, heights: vec2(0.0, height), albedo: Vec3::ONE }
     }
 
     fn occluders(blockers: &[Blocker]) -> Occluders<'_> {
@@ -606,9 +617,7 @@ mod tests {
 
     #[test]
     fn overhead_shadow() {
-        let mark =
-            Mark::new(Object::new(Kind::Bed, vec3(0.0, 0.0, 0.35), vec3(1.0, 1.0, 0.7), Material::Wood), FURNITURE);
-        let block = blocker(mark, 0.7);
+        let block = Blocker { radius: 0.052, ..blocker(Vec2::ZERO, Vec2::ONE, 0.7) };
         let visibility = |x| overhead_visibility(vec3(x, 0.0, 0.0), vec3(0.0, 0.0, 2.4), 0.22, occluders(&[block]));
         assert!(visibility(0.40) < 0.001);
         assert!((visibility(0.50) - 0.5).abs() < 0.001);
@@ -627,9 +636,9 @@ mod tests {
 
     #[test]
     fn area_penumbra() {
-        let wall = Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.08, 1.0, 2.4), Material::Paint), WALL);
+        let wall = blocker(Vec2::X, vec2(0.08, 1.0), 2.4);
         let at = |y: f32, target: f32| {
-            visibility::<false>(vec3(0.0, y, 0.0), vec3(target, 0.0, 0.0), 0.2, occluders(&[blocker(wall, 2.4)]))
+            visibility::<false>(vec3(0.0, y, 0.0), vec3(target, 0.0, 0.0), 0.2, occluders(&[wall]))
         };
         assert!(at(0.0, 2.0) < 0.001);
         let penumbra = at(1.0, 2.0);
@@ -640,16 +649,10 @@ mod tests {
 
     #[test]
     fn closed_door() {
-        let jamb =
-            |y| Mark::new(Object::new(Kind::Box, vec3(1.0, y, 0.0), vec3(0.10, 1.0, 2.4), Material::Paint), WALL);
-        let door = Mark::new(
-            Object {
-                rotation: Vec2::X,
-                ..Object::new(Kind::Door, vec3(1.0, 0.0, 1.0), vec3(0.10, 0.044, 2.0), Material::Wood)
-            },
-            FURNITURE,
-        );
-        let blockers = [jamb(0.55), jamb(-0.55), door].map(|mark| blocker(mark, 2.4));
+        let jamb = |y| blocker(vec2(1.0, y), vec2(0.10, 1.0), 2.4);
+        let leaf = Object::new(Kind::Door, vec3(1.0, 0.0, 1.0), vec3(0.10, 0.044, 2.0));
+        let door = Mark::new(Object { axis: Vec2::Y, ..leaf }, FURNITURE);
+        let blockers = [jamb(0.55), jamb(-0.55), Blocker { quad: door.light_footprint(), ..jamb(0.0) }];
         let visible = |count| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, occluders(&blockers[..count]));
         assert!(visible(2) > 0.4);
         assert!(visible(3) < 0.001);
@@ -657,9 +660,7 @@ mod tests {
 
     #[test]
     fn low_blocker() {
-        let mark =
-            Mark::new(Object::new(Kind::Box, vec3(1.0, 0.0, 0.0), vec3(0.20, 1.0, 0.24), Material::Wood), FURNITURE);
-        let block = blocker(mark, 0.24);
+        let block = Blocker { radius: 0.023, ..blocker(Vec2::X, vec2(0.20, 1.0), 0.24) };
         let visibility_at = |height| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, height), 0.2, occluders(&[block]));
         assert!(visibility_at(0.10) < 0.001);
         assert!(visibility_at(2.40) > 0.999);
@@ -671,27 +672,19 @@ mod tests {
         let tangent = 0.5 / 0.75f32.sqrt();
         assert!(span.distance(vec2(-tangent, tangent)) < 0.0001);
 
-        let table = Blocker {
-            quad: Quad::new(Vec2::X, Vec2::splat(0.5), Vec2::X),
-            heights: vec2(0.0, 0.48),
-            radius: 0.25,
-            albedo: Vec3::ONE,
-        };
         let aperture = Source {
             center: Vec2::X * 2.0,
             outward: Vec2::X,
             half_width: 0.28,
             half_height: 0.5,
             height: 1.0,
-            radius: 0.0,
-            beam_exponent: 0.0,
-            color: Vec3::ZERO,
+            ..Source::default()
         };
         let sky = Sun { direction: Vec3::X, radiance: Vec3::ZERO, sky: Vec3::splat(28.0) };
-        let clear = window(Vec3::ZERO, Vec3::Z, aperture, sky, occluders(&[]));
+        let clear = window::<true>(Vec3::ZERO, Vec3::Z, aperture, sky, occluders(&[]));
         let shade_at = |height| {
-            let table = Blocker { heights: vec2(0.0, height), ..table };
-            window(Vec3::ZERO, Vec3::Z, aperture, sky, occluders(&[table])).x
+            let table = Blocker { radius: 0.25, ..blocker(Vec2::X, Vec2::splat(0.5), height) };
+            window::<true>(Vec3::ZERO, Vec3::Z, aperture, sky, occluders(&[table])).x
         };
         let shaded = shade_at(0.48);
         assert!(shaded > 0.0 && shaded < clear.x * 0.5);

@@ -1,9 +1,11 @@
 //! Two map-anchored forecast rows above the entry.
 use super::{Frame, draw_text, fit_line};
 use crate::{
+    home::Kind,
     net::outdoor::{ForecastSlot, WEEK_SLOTS},
     render::{
-        Globals, Scene,
+        camera::Perspective,
+        scene::Scene,
         surface::WALL_TOP,
         weather::{self, WeatherCondition},
     },
@@ -11,9 +13,12 @@ use crate::{
 use isthmus_2d::prelude::*;
 use std::array;
 
-pub fn draw(frame: &mut Frame<'_>, globals: Globals, scene: &Scene, viewport: Vec2) {
-    let (Some(entry), Some(forecast)) = (scene.entrance, &scene.forecast) else { return };
-    let anchor = viewport * 0.5 + globals.camera.project_at(vec2(entry.x, scene.bounds.0.y), WALL_TOP).0;
+pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
+    // The doorway stays put while its door swings.
+    let entry = scene.movers.iter().map(|mover| mover.pose(0.0)).find(|door| door.kind == Kind::EntryDoor);
+    let (Some(entry), Some(forecast)) = (entry, &scene.forecast) else { return };
+    let viewport = camera.viewport;
+    let anchor = camera.project(vec2(entry.pos.x, scene.bounds.min.y), WALL_TOP).0;
     if !(0.0..=viewport.x).contains(&anchor.x) || !(80.0..=viewport.y).contains(&anchor.y) || viewport.x < 270.0 {
         return;
     }

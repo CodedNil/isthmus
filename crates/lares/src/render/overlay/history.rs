@@ -3,30 +3,9 @@ use super::Frame;
 use crate::{net::HistorySample, render::surface::coverage};
 use isthmus_2d::prelude::*;
 
-const MISSING: f32 = f32::MIN;
+pub const MISSING: f32 = f32::MIN;
 
-/// Current sensor reading and its lazily refreshed plot points.
-#[derive(Default)]
-pub(in crate::render) struct Series {
-    pub current: Option<f32>,
-    pub history: Option<Vec<HistorySample>>,
-    pub curve: Vec<Vec2>,
-}
-
-impl Series {
-    pub(in crate::render) fn sync(&mut self, current: Option<f32>, history: Option<&[HistorySample]>) {
-        self.current = current;
-        if self.history.as_deref() != history {
-            self.history = history.map(<[_]>::to_vec);
-            self.curve = curve(history.unwrap_or_default());
-        }
-    }
-
-    pub(in crate::render) fn samples(&self) -> &[HistorySample] {
-        self.history.as_deref().unwrap_or_default()
-    }
-}
-
+#[derive(Clone, Copy)]
 pub struct Panel {
     pub panel: Rect,
     pub plot: Rect,
@@ -41,13 +20,11 @@ impl Panel {
         let half = extent * 0.5;
         let center = floor.center().clamp(half + 8.0, viewport - half - 8.0);
         let panel = Rect::from_center_size(center, extent * (0.965 + 0.035 * progress));
-        let plot =
-            Rect::new(panel.min + panel.size() * vec2(0.065, 0.265), panel.min + panel.size() * vec2(0.935, 0.86));
-        Some(Self { panel, plot })
+        Some(Self { panel, plot: Rect::new(panel.point(vec2(0.065, 0.265)), panel.point(vec2(0.935, 0.86))) })
     }
 
     pub fn time_at(&self, point: Vec2) -> f32 {
-        ((point.x - self.plot.min.x) / self.plot.size().x).clamp(0.0, 1.0)
+        self.plot.uv(point).x.clamp(0.0, 1.0)
     }
 }
 
@@ -64,11 +41,13 @@ fn sample_end(samples: &[Vec2], time: f32) -> usize {
     start
 }
 
-fn smooth_samples(samples: &[Vec2]) -> Vec<Vec2> {
+/// A moving average of each run of readings, as points of time and value separated by `MISSING` gaps.
+pub fn curve(history: &[HistorySample]) -> Vec<Vec2> {
     const HALF_WINDOW: f32 = 20.0 / 1440.0;
     const INTERVAL: f32 = 5.0 / 1440.0;
+    let samples: Vec<_> = history.iter().map(|sample| vec2(sample.time, sample.value.unwrap_or(MISSING))).collect();
     let mut curve = Vec::new();
-    let mut samples = samples;
+    let mut samples = samples.as_slice();
     while !samples.is_empty() {
         let count = samples.iter().position(|sample| sample.y <= MISSING).unwrap_or(samples.len());
         let (run, rest) = samples.split_at(count);
@@ -81,59 +60,50 @@ fn smooth_samples(samples: &[Vec2]) -> Vec<Vec2> {
                 let to = (time + HALF_WINDOW).min(end);
                 let start = sample_end(run, from).saturating_sub(1);
                 let mut area = 0.0;
-                for (index, sample) in run.iter().enumerate().skip(start) {
-                    if sample.x >= to {
-                        break;
-                    }
+                for (index, sample) in run.iter().enumerate().skip(start).take_while(|(_, sample)| sample.x < to) {
                     let next = run.get(index + 1).map_or(end, |next| next.x);
                     area += sample.y * (next.min(to) - sample.x.max(from));
                 }
-                let value = if to > from { area / (to - from) } else { run[start].y };
-                curve.push(vec2(time, value));
+                curve.push(vec2(time, if to > from { area / (to - from) } else { run[start].y }));
             }
         }
-        let Some((gap, remaining)) = rest.split_first() else { break };
-        curve.push(*gap);
-        samples = remaining;
+        curve.extend(rest.first());
+        samples = rest.get(1..).unwrap_or_default();
     }
     curve
 }
 
-fn curve(history: &[HistorySample]) -> Vec<Vec2> {
-    let samples: Vec<_> = history.iter().map(|sample| vec2(sample.time, sample.value.unwrap_or(MISSING))).collect();
-    smooth_samples(&samples)
+pub fn reading_at(history: &[HistorySample], time: f32) -> Option<f32> {
+    history[..history.partition_point(|sample| sample.time <= time)].last()?.value
 }
 
-pub(in crate::render) fn reading_at(history: &[HistorySample], time: f32) -> Option<f32> {
-    let end = history.partition_point(|sample| sample.time <= time);
-    end.checked_sub(1).and_then(|index| history[index].value)
-}
-
-pub(in crate::render) fn time_label(time: f32) -> String {
+pub fn time_label(time: f32) -> String {
     let minutes = ((1.0 - time) * 1440.0).round() as u32;
     if minutes == 0 { "Now".into() } else { format!("{}h {:02}m ago", minutes / 60, minutes % 60) }
 }
 
 /// Shared stroke and underfill for both regular power buckets and sparse air readings.
-pub(super) fn trace_ink(uv_y: f32, height: f32, y: f32, slope: f32, half_width: f32, fill: f32) -> f32 {
+pub fn trace_ink(uv_y: f32, height: f32, y: f32, slope: f32, half_width: f32, fill: f32) -> f32 {
     let distance = (uv_y - y) * height;
     let line = coverage(distance.abs() / (1.0 + slope * slope).sqrt() - half_width, 1.0);
     line.max(coverage(-distance, 1.0) * (1.0 - uv_y) * fill)
 }
 
-pub(super) fn cursor(x: f32, width: f32, probe: f32) -> f32 {
+/// A line at the inspected time, or nothing when it is negative.
+pub fn cursor(x: f32, width: f32, probe: f32) -> f32 {
     if probe >= 0.0 { coverage((x - probe).abs() * width - 0.55, 1.0) } else { 0.0 }
 }
 
-pub(in crate::render) fn draw(
+pub fn draw(
     frame: &mut Frame<'_>,
     curve: &[Vec2],
     chart: Rect,
     range: Vec2,
     tint: Vec3,
     opacity: f32,
-    probe: f32,
+    inspected: Option<f32>,
 ) {
+    let probe: f32 = inspected.unwrap_or(-1.0);
     frame.shader("history curve").with((curve, chart, range, tint, opacity, probe)).bounds(chart).paint(
         |_, surface| {
             let uv = chart.uv(surface.pixel);
@@ -152,17 +122,16 @@ pub(in crate::render) fn draw(
             };
             let grid_y = ((uv.y - 0.04) * 2.17).round().clamp(0.0, 2.0) / 2.17 + 0.04;
             let grid = coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.22;
-            let cursor = cursor(time, size.x, probe) * 0.60;
             let y = 0.96 - (value - range.x) / span * 0.92;
             let trace = if value > MISSING { trace_ink(uv.y, size.y, y, slope, 0.75, 0.40) } else { 0.0 };
-            tint.extend(grid.max(cursor).max(trace) * opacity)
+            tint.extend(grid.max(cursor(time, size.x, probe) * 0.60).max(trace) * opacity)
         },
     );
 }
 
-pub(in crate::render) fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
-    let panel: Quad = Quad::new(rect.center(), rect.size(), Vec2::X);
-    let height = rect.size().y;
+pub fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
+    let panel: Quad = rect.into();
+    let height = panel.size.y;
     let corner: f32 = if height < 80.0 { 8.0 } else { (height * 0.045).clamp(2.5, 17.0) };
     frame
         .shader("power graph panel")
@@ -180,8 +149,8 @@ mod tests {
 
     #[test]
     fn smooth_trace() {
-        let samples = [vec2(0.0, 4.0), vec2(0.25, 14.0), vec2(0.255, 4.0), vec2(0.5, MISSING), vec2(0.75, -12.0)];
-        let curve = smooth_samples(&samples);
+        let samples = [(0.0, Some(4.0)), (0.25, Some(14.0)), (0.255, Some(4.0)), (0.5, None), (0.75, Some(-12.0))];
+        let curve = curve(&samples.map(|(time, value)| HistorySample { time, value }));
         let peak = curve[sample_end(&curve, 0.25) - 1].y;
         assert!((4.0..8.0).contains(&peak));
         assert_eq!(curve[sample_end(&curve, 0.6) - 1].y.to_bits(), MISSING.to_bits());

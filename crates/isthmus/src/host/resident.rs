@@ -6,7 +6,6 @@ use super::{
 use crate::ShaderData;
 use ash::vk;
 use core::{
-    marker::PhantomData,
     ops::{Deref, Range},
     slice,
 };
@@ -154,7 +153,6 @@ pub struct Resident<T: ShaderData> {
     data: Vec<T>,
     offset: u32,
     store: Rc<RefCell<ResidentStore>>,
-    marker: PhantomData<T>,
 }
 
 impl<T: ShaderData> Resident<T> {
@@ -164,7 +162,7 @@ impl<T: ShaderData> Resident<T> {
         shared.write(offset as usize, &data);
         shared.allocations.insert((data.as_ptr() as usize, data.len()), (offset, T::WORDS));
         drop(shared);
-        Self { data, offset, store: Rc::clone(store), marker: PhantomData }
+        Self { data, offset, store: Rc::clone(store) }
     }
 
     /// Rewrites `range` of the elements with `edit`; the GPU sees the change from the next submitted frame.

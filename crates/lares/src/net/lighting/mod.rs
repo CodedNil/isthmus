@@ -1,7 +1,8 @@
 //! Map-based room lighting policy. No device protocol or wall clock is needed to test it.
 
 use super::radar::{Frame, STALE};
-use crate::floor_plan::RoomId;
+use crate::floor_plan::{BED, RoomId};
+use glam::{Vec2, vec2};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -29,23 +30,18 @@ impl Zone {
         &DEVICES[self as usize]
     }
 
-    fn locate(point: [f32; 2]) -> Option<Self> {
-        match RoomId::at(point)? {
+    fn locate(point: Vec2) -> Option<Self> {
+        let room = RoomId::at(point)?;
+        let local = point - room.footprint().0;
+        match room {
             RoomId::Hall => Some(Self::Hall),
             RoomId::Kitchen => Some(Self::Kitchen),
-            RoomId::Lounge => Some(if point[0] >= RoomId::Lounge.footprint().position[0] {
-                Self::LoungeLeft
-            } else {
-                Self::LoungeRight
-            }),
-            RoomId::Bedroom if !RoomId::bed_contains(point) => Some(Self::Bedroom),
-            RoomId::Ensuite => Some(Self::Bedroom),
-            RoomId::Bedroom
-            | RoomId::EntranceStorage
-            | RoomId::Storage
-            | RoomId::Boiler
-            | RoomId::Spare
-            | RoomId::Bathroom => None,
+            RoomId::Lounge if local.x >= 0.0 => Some(Self::LoungeLeft),
+            RoomId::Lounge => Some(Self::LoungeRight),
+            // Someone in bed is not a night-light trigger.
+            RoomId::Bedroom if (local - BED.0).abs().cmple(BED.1 * 0.5).all() => None,
+            RoomId::Bedroom | RoomId::Ensuite => Some(Self::Bedroom),
+            _ => None,
         }
     }
 }
@@ -156,15 +152,14 @@ enum Reading {
     Unknown,
 }
 
-fn readings(frame: &Frame, origin: [f32; 2], since: Instant, now: Instant) -> [Reading; 5] {
+fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [Reading; 5] {
     let mut occupied = [None; 5];
     for (track, &seen) in frame.tracks.iter().zip(&frame.seen) {
-        let [x, y] = track.position;
         if now.saturating_duration_since(seen) < STALE
-            && let Some(zone) = Zone::locate([x + origin[0], origin[1] - y])
+            && let Some(zone) = Zone::locate(origin + track.position * vec2(1.0, -1.0))
         {
             let last = &mut occupied[zone as usize];
-            *last = Some(last.map_or(seen, |previous: Instant| previous.max(seen)));
+            *last = (*last).max(Some(seen));
         }
     }
     Zone::ALL.map(|zone| match occupied[zone as usize] {
@@ -261,8 +256,7 @@ impl Visit {
         None
     }
 
-    fn drive(&mut self, action: Option<Action>, actual: Option<bool>, now: Instant) -> Option<Action> {
-        let action = action?;
+    fn drive(&mut self, action: Action, actual: Option<bool>, now: Instant) -> Option<Action> {
         let on = action.powered();
         let acknowledged = actual == Some(on);
         if acknowledged {
@@ -272,8 +266,7 @@ impl Visit {
             // A missing light is not evidence it needs to be turned on.
             return None;
         }
-        let retry = self.attempt.as_mut().filter(|attempt| attempt.action == action);
-        if let Some(retry) = retry {
+        if let Some(retry) = self.attempt.as_mut().filter(|attempt| attempt.action == action) {
             if !retry.due(action, now) {
                 return None;
             }

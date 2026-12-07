@@ -312,12 +312,15 @@ impl Gpu {
                 let texture = match &surface.depth {
                     Some(texture) if texture.size == size => Rc::clone(texture),
                     _ => {
-                        let texture = Texture::depth(&self.memory, [size.width, size.height])?;
+                        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+                        let texture =
+                            Texture::new(&self.memory, [size.width, size.height], images::DEPTH_FORMAT, usage)?;
                         surface.depth = Some(Rc::clone(&texture));
                         texture
                     }
                 };
-                images::prepare_depth(&self.device.raw, frame.cmd, texture.raw);
+                let layout = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
+                images::transition(&self.device.raw, frame.cmd, texture.raw, vk::ImageLayout::UNDEFINED, layout);
                 let view = texture.view;
                 frame.textures.push(texture);
                 Some(view)
@@ -355,22 +358,10 @@ impl Gpu {
         }
 
         let device = &self.device.raw;
-        let waits = outputs
-            .iter()
-            .map(|(_, out)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(out.acquire)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect::<SmallVec<[_; 4]>>();
-        let signals = outputs
-            .iter()
-            .map(|(_, out)| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(out.present)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            })
-            .collect::<SmallVec<[_; 4]>>();
+        let semaphore =
+            |raw| vk::SemaphoreSubmitInfo::default().semaphore(raw).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let waits: SmallVec<[_; 4]> = outputs.iter().map(|(_, out)| semaphore(out.acquire)).collect();
+        let signals: SmallVec<[_; 4]> = outputs.iter().map(|(_, out)| semaphore(out.present)).collect();
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(frame.cmd)];
         let submit = vk::SubmitInfo2::default()
             .wait_semaphore_infos(&waits)

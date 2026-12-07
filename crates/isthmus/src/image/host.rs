@@ -39,14 +39,7 @@ impl Image {
 
     /// Unmodified RGBA8 texels for data textures, without alpha premultiplication.
     pub fn raw_rgba8(size: [u32; 2], pixels: impl Into<Arc<[u8]>>) -> Self {
-        let pixels = pixels.into();
-        assert!(size[0] > 0 && size[1] > 0, "image dimensions must be non-zero");
-        assert_eq!(
-            Some(pixels.len()),
-            size.into_iter().try_fold(4usize, |bytes, dimension| bytes.checked_mul(dimension as usize)),
-            "RGBA8 image data has the wrong length"
-        );
-        Self { size, pixels, format: TextureFormat::Rgba8Unorm }
+        Self::data(size, TextureFormat::Rgba8Unorm, pixels)
     }
 
     /// Samples straight RGBA after filtering premultiplied pixels to avoid transparent-edge halos.
@@ -66,8 +59,8 @@ impl Image {
         let texels = texels.into();
         assert!(size[0] > 0 && size[1] > 0, "image dimensions must be non-zero");
         assert_eq!(
-            texels.len(),
-            size[0] as usize * size[1] as usize * format.texel_bytes(),
+            Some(texels.len()),
+            size.into_iter().try_fold(format.texel_bytes(), |bytes, dimension| bytes.checked_mul(dimension as usize)),
             "image data has the wrong length for its format"
         );
         Self { size, pixels: texels, format }

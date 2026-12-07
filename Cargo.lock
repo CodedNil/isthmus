@@ -1009,6 +1009,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 dependencies = [
  "libm",
+ "serde_core",
 ]
 
 [[package]]
@@ -1680,10 +1681,10 @@ name = "lares"
 version = "0.1.0"
 dependencies = [
  "android-activity",
- "bitflags",
  "calloop",
  "calloop-wayland-source",
  "futures-util",
+ "glam",
  "isthmus",
  "isthmus_2d",
  "isthmus_build",
@@ -1696,13 +1697,11 @@ dependencies = [
  "serde_json",
  "subtle",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

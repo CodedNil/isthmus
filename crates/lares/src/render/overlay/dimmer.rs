@@ -35,7 +35,7 @@ fn layer(under: Vec4, color: Vec3, opacity: f32) -> Vec4 {
     under * (1.0 - alpha) + (color * alpha).extend(alpha)
 }
 
-pub(in crate::render) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
+fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     let opening = dimmer.opening;
     let closing = dimmer.closing;
     let reveal = (1.0 - (1.0 - opening).powi(4)) * (1.0 - smooth(closing));
@@ -136,7 +136,7 @@ pub(in crate::render) fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
     (color.truncate() / color.w.max(0.001)).extend(color.w)
 }
 
-pub(in crate::render) fn draw(frame: &mut Frame<'_>, dimmer: LightDimmer) {
+pub fn draw(frame: &mut Frame<'_>, dimmer: LightDimmer) {
     if dimmer.active() {
         let margin = dimmer.radius * 3.2 + 32.0;
         let bounds = Rect::new(
@@ -146,7 +146,7 @@ pub(in crate::render) fn draw(frame: &mut Frame<'_>, dimmer: LightDimmer) {
             ),
             vec2(dimmer.rail_x.max(dimmer.anchor.x) + margin, dimmer.track.y.max(dimmer.anchor.y) + margin),
         );
-        frame.shader("level slider").bounds(bounds).paint(|frame, surface| paint(frame.globals.dimmer, surface.pixel));
+        frame.shader("level slider").with(dimmer).bounds(bounds).paint(|_, surface| paint(dimmer, surface.pixel));
         if dimmer.fan() {
             let opacity = dimmer.opening.smoothstep(0.2, 0.95) * (1.0 - dimmer.closing);
             let center = vec2(dimmer.rail_x - dimmer.auto_left, dimmer.track.y - dimmer.radius - 8.0);

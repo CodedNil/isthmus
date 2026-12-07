@@ -6,7 +6,7 @@ use self::{
     wood::{floorboards, furniture},
 };
 use crate::{
-    home::{Kind, Material, Object},
+    home::{Kind, Object},
     render::{WALL_HEIGHT, WALL_THICKNESS},
 };
 use isthmus_2d::prelude::*;
@@ -30,7 +30,6 @@ pub const WALL_TOP: f32 = WALL_HEIGHT * HEIGHT_SCALE;
 pub struct Mark {
     pub quad: Quad,
     pub kind: Kind,
-    pub material: Material,
     pub color: Vec3,
     pub emission: Vec3,
     pub layer: u32,
@@ -41,7 +40,7 @@ pub struct Mark {
     pub plant_clearance: Vec4,
 }
 
-const BED_BLUE: Vec3 = vec3(0.036, 0.066, 0.15);
+const PAINT: Vec3 = vec3(0.94, 0.90, 0.82);
 
 impl Mark {
     pub fn new(item: Object, layer: u32) -> Self {
@@ -53,21 +52,25 @@ impl Mark {
             Kind::GlassPane => item.size.truncate().max(Vec2::splat(0.014)),
             _ => item.size.truncate().max(Vec2::splat(0.007)),
         };
-        let default = palette(item.material);
+        let wood = vec3(0.62, 0.46, 0.31);
+        let maple = vec3(0.81, 0.69, 0.53);
         let fabric = vec3(0.78, 0.74, 0.69);
         let ceramic = vec3(0.85, 0.89, 0.85);
         let charcoal = vec3(0.22, 0.24, 0.24);
         let oak = vec3(0.70, 0.50, 0.34);
         let steel = vec3(0.64, 0.66, 0.67);
-        let bulb = vec3(0.80, 0.73, 0.61);
         let round = size.x * 0.5;
         let edge = 0.023;
-        let vanity_radius = 0.066;
+        // Only pieces with volume get side faces.
         let (color, radius, volume) = match kind {
+            Kind::Box | Kind::ExteriorWall | Kind::WallFace => (PAINT, edge, true),
+            Kind::Carpet => (vec3(0.67, 0.61, 0.53), 0.0, false),
+            Kind::Floorboards => (vec3(0.48, 0.35, 0.265), 0.0, false),
+            Kind::Tile => (vec3(0.187, 0.198, 0.211), 0.0, false),
             Kind::Bed => (fabric, 0.052, true),
             Kind::Sofa | Kind::Ottoman => (fabric, 0.095, true),
             Kind::Headboard => (vec3(0.64, 0.58, 0.55), edge, true),
-            Kind::Pillow => (vec3(0.38, 0.54, 0.62), 0.054, false),
+            Kind::Pillow | Kind::KnitPillow => (vec3(0.38, 0.54, 0.62), 0.054, false),
             Kind::Rug => (vec3(0.82, 0.80, 0.73), edge, false),
             Kind::Chair => (charcoal, 0.095, true),
             Kind::DisplayShelf => (vec3(0.34, 0.26, 0.20), 0.018, true),
@@ -87,8 +90,8 @@ impl Mark {
             Kind::Shower | Kind::Toilet => (ceramic, edge, true),
             Kind::Radiator => (ceramic, 0.012, true),
             Kind::Bath => (ceramic, 0.024, true),
-            Kind::Sink => (ceramic, vanity_radius, true),
-            Kind::Vanity => (default, vanity_radius, true),
+            Kind::Sink => (ceramic, 0.066, true),
+            Kind::Vanity => (wood, 0.066, true),
             Kind::PedestalSink => (ceramic, 0.177, true),
             Kind::Boiler => (vec3(0.64, 0.67, 0.71), round, true),
             Kind::Oven => (vec3(0.29, 0.33, 0.35), edge, true),
@@ -97,18 +100,14 @@ impl Mark {
             Kind::Toaster => (steel, 0.029, true),
             Kind::Kettle => (vec3(0.88, 0.83, 0.72), round, true),
             Kind::GlassPane => (vec3(0.44, 0.65, 0.69), 0.0, true),
-            Kind::Lamp | Kind::Downlight => (bulb, round, kind == Kind::Lamp),
-            Kind::Door | Kind::EntryDoor | Kind::KitchenUpper => (default, 0.0, true),
-            Kind::Box
-            | Kind::Wardrobe
-            | Kind::Fridge
-            | Kind::Cupboard
-            | Kind::Counter
-            | Kind::DrawerUnit
-            | Kind::KitchenSink => (default, edge, true),
-            _ => (default, edge, false),
+            Kind::Lamp | Kind::Downlight => (vec3(0.80, 0.73, 0.61), round, kind == Kind::Lamp),
+            Kind::Door | Kind::EntryDoor => (wood, 0.0, true),
+            Kind::KitchenUpper => (maple, 0.0, true),
+            Kind::Wardrobe | Kind::Fridge | Kind::Cupboard => (maple, edge, true),
+            Kind::Counter | Kind::KitchenSink => (vec3(0.24, 0.25, 0.25), edge, true),
+            _ => (wood, edge, false),
         };
-        let solid = layer == WALL || (volume && layer == FURNITURE) || matches!(kind, Kind::Door | Kind::EntryDoor);
+        let solid = layer == WALL || (volume && layer == FURNITURE);
         let radius = if layer == FLOOR || layer == WALL { 0.0 } else { radius.min(size.min_element() * 0.5) };
         let height = |z: f32| z.max(0.0) * HEIGHT_SCALE;
         let (base, top) = match (layer, kind) {
@@ -119,14 +118,13 @@ impl Mark {
             _ => (height(item.pos.z - item.size.z * 0.5), height(item.pos.z + item.size.z * 0.5)),
         };
         Self {
-            quad: Quad::new(item.pos.truncate(), size, vec2(item.rotation.y, item.rotation.x)),
+            quad: Quad::new(item.pos.truncate(), size, item.axis),
             color: color * color,
             emission: item.emission_color * item.emission,
             layer,
             base,
             top,
             kind,
-            material: item.material,
             solid,
             radius,
             plant_clearance: Vec4::splat(f32::MAX),
@@ -155,7 +153,7 @@ impl Mark {
         let cover = self
             .part(Kind::Bedcover, vec2(0.0, 0.126), vec2(1.019, 0.766), self.radius)
             .span((self.top - 0.038).max(self.base), self.top + 0.007)
-            .tinted(BED_BLUE);
+            .tinted(vec3(0.036, 0.066, 0.15));
         let pillow = |side: f32| {
             self.part(Kind::BedPillow, vec2(side * 0.23, -0.380), vec2(0.42, 0.173), 0.062)
                 .span(self.top, self.top + 0.021)
@@ -208,12 +206,11 @@ impl Mark {
         let q = self.quad;
         let center = q.center + q.axis.perp() * ((q.size.y - WALL_THICKNESS) * 0.5);
         let plain = Self { solid: true, radius: 0.0, ..self };
-        let wall = palette(Material::Paint);
         [
             Self {
                 quad: Quad::new(center, q.size, q.axis),
                 layer: WALL,
-                ..plain.span(0.0, self.base).tinted(wall * wall)
+                ..plain.span(0.0, self.base).tinted(PAINT * PAINT)
             },
             Self { quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis), kind: Kind::GlassPane, ..plain },
         ]
@@ -300,30 +297,25 @@ impl Mark {
     }
 
     pub const fn is_maple(self) -> bool {
-        matches!(self.material, Material::Maple | Material::MapleHorizontal)
+        matches!(self.kind, Kind::Wardrobe | Kind::Cupboard | Kind::Fridge | Kind::KitchenUpper)
     }
 
-    pub fn is_wood(self) -> bool {
+    pub const fn is_wood(self) -> bool {
         self.is_maple()
-            || self.material == Material::Wood
-                && matches!(
-                    self.kind,
-                    Kind::Door
-                        | Kind::EntryDoor
-                        | Kind::Workstation
-                        | Kind::Table
-                        | Kind::DiningChair
-                        | Kind::DiningChairBack
-                        | Kind::Cupboard
-                        | Kind::Wardrobe
-                        | Kind::DrawerUnit
-                        | Kind::Vanity
-                        | Kind::ShoeStorage
-                        | Kind::Nightstand
-                        | Kind::Dresser
-                        | Kind::PurifierTable
-                        | Kind::PurifierLeg
-                )
+            || matches!(
+                self.kind,
+                Kind::Door
+                    | Kind::EntryDoor
+                    | Kind::Workstation
+                    | Kind::Table
+                    | Kind::DiningChair
+                    | Kind::DiningChairBack
+                    | Kind::Vanity
+                    | Kind::ShoeStorage
+                    | Kind::Nightstand
+                    | Kind::Dresser
+                    | Kind::PurifierTable
+            )
     }
 
     pub fn distance(self, point: Vec2) -> f32 {
@@ -338,20 +330,6 @@ impl Mark {
                 distance
             }
         }
-    }
-}
-
-const fn palette(material: Material) -> Vec3 {
-    match material {
-        Material::Carpet => vec3(0.67, 0.61, 0.53),
-        Material::Floorboards => vec3(0.48, 0.35, 0.265),
-        Material::Tile => vec3(0.187, 0.198, 0.211),
-        Material::Paint => vec3(0.94, 0.90, 0.82),
-        Material::Ceramic => vec3(0.85, 0.85, 0.80),
-        Material::Maple | Material::MapleHorizontal => vec3(0.81, 0.69, 0.53),
-        Material::Stone => vec3(0.24, 0.25, 0.25),
-        Material::Metal => vec3(0.43, 0.49, 0.51),
-        _ => vec3(0.62, 0.46, 0.31),
     }
 }
 
@@ -391,14 +369,13 @@ pub(super) fn grain(point: Vec2, frequency: f32, pixel: f32) -> f32 {
 }
 
 pub fn floor_sample(mark: Mark, p: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4, f32) {
-    match mark.material {
-        Material::Floorboards => {
+    match mark.kind {
+        Kind::Floorboards => {
             let (albedo, sheen) = floorboards(mark.color, p, lean, pixel);
             (albedo, Vec4::ZERO, sheen)
         }
-        Material::Tile => tile(mark.color, p, lean, pixel),
-        Material::Carpet => (mark.color * pile(p, pixel, false), Vec4::ZERO, 0.0),
-        _ => (mark.color, Vec4::ZERO, 0.0),
+        Kind::Tile => tile(mark.color, p, lean, pixel),
+        _ => (mark.color * pile(p, pixel, false), Vec4::ZERO, 0.0),
     }
 }
 
@@ -429,7 +406,7 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
         let from = mark.plant_clearance.xy() - cap_sweep.max(Vec2::ZERO);
         let to = mark.plant_clearance.zw() + cap_sweep.min(Vec2::ZERO);
         let clearance = (from.extend(to.x).extend(to.y) / size).max(Vec4::splat(0.08));
-        return (paint_plant(mark.kind, mark.material, p / size, pixel / size, q.axis, clearance), Vec4::ZERO);
+        return (paint_plant(mark.kind, p / size, pixel / size, q.axis, clearance), Vec4::ZERO);
     }
     let uv = p / q.size;
     let rim = band(distance + 0.018, 0.006, pixel);
@@ -482,10 +459,10 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let piping = band(distance + 0.009, 0.0018, pixel);
             color = mark.color * (1.03 - 0.16 * bevel - 0.13 * piping) * woven(p, pixel, 0.0096);
         }
-        Kind::Pillow => {
+        Kind::Pillow | Kind::KnitPillow => {
             let puff = (1.0 + distance / (q.size.y * 0.48)).clamp(0.0, 1.0);
             let seam = band(distance + 0.011, 0.0017, pixel);
-            let fabric = if mark.material == Material::Knit {
+            let fabric = if mark.kind == Kind::KnitPillow {
                 color * vec3(0.67, 0.89, 0.95) * knit(p, pixel)
             } else {
                 let fold = (p.x * 51.0 + p.y * 21.0).sin();

@@ -1,9 +1,6 @@
 use super::{
     CLUSTER_TOPIC, MusicResult, PlaylistId, REQUEST_TIMEOUT, parse_id,
-    proto::{
-        connect::{Cluster, ClusterUpdate},
-        playlist_edit::{OperationKind, PlaylistNotification},
-    },
+    proto::{Cluster, ClusterUpdate, OperationKind, PlaylistNotification},
     session::Session,
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -330,7 +327,7 @@ mod tests {
 
     #[test]
     fn dealer_payload() {
-        use super::super::proto::connect::{PlayerState, ProvidedTrack};
+        use super::super::proto::{PlayerState, ProvidedTrack};
 
         let cluster = Cluster {
             active_device_id: "phone".into(),

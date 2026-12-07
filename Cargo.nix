@@ -3116,6 +3116,12 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
           }
+          {
+            name = "serde_core";
+            packageId = "serde_core";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "all-types" = [ "float-types" "integer-types" "size-types" ];
@@ -3140,7 +3146,7 @@ rec {
           "speedy-08" = [ "dep:speedy-08" ];
           "zerocopy-08" = [ "dep:zerocopy-08" "dep:zerocopy-derive-08" ];
         };
-        resolvedDefaultFeatures = [ "f64" "i32" "libm" "std" "u32" ];
+        resolvedDefaultFeatures = [ "all-types" "default" "f64" "float-types" "i16" "i32" "i64" "i8" "integer-types" "isize" "libm" "serde" "size-types" "std" "u16" "u32" "u64" "u8" "usize" ];
       };
       "gpu-allocator" = rec {
         crateName = "gpu-allocator";
@@ -5327,11 +5333,6 @@ rec {
             features = [ "native-activity" ];
           }
           {
-            name = "bitflags";
-            packageId = "bitflags";
-            optional = true;
-          }
-          {
             name = "calloop";
             packageId = "calloop";
             optional = true;
@@ -5348,6 +5349,11 @@ rec {
             packageId = "futures-util";
             usesDefaultFeatures = false;
             features = [ "sink" "std" ];
+          }
+          {
+            name = "glam";
+            packageId = "glam";
+            features = [ "serde" ];
           }
           {
             name = "isthmus";
@@ -5417,14 +5423,7 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "macros" "net" "rt-multi-thread" "sync" "time" "io-util" ];
-          }
-          {
-            name = "tokio-rustls";
-            packageId = "tokio-rustls";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "aws_lc_rs" "tls12" ];
+            features = [ "macros" "net" "rt-multi-thread" "sync" "time" ];
           }
           {
             name = "tokio-tungstenite";
@@ -5454,11 +5453,6 @@ rec {
             target = { target, features }: (!("android" == target."os" or null));
             features = [ "client" "staging" "unstable" ];
           }
-          {
-            name = "webpki-roots";
-            packageId = "webpki-roots 1.0.12";
-            optional = true;
-          }
         ];
         buildDependencies = [
           {
@@ -5468,7 +5462,7 @@ rec {
           }
         ];
         features = {
-          "client" = [ "dep:isthmus" "dep:isthmus_2d" "dep:isthmus_build" "dep:bitflags" "dep:reqwest" "dep:jiff" "dep:tokio-rustls" "dep:webpki-roots" "dep:calloop" "dep:calloop-wayland-source" "dep:wayland-client" "dep:wayland-protocols" "dep:android-activity" "dep:ndk" "dep:ndk-sys" "dep:raw-window-handle" ];
+          "client" = [ "dep:isthmus" "dep:isthmus_2d" "dep:isthmus_build" "dep:reqwest" "dep:jiff" "tokio-tungstenite/rustls-tls-webpki-roots" "dep:calloop" "dep:calloop-wayland-source" "dep:wayland-client" "dep:wayland-protocols" "dep:android-activity" "dep:ndk" "dep:ndk-sys" "dep:raw-window-handle" ];
           "default" = [ "server" "client" ];
           "server" = [ "dep:jiff" "dep:subtle" "jiff/tzdb-zoneinfo" ];
         };

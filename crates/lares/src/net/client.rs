@@ -1,11 +1,12 @@
 //! The plan receives light and radar updates over one WebSocket.
 use super::{
-    Command, Snapshot, Update, access_token, server_address,
+    Command, LOCAL_ADDRESS, LevelCommand, Purifier, Snapshot, Update, access_token,
     tracks::Track,
-    websocket::{Message, Socket, invalid},
+    websocket::{Socket, invalid},
 };
 use reqwest::Url;
 use std::{
+    env,
     io::{self, Write},
     time::Duration,
 };
@@ -15,79 +16,46 @@ use tokio::{
 };
 use tracing::warn;
 
-pub(crate) struct Connection {
+pub struct Connection {
     pub lights: watch::Receiver<Snapshot>,
     pub tracks: watch::Receiver<Vec<Track>>,
     pub commands: mpsc::Sender<Command>,
 }
 
-struct Endpoint {
-    authority: String,
-    tls_host: Option<String>,
-    token: Option<String>,
+/// The server's URL with its port, which defaults to 8765 for a bare host.
+fn endpoint(address: &str) -> io::Result<String> {
+    let bare = !address.contains("://");
+    let url = Url::parse(&if bare { format!("ws://{address}") } else { address.to_owned() })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let (scheme, authority) = (url.scheme(), url.authority());
+    let root = format!("{scheme}://{authority}/");
+    if !matches!(scheme, "ws" | "wss") || authority.contains('@') || url.as_str() != root {
+        return Err(invalid("LARES_SERVER_ADDR needs a host:port or a ws:// or wss:// URL at the root path"));
+    }
+    let explicit = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok());
+    let port = if bare { explicit.unwrap_or(8765) } else { url.port_or_known_default().unwrap_or_default() };
+    Ok(format!("{scheme}://{}:{port}/", url.host_str().unwrap_or_default()))
 }
 
-impl Endpoint {
-    fn load() -> io::Result<Self> {
-        let mut endpoint = Self::parse(&server_address())?;
-        endpoint.token = access_token().map_err(|error| {
-            io::Error::new(error.kind(), format!("could not load the Lares access token ({error})"))
-        })?;
-        Ok(endpoint)
-    }
-
-    fn parse(address: &str) -> io::Result<Self> {
-        let (url, bare_port) = if address.contains("://") {
-            (Url::parse(address), None)
-        } else {
-            let port = address.rsplit_once(':').and_then(|(_, port)| port.parse().ok()).unwrap_or(8765);
-            (Url::parse(&format!("ws://{address}")), Some(port))
-        };
-        let url = url.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        let host = url.host_str().ok_or_else(|| invalid("LARES_SERVER_ADDR needs a host"))?;
-        if !matches!(url.scheme(), "ws" | "wss")
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(invalid("LARES_SERVER_ADDR needs a host:port or a ws:// or wss:// URL at the root path"));
-        }
-        let port = bare_port.or_else(|| url.port_or_known_default()).expect("WebSocket schemes have default ports");
-        Ok(Self {
-            authority: format!("{host}:{port}"),
-            tls_host: (url.scheme() == "wss").then(|| host.to_owned()),
-            token: None,
-        })
-    }
-
-    async fn connect(&self) -> io::Result<Socket> {
-        let token = self.token.as_deref();
-        match self.tls_host.as_deref() {
-            Some(host) => Socket::connect_tls(&self.authority, host, "/", token).await,
-            None => Socket::connect_at(&self.authority, "/", token).await,
-        }
-    }
-}
-
-pub(crate) fn subscribe() -> Connection {
+pub fn subscribe() -> Connection {
     let (lights, light_updates) = watch::channel(Snapshot::default());
     let (tracks, track_updates) = watch::channel(Vec::new());
     let (commands, mut incoming) = mpsc::channel(16);
     tokio::spawn(async move {
-        let Ok(endpoint) =
-            Endpoint::load().inspect_err(|error| warn!(%error, "could not configure the Lares server connection"))
+        let address = env::var("LARES_SERVER_ADDR").unwrap_or_else(|_| LOCAL_ADDRESS.to_owned());
+        let configured = endpoint(&address).and_then(|url| Ok((url, access_token()?)));
+        let Ok((url, token)) =
+            configured.inspect_err(|error| warn!(%error, "could not configure the Lares server connection"))
         else {
             return;
         };
         let reconnect = async {
             let mut last_failure = None;
             loop {
-                let failure =
-                    follow(&endpoint, &lights, &tracks, &mut incoming).await.err().map(|error| error.to_string());
+                let failure = follow(&url, token.as_deref(), &lights, &tracks, &mut incoming).await;
+                let failure = failure.err().map(|error| error.to_string());
                 if let Some(error) = failure.as_ref().filter(|_| failure != last_failure) {
-                    warn!(server = %endpoint.authority, %error, "Lares server connection failed");
+                    warn!(server = %url, %error, "Lares server connection failed");
                 }
                 last_failure = failure;
                 lights.send_replace(Snapshot::default());
@@ -101,43 +69,41 @@ pub(crate) fn subscribe() -> Connection {
 }
 
 async fn follow(
-    endpoint: &Endpoint,
+    url: &str,
+    token: Option<&str>,
     lights: &watch::Sender<Snapshot>,
     tracks: &watch::Sender<Vec<Track>>,
     incoming: &mut mpsc::Receiver<Command>,
 ) -> io::Result<()> {
-    let mut socket = timeout(Duration::from_secs(5), endpoint.connect()).await??;
+    let mut socket = timeout(Duration::from_secs(5), Socket::connect(url, token)).await??;
     while incoming.try_recv().is_ok() {}
     loop {
-        let packet = tokio::select! {
-            message = socket.message() => message?,
+        tokio::select! {
+            text = socket.next() => {
+                let Some(text) = text? else { return Ok(()) };
+                match serde_json::from_str(&text)? {
+                    Update::Snapshot(snapshot) => drop(lights.send_replace(snapshot)),
+                    Update::Presence(current) => drop(tracks.send_replace(current)),
+                }
+            }
             Some(command) = incoming.recv() => {
-                let known = match &command {
-                    Command::LevelCommand(device) => lights.borrow().adjustable(&device.group),
-                    Command::StopHeater => lights.borrow().heater.heating(),
+                let available = {
+                    let home = lights.borrow();
+                    match &command {
+                        Command::StopHeater => home.heater.heating(),
+                        Command::Level(LevelCommand { group, .. }) => Purifier::from_entity(group)
+                            .map_or_else(|| home.light(group).is_some(), |fan| home.fans[fan as usize].available()),
+                    }
                 };
-                if known {
+                if available {
                     socket.json(&command).await?;
                 }
-                continue;
             }
-        };
-        match packet {
-            Message::Text(text) => match serde_json::from_str::<Update>(&text)? {
-                Update::Snapshot(snapshot) => {
-                    lights.send_replace(snapshot);
-                }
-                Update::Presence { tracks: current } => {
-                    tracks.send_replace(current);
-                }
-            },
-            Message::Ping => socket.flush().await?,
-            Message::Pong => {}
-            Message::Close => return socket.flush().await,
         }
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub async fn list_lights() -> io::Result<()> {
     let mut state = subscribe().lights;
     let snapshot = timeout(Duration::from_secs(20), state.wait_for(|snapshot| snapshot.connected))
@@ -153,24 +119,22 @@ pub async fn list_lights() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Endpoint;
+    use super::endpoint;
     use std::io::ErrorKind;
 
     #[test]
     fn server_address() {
-        for (input, authority, tls_host) in [
-            ("example.test", "example.test:8765", None),
-            ("example.test:80", "example.test:80", None),
-            ("ws://[::1]:8765", "[::1]:8765", None),
-            ("wss://example.test", "example.test:443", Some("example.test")),
-            ("wss://example.test:8443/", "example.test:8443", Some("example.test")),
+        for (input, url) in [
+            ("example.test", "ws://example.test:8765/"),
+            ("example.test:80", "ws://example.test:80/"),
+            ("ws://[::1]:8765", "ws://[::1]:8765/"),
+            ("wss://example.test", "wss://example.test:443/"),
+            ("wss://example.test:8443/", "wss://example.test:8443/"),
         ] {
-            let endpoint = Endpoint::parse(input).unwrap();
-            assert_eq!(endpoint.authority, authority);
-            assert_eq!(endpoint.tls_host.as_deref(), tls_host);
+            assert_eq!(endpoint(input).unwrap(), url);
         }
         for input in ["https://example.test", "ws://token@example.test", "wss://example.test/proxy"] {
-            assert!(matches!(Endpoint::parse(input), Err(error) if error.kind() == ErrorKind::InvalidData));
+            assert!(matches!(endpoint(input), Err(error) if error.kind() == ErrorKind::InvalidData));
         }
     }
 }

@@ -1,8 +1,5 @@
 //! The Android app: a native activity whose window Lares draws into, panned with one finger and zoomed by pinching.
-use super::{
-    App,
-    runtime::{Runtime, background},
-};
+use super::{App, runtime::Runtime};
 use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
     input::{InputEvent, MotionAction},
@@ -13,7 +10,7 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::{
     ffi::CString,
     io::{self, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::error;
 
@@ -76,10 +73,10 @@ fn touch(app: &mut App, spread: &mut Option<f32>, event: &InputEvent<'_>, viewpo
     match motion.action() {
         MotionAction::Down => {
             app.pointer_moved(point(0), viewport);
-            app.pointer_pressed();
+            app.press(Instant::now());
         }
         MotionAction::PointerDown => {
-            app.pointer_cancelled();
+            app.release(Instant::now(), false);
             if motion.pointer_count() >= 2 {
                 *spread = Some(point(1).distance(point(0)));
             }
@@ -105,16 +102,12 @@ fn touch(app: &mut App, spread: &mut Option<f32>, event: &InputEvent<'_>, viewpo
             let remaining = usize::from(lifted == 0);
             if motion.pointer_count() > remaining {
                 app.pointer_moved(point(remaining), viewport);
-                app.pointer_pan();
+                app.begin_pan();
             }
         }
         action @ (MotionAction::Up | MotionAction::Cancel) => {
             *spread = None;
-            if matches!(action, MotionAction::Up) {
-                app.pointer_released();
-            } else {
-                app.pointer_cancelled();
-            }
+            app.release(Instant::now(), matches!(action, MotionAction::Up));
         }
         _ => {}
     }
@@ -131,7 +124,7 @@ fn android_main(app: AndroidApp) {
         .with_writer(Logcat::default)
         .try_init();
     let cache = app.internal_data_path().map(|directory| directory.join("pipelines.bin"));
-    let background = match background() {
+    let background = match tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() {
         Ok(background) => background,
         Err(error) => {
             error!(%error, "could not start the network runtime");
@@ -172,7 +165,8 @@ fn android_main(app: AndroidApp) {
         if let Ok(mut events) = app.input_events_iter() {
             // Input asks for a frame at once, as the desktop app does, rather than at the idle refresh.
             while events.next(|event| {
-                active.input(false, |app| touch(app, &mut spread, event, viewport));
+                touch(&mut active.app, &mut spread, event, viewport);
+                active.redraw();
                 InputStatus::Handled
             }) {}
         }

@@ -1,5 +1,5 @@
 //! Solar direction from NOAA's equations (<https://gml.noaa.gov/grad/solcalc/solareqns.PDF>).
-use crate::render::light::photometry;
+use super::photometry;
 use core::{f32::consts::PI, f64::consts::TAU};
 use isthmus::{
     ShaderData,
@@ -7,6 +7,12 @@ use isthmus::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Deliberately coarse, with longitude east-positive.
+pub const LATITUDE: f64 = 52.5;
+pub const LONGITUDE: f64 = -1.5;
+/// Clockwise from screen-up.
+const NORTH_DEGREES: f64 = 100.0;
 
 #[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Sun {
@@ -16,50 +22,27 @@ pub struct Sun {
     pub sky: Vec3,
 }
 
-/// Longitude is east-positive and north rotates clockwise from screen-up; the default is deliberately coarse.
-#[derive(Clone, Copy)]
-pub struct SunSettings {
-    pub latitude: f64,
-    pub longitude: f64,
-    pub north_degrees: f64,
-}
-
-impl Default for SunSettings {
-    fn default() -> Self {
-        Self { latitude: 52.5, longitude: -1.5, north_degrees: 100.0 }
-    }
-}
-
 impl Sun {
-    pub fn at_utc(unix_seconds: f64, settings: SunSettings) -> Self {
-        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
-        let unix_seconds = finite(unix_seconds);
+    pub fn at_utc(unix_seconds: f64) -> Self {
         let timestamp = Timestamp::from_second(unix_seconds.floor() as i64).unwrap_or(Timestamp::UNIX_EPOCH);
         let date = TimeZone::UTC.to_datetime(timestamp).date();
         let day = date.day_of_year() - 1;
         let hour = unix_seconds.rem_euclid(86_400.0) / 3600.0;
         let gamma = TAU / f64::from(date.days_in_year()) * (f64::from(day) + (hour - 12.0) / 24.0);
-        let (sin, cos) = gamma.sin_cos();
-        let (sin2, cos2) = (gamma * 2.0).sin_cos();
-        let (sin3, cos3) = (gamma * 3.0).sin_cos();
+        let [(sin, cos), (sin2, cos2), (sin3, cos3)] = [1.0, 2.0, 3.0].map(|harmonic| (gamma * harmonic).sin_cos());
         let equation = 229.18 * (0.000_075 + 0.001_868 * cos - 0.032_077 * sin - 0.014_615 * cos2 - 0.040_849 * sin2);
         let declination = 0.006_918 - 0.399_912 * cos + 0.070_257 * sin - 0.006_758 * cos2 + 0.000_907 * sin2
             - 0.002_697 * cos3
             + 0.001_48 * sin3;
-        let latitude = finite(settings.latitude).clamp(-90.0, 90.0);
-        let longitude = finite(settings.longitude).rem_euclid(360.0);
-        let north = finite(settings.north_degrees);
-        let angle = (hour * 15.0 + equation * 0.25 + longitude - 180.0).to_radians();
-        let (sin_h, cos_h) = angle.sin_cos();
+        let (sin_h, cos_h) = (hour * 15.0 + equation * 0.25 + LONGITUDE - 180.0).to_radians().sin_cos();
         let (sin_d, cos_d) = declination.sin_cos();
-        let (sin_l, cos_l) = latitude.to_radians().sin_cos();
+        let (sin_l, cos_l) = LATITUDE.to_radians().sin_cos();
         let east = -cos_d * sin_h;
-        let northward = cos_l * sin_d - sin_l * cos_d * cos_h;
+        let north = cos_l * sin_d - sin_l * cos_d * cos_h;
         let up = sin_l * sin_d + cos_l * cos_d * cos_h;
-        let (sin_n, cos_n) = north.to_radians().sin_cos();
+        let (sin_n, cos_n) = NORTH_DEGREES.to_radians().sin_cos();
         let direction =
-            vec3((east * cos_n + northward * sin_n) as f32, (east * sin_n - northward * cos_n) as f32, up as f32)
-                .normalize();
+            vec3((east * cos_n + north * sin_n) as f32, (east * sin_n - north * cos_n) as f32, up as f32).normalize();
         let elevation = direction.z;
         let daylight = (elevation + 0.10).smoothstep(0.0, 0.55);
         let (beam_lux, diffuse_lux) = photometry::clear_sky(elevation, f32::from(day));
@@ -70,11 +53,10 @@ impl Sun {
         } else {
             photometry::daylight(4000.0 + (warmth - 0.4) * 3000.0)
         };
-        let radiance = direct_white * (beam_lux / photometry::UNITS);
         // The cached sky integrates to 0.85*pi on a horizontal receiver; scaled to diffuse horizontal lux.
         let sky = vec3(0.0015, 0.0025, 0.006) * (1.0 - daylight)
             + photometry::daylight(10000.0) * (diffuse_lux / (0.85 * PI * photometry::UNITS));
-        Self { direction, radiance, sky }
+        Self { direction, radiance: direct_white * (beam_lux / photometry::UNITS), sky }
     }
 }
 
@@ -85,29 +67,19 @@ pub fn utc_now() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::render::light::sun::*;
-    const EQUINOX: f64 = 1_773_964_800.0; // 2026-03-20 00:00 UTC
+    use super::*;
 
     #[test]
     fn sun_position() {
-        let settings = SunSettings { latitude: 0.0, longitude: 0.0, north_degrees: 0.0 };
-        let morning = Sun::at_utc(EQUINOX + 8.0 * 3600.0, settings);
-        let noon = Sun::at_utc(EQUINOX + 12.0 * 3600.0, settings);
-        let evening = Sun::at_utc(EQUINOX + 16.0 * 3600.0, settings);
-        let night = Sun::at_utc(EQUINOX, settings);
-        assert!(morning.direction.x > 0.5 && evening.direction.x < -0.5);
-        assert!(noon.direction.z > 0.99);
-        assert!(night.direction.z < 0.0 && night.radiance == Vec3::ZERO);
-        assert!(night.sky.max_element() < 0.01);
-        let rotated = Sun::at_utc(EQUINOX + 8.0 * 3600.0, SunSettings { north_degrees: 90.0, ..settings });
-        assert!((rotated.direction.y - morning.direction.x).abs() < 0.001);
-
-        let settings = SunSettings::default();
-        let summer = Sun::at_utc(1_782_000_000.0 + 12.0 * 3600.0, settings); // June 21
-        let winter = Sun::at_utc(1_797_811_200.0 + 12.0 * 3600.0, settings); // December 21
+        const EQUINOX: f64 = 1_773_964_800.0; // 2026-03-20 00:00 UTC
+        let [night, morning, noon, evening] = [0.0, 8.0, 12.0, 16.0].map(|hour| Sun::at_utc(EQUINOX + hour * 3600.0));
+        // North is 100° clockwise from up the screen, so east is down it and slightly left.
+        let east = Vec3::new(-0.173_65, 0.984_81, 0.0);
+        assert!(morning.direction.dot(east) > 0.5 && evening.direction.dot(east) < -0.5);
+        // The equinox sun culminates at the colatitude.
+        assert!((noon.direction.z - 37.5f32.to_radians().sin()).abs() < 0.02);
+        assert!(night.direction.z < 0.0 && night.radiance == Vec3::ZERO && night.sky.max_element() < 0.01);
+        let [summer, winter] = [1_782_000_000.0, 1_797_811_200.0].map(|day| Sun::at_utc(day + 12.0 * 3600.0));
         assert!(summer.direction.z > winter.direction.z + 0.4);
-        let west =
-            Sun::at_utc(EQUINOX + 12.0 * 3600.0, SunSettings { longitude: -90.0, north_degrees: 0.0, ..settings });
-        assert!(west.direction.x > 0.8);
     }
 }

@@ -1,7 +1,7 @@
 use super::{LyricLine, LyricSegment, Lyrics, Timing, fragment_timing, separate};
 use crate::music::{
     MusicResult,
-    spotify::proto::lyrics::{Line, SpotifyLyrics},
+    spotify::proto::{Line, SpotifyLyrics},
 };
 use core::ops::Range;
 

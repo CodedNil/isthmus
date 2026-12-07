@@ -198,7 +198,7 @@ mod tests {
     use super::*;
     use crate::music::{
         TrackRuntime,
-        spotify::proto::lyrics::{Line, Sheet, SpotifyLyrics, SyncData},
+        spotify::proto::{Line, Sheet, SpotifyLyrics, SyncData},
     };
     use apple::parse_ttml;
     use prost::Message;
