@@ -20,11 +20,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, mover)| {
-                    mover
-                        .pointer_distance(&self.scene.objects[mover.index()], ground, sweep)
-                        .map(|distance| (index, distance))
+                    let distance = mover.pointer_distance(&self.scene.objects[mover.index()], ground, sweep)?;
+                    (distance <= radius).then_some((index, distance))
                 })
-                .filter(|&(_, distance)| distance <= radius)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(index, _)| index)
         });

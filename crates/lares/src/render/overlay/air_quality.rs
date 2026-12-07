@@ -8,8 +8,7 @@ use crate::{
     net::Purifier,
     render::{Globals, Perspective, Scene},
 };
-use isthmus::prelude::*;
-use isthmus_2d::Rect;
+use isthmus_2d::prelude::*;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderData)]
 pub struct Hover {
@@ -77,7 +76,7 @@ pub(in crate::render) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Glo
     let fan = Purifier::ALL[hover.slot as usize];
     let Some((center, radius)) = anchor(scene, fan, globals.camera, size) else { return };
     let Some(graph) = layout(center, radius, size, opacity) else { return };
-    graph.draw_panel(frame, opacity);
+    history::panel(frame, graph.panel, opacity);
 
     let reading = &scene.particulates[fan as usize];
     let extent = graph.panel.size();
@@ -129,13 +128,12 @@ pub(in crate::render) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Glo
     draw_text(frame, caption.at(vec2(left, caption_y)), ink);
     draw_text(frame, scale.right(vec2(right, caption_y)), ink);
 
-    let speed = scene.purifier_speed(fan);
-    let fan_status = match (scene.purifier_in_auto(fan), speed) {
-        (true, Some(level)) => format!("Auto · {:.0}%", level * 100.0),
-        (true, None) => "Auto · speed unavailable".into(),
-        (false, Some(level)) if level > 0.0 => format!("Fan · {:.0}%", level * 100.0),
-        (false, Some(_)) => "Fan off".into(),
-        (false, None) => "Fan unavailable".into(),
+    let auto = scene.purifier_in_auto(fan);
+    let fan_status = match scene.purifier_speed(fan) {
+        Some(level) if auto || level > 0.0 => format!("{} · {:.0}%", if auto { "Auto" } else { "Fan" }, level * 100.0),
+        Some(_) => "Fan off".into(),
+        None if auto => "Auto · speed unavailable".into(),
+        None => "Fan unavailable".into(),
     };
     let footer = top + extent.y * 0.935;
     let status = fit_line(&fan_status, label_size, 570.0, half_width);

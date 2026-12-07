@@ -7,8 +7,7 @@ use crate::{
         surface::{FURNITURE, HEIGHT_SCALE, Mark},
     },
 };
-use isthmus::prelude::*;
-use isthmus_2d::Rect;
+use isthmus_2d::prelude::*;
 
 struct Jet {
     mouth: Vec2,
@@ -91,9 +90,8 @@ pub(in crate::render) fn draw(
 }
 
 pub fn visible_levels(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> Vec3 {
-    let mut visible = Vec3::ZERO;
-    for (index, jet) in jets(scene, camera, viewport, levels) {
+    jets(scene, camera, viewport, levels).fold(Vec3::ZERO, |mut visible, (index, jet)| {
         visible[index] = jet.strength;
-    }
-    visible
+        visible
+    })
 }

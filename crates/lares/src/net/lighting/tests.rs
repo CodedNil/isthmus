@@ -39,14 +39,14 @@ fn position_and_health_are_independent() {
         seen: vec![now, now],
         coverage: [Coverage::Tracking(now), Coverage::Empty(now + Duration::from_secs(30)), Coverage::Unknown],
     };
-    assert_eq!(readings(&frame, origin, now), [
+    assert_eq!(readings(&frame, origin, now, now), [
         Reading::Unknown,
         Reading::Occupied(now),
         Reading::Occupied(now),
         Reading::Empty,
         Reading::Unknown,
     ]);
-    assert_eq!(readings(&frame, origin, now + STALE), [Reading::Unknown; 5]);
+    assert_eq!(readings(&frame, origin, now, now + STALE), [Reading::Unknown; 5]);
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
     assert_eq!(visit.desired(Reading::Occupied(start), start + ARRIVAL, action), None);
     let arrived = start + ARRIVAL;
     let on = visit.desired(Reading::Occupied(arrived), arrived, action);
-    assert_eq!(visit.drive(on, Some(false), arrived), Some((action().unwrap(), false)));
+    assert_eq!(visit.drive(on, Some(false), arrived), action());
     assert_eq!(visit.drive(on, Some(true), arrived + RETRY), None);
 
     let away = arrived + Duration::from_secs(2);
@@ -67,9 +67,9 @@ fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
     assert_eq!(visit.desired(Reading::Empty, away, action), None);
     let off = visit.desired(Reading::Empty, away + DEPARTURE, action);
     let due = away + DEPARTURE;
-    assert_eq!(visit.drive(off, Some(true), due), Some((Action::Off, false)));
+    assert_eq!(visit.drive(off, Some(true), due), Some(Action::Off));
     assert_eq!(visit.drive(off, None, due + RETRY - Duration::from_millis(1)), None);
-    assert_eq!(visit.drive(off, None, due + RETRY), Some((Action::Off, true)));
+    assert_eq!(visit.drive(off, None, due + RETRY), Some(Action::Off));
     assert_eq!(visit.drive(off, Some(true), due + RETRY * 2), None);
     assert_eq!(visit.drive(off, Some(false), due + RETRY * 2), None);
     assert!(!visit.managed);

@@ -1,8 +1,7 @@
 //! Desk heater airflow, power display and shutoff control.
 use super::{Frame, draw_text};
 use crate::render::{Perspective, Scene, surface::coverage};
-use isthmus::prelude::*;
-use isthmus_2d::{Line, Rect, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 fn cap(scene: &Scene, camera: Perspective, viewport: Vec2) -> Option<(Vec2, f32)> {
     let (center, radius) = scene.control_marker(camera, scene.heater?);

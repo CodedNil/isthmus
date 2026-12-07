@@ -2,8 +2,7 @@
 use super::{coverage, hash};
 use crate::home::{Kind, Material};
 use core::f32::consts::TAU;
-use isthmus::prelude::*;
-use isthmus_2d::{Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 const GOLDEN_ANGLE: f32 = 2.399_963;
 const GREEN: Vec3 = vec3(0.047, 0.16, 0.058);
@@ -69,7 +68,20 @@ impl Botanical {
     }
 
     /// A pointed leaf, fuller toward the stem when `taper` is positive.
-    fn leaf(&mut self, root: Vec2, tip: Vec2, half_width: f32, taper: f32, color: Vec3, vein: f32, variegation: f32) {
+    fn leaf(&mut self, root: Vec2, tip: Vec2, half_width: f32, taper: f32, color: Vec3, vein: f32) {
+        self.variegated_leaf(root, tip, half_width, taper, color, vein, 0.0);
+    }
+
+    fn variegated_leaf(
+        &mut self,
+        root: Vec2,
+        tip: Vec2,
+        half_width: f32,
+        taper: f32,
+        color: Vec3,
+        vein: f32,
+        variegation: f32,
+    ) {
         let blade = tip - root;
         let length = blade.length();
         let axis = blade / length;
@@ -124,20 +136,20 @@ fn tree(brush: &mut Botanical) {
     brush.pot(0.114, BLACK_POT);
     let trunk = vec2(0.027, -0.037);
     brush.stem(Vec2::ZERO, trunk, 0.021, TWIG * 0.66);
-    for i in 0..8 {
-        let n = i as f32;
+    let branch = |n: f32| {
         let seed = hash(vec2(n, 6.8));
         let axis = Vec2::from_angle(n * GOLDEN_ANGLE + seed * 0.62);
-        let end = axis * (0.062 + seed * 0.28);
+        (seed, axis, axis * (0.062 + seed * 0.28))
+    };
+    for i in 0..8 {
+        let (seed, axis, end) = branch(i as f32);
         let elbow = trunk.lerp(end, 0.48) + axis.perp() * (seed - 0.38) * 0.09;
         brush.stem(trunk, elbow, 0.010, TWIG * 0.68);
         brush.stem(elbow, end, 0.005, TWIG * 0.82);
     }
     for i in 0..8 {
         let n = i as f32;
-        let seed = hash(vec2(n, 6.8));
-        let axis = Vec2::from_angle(n * GOLDEN_ANGLE + seed * 0.62);
-        let centre = axis * (0.062 + seed * 0.28);
+        let (_, _, centre) = branch(n);
         let width = 0.081 + hash(vec2(n, 10.9)) * 0.032;
         if brush.point.distance_squared(centre) > (width + 0.15 + brush.pixel).powi(2) {
             continue;
@@ -150,15 +162,7 @@ fn tree(brush: &mut Botanical) {
             let turn = Vec2::from_angle(hash(id - 1.2) * TAU);
             let leaf = 0.043 + hash(id + 19.0) * 0.042;
             let tint = GREEN.lerp(OLIVE, variation * 0.40) * (0.65 + hash(id - 41.8) * 0.61);
-            brush.leaf(
-                start,
-                start + turn * leaf,
-                leaf * (0.21 + variation * 0.09),
-                variation * 0.65,
-                tint,
-                0.031,
-                0.0,
-            );
+            brush.leaf(start, start + turn * leaf, leaf * (0.21 + variation * 0.09), variation * 0.65, tint, 0.031);
         }
     }
 }
@@ -184,15 +188,7 @@ fn palm(brush: &mut Botanical) {
                 let side = leaflet as f32 * 2.0 - 1.0;
                 let start = spine(t + side * 0.014);
                 let bend = axis * (0.56 + t * 0.37) + axis.perp() * side * (0.83 - t * 0.42);
-                brush.leaf(
-                    start,
-                    start + bend * reach,
-                    0.006 + reach * 0.066,
-                    0.0,
-                    tint * (1.0 + side * 0.18),
-                    0.025,
-                    0.0,
-                );
+                brush.leaf(start, start + bend * reach, 0.006 + reach * 0.066, 0.0, tint * (1.0 + side * 0.18), 0.025);
             }
         }
     }
@@ -213,7 +209,6 @@ fn alocasia(brush: &mut Botanical) {
             1.35,
             GREEN * (0.84 + 0.38 * (n * 1.41).sin().abs()),
             0.10,
-            0.0,
         );
     }
 }
@@ -238,7 +233,7 @@ fn blossom(brush: &mut Botanical, color: Vec3, vase: Vec3, foliage: f32, inner_b
             let turn = Vec2::from_angle(side * (0.62 + seed * 0.75)).rotate(axis);
             let length = foliage * (0.62 + seed * 0.57);
             let green = GREEN.lerp(OLIVE, seed * 0.45) * (0.9 + seed * 0.45);
-            brush.leaf(root, root + turn * length, length * 0.28, 0.63, green, 0.034, 0.0);
+            brush.leaf(root, root + turn * length, length * 0.28, 0.63, green, 0.034);
         }
         for j in 0..3 {
             let nudge = j as f32;
@@ -269,7 +264,7 @@ fn sill_arrangement(brush: &mut Botanical) {
         let axis = Vec2::from_angle(n * GOLDEN_ANGLE);
         let stem = axis * (0.22 + 0.18 * (n * 2.2).cos().abs());
         brush.stem(Vec2::ZERO, stem, 0.009, OLIVE);
-        brush.leaf(Vec2::ZERO, stem * 0.76 + axis.perp() * 0.09, 0.022, 0.56, OLIVE, 0.038, 0.0);
+        brush.leaf(Vec2::ZERO, stem * 0.76 + axis.perp() * 0.09, 0.022, 0.56, OLIVE, 0.038);
         let pink = vec3(0.56, 0.24, 0.42).lerp(vec3(0.48, 0.40, 0.65), (n * 2.72).sin().abs());
         brush.flower(stem, 0.048, n, pink);
         brush.flower(stem * 0.86 + axis.perp() * 0.045, 0.031, n + 0.5, pink * 0.83);
@@ -284,7 +279,7 @@ fn bouquet(brush: &mut Botanical) {
         let n = i as f32;
         let axis = Vec2::from_angle(n * GOLDEN_ANGLE);
         let reach = 0.12 + hash(vec2(n, 2.9)) * 0.34;
-        brush.leaf(axis * 0.044, axis * reach, 0.026, 0.46, GREEN * 1.18, 0.026, 0.0);
+        brush.leaf(axis * 0.044, axis * reach, 0.026, 0.46, GREEN * 1.18, 0.026);
     }
     for i in 0..19 {
         let n = i as f32;
@@ -315,7 +310,7 @@ fn compact(brush: &mut Botanical, kind: Kind) {
         let reach = 0.25 + 0.19 * (n * 1.63 + 0.4).sin().abs();
         let root = axis * (0.026 + 0.044 * (n * 3.1).cos().abs());
         let tip = axis * reach + axis.perp() * (n * 1.86).sin() * 0.028;
-        brush.leaf(
+        brush.variegated_leaf(
             root,
             tip,
             width * (0.80 + 0.27 * (n + 0.74).sin().abs()),

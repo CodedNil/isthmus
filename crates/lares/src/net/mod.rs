@@ -92,28 +92,31 @@ pub(crate) enum Purifier {
 
 impl Purifier {
     pub(crate) const ALL: [Self; 2] = [Self::Lounge, Self::Bedroom];
+    const ENTITIES: [(&'static str, &'static str, &'static str); 2] = [
+        (
+            "fan.lounge_starkvind_purifier_table_fan",
+            "sensor.lounge_starkvind_purifier_table_pm2_5",
+            "binary_sensor.lounge_starkvind_purifier_table_replace_filter",
+        ),
+        (
+            "fan.bedroom_starkvind_purifier_fan",
+            "sensor.bedroom_starkvind_purifier_pm2_5",
+            "binary_sensor.bedroom_starkvind_purifier_replace_filter",
+        ),
+    ];
 
     pub(crate) const fn entity(self) -> &'static str {
-        match self {
-            Self::Lounge => "fan.lounge_starkvind_purifier_table_fan",
-            Self::Bedroom => "fan.bedroom_starkvind_purifier_fan",
-        }
+        Self::ENTITIES[self as usize].0
     }
 
     #[cfg(feature = "server")]
     pub(crate) const fn pm_entity(self) -> &'static str {
-        match self {
-            Self::Lounge => "sensor.lounge_starkvind_purifier_table_pm2_5",
-            Self::Bedroom => "sensor.bedroom_starkvind_purifier_pm2_5",
-        }
+        Self::ENTITIES[self as usize].1
     }
 
     #[cfg(feature = "server")]
     pub(crate) const fn filter_entity(self) -> &'static str {
-        match self {
-            Self::Lounge => "binary_sensor.lounge_starkvind_purifier_table_replace_filter",
-            Self::Bedroom => "binary_sensor.bedroom_starkvind_purifier_replace_filter",
-        }
+        Self::ENTITIES[self as usize].2
     }
 
     pub(crate) fn from_entity(entity: &str) -> Option<Self> {
@@ -227,4 +230,22 @@ fn access_token() -> io::Result<Option<String>> {
         return Err(websocket::invalid("invalid Lares access token"));
     }
     Ok(token)
+}
+
+#[cfg(feature = "server")]
+fn service_command(
+    id: u64,
+    domain: &str,
+    entity: impl Serialize,
+    service: &str,
+    data: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut command = serde_json::json!({
+        "id": id, "type": "call_service", "domain": domain, "service": service,
+        "target": {"entity_id": entity},
+    });
+    if let Some(data) = data {
+        command["service_data"] = data;
+    }
+    command
 }

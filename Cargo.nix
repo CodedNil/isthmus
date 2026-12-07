@@ -5338,6 +5338,12 @@ rec {
             target = { target, features }: (!("android" == target."os" or null));
           }
           {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "sink" "std" ];
+          }
+          {
             name = "isthmus";
             packageId = "isthmus";
             optional = true;
@@ -5413,6 +5419,10 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
             features = [ "aws_lc_rs" "tls12" ];
+          }
+          {
+            name = "tokio-tungstenite";
+            packageId = "tokio-tungstenite";
           }
           {
             name = "tracing";

@@ -4,8 +4,7 @@ use crate::{
     net::{AirMetric, HistorySample},
     render::{Globals, Perspective, Scene, surface::coverage},
 };
-use isthmus::prelude::*;
-use isthmus_2d::{Rect, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Overlay {
@@ -53,6 +52,10 @@ impl Layout {
         });
         Some(Self { sensor, readout, panel })
     }
+
+    fn over_readout(&self, pointer: Vec2, pad: f32) -> bool {
+        self.readout.expanded(pad).contains(pointer) || pointer.distance_squared(self.sensor) <= 121.0
+    }
 }
 
 fn cells(panel: Rect) -> [Rect; 4] {
@@ -84,18 +87,15 @@ impl Overlay {
     ) -> bool {
         let layout = Layout::new(scene, camera, size);
         let panel = layout.as_ref().and_then(|layout| layout.panel);
-        let inside = pointer.zip(layout.as_ref()).is_some_and(|(pointer, layout)| {
-            layout.readout.expanded(4.0).contains(pointer)
-                || pointer.distance_squared(layout.sensor) <= 11.0f32.powi(2)
+        let inside = pointer.zip(layout).is_some_and(|(pointer, layout)| {
+            layout.over_readout(pointer, 4.0)
                 || (self.amount > 0.0 && panel.is_some_and(|panel| panel.expanded(6.0).contains(pointer)))
         });
         let open = panel.is_some() && (inside || self.pinned);
         let step = dt / 0.22;
         self.amount = (self.amount + if open { step } else { -step }).clamp(0.0, 1.0);
-        if let Some(pointer) = pointer {
-            self.probe = panel.and_then(|panel| probe_at(panel, pointer)).unwrap_or(-1.0);
-        } else if !self.pinned {
-            self.probe = -1.0;
+        if pointer.is_some() || !self.pinned {
+            self.probe = panel.zip(pointer).and_then(|(panel, pointer)| probe_at(panel, pointer)).unwrap_or(-1.0);
         }
         inside
     }
@@ -103,30 +103,26 @@ impl Overlay {
     #[cfg(not(target_os = "android"))]
     pub(crate) fn interactive(self, scene: &Scene, camera: Perspective, size: Vec2, pointer: Vec2) -> bool {
         Layout::new(scene, camera, size).is_some_and(|layout| {
-            layout.panel.is_some_and(|panel| {
-                layout.readout.contains(pointer)
-                    || pointer.distance_squared(layout.sensor) <= 121.0
-                    || self.amount > 0.0 && panel.contains(pointer)
-            })
+            layout
+                .panel
+                .is_some_and(|panel| layout.over_readout(pointer, 0.0) || self.amount > 0.0 && panel.contains(pointer))
         })
     }
 
     pub(crate) fn press(&mut self, scene: &Scene, camera: Perspective, size: Vec2, pointer: Vec2) -> bool {
-        let Some(layout) = Layout::new(scene, camera, size) else {
-            self.pinned = false;
-            return false;
-        };
-        if layout.readout.contains(pointer) || pointer.distance_squared(layout.sensor) <= 11.0f32.powi(2) {
-            self.pinned = layout.panel.is_some() && !self.pinned;
-            self.probe = -1.0;
-            return layout.panel.is_some();
-        }
-        if self.amount > 0.0
-            && let Some(panel) = layout.panel.filter(|panel| panel.contains(pointer))
-        {
-            self.pinned = true;
-            self.probe = probe_at(panel, pointer).unwrap_or(-1.0);
-            return true;
+        if let Some(layout) = Layout::new(scene, camera, size) {
+            if layout.over_readout(pointer, 0.0) {
+                self.pinned = layout.panel.is_some() && !self.pinned;
+                self.probe = -1.0;
+                return layout.panel.is_some();
+            }
+            if self.amount > 0.0
+                && let Some(panel) = layout.panel.filter(|panel| panel.contains(pointer))
+            {
+                self.pinned = true;
+                self.probe = probe_at(panel, pointer).unwrap_or(-1.0);
+                return true;
+            }
         }
         self.pinned = false;
         false

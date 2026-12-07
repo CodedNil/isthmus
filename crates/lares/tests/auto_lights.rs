@@ -4,6 +4,7 @@
 #[path = "../src/net/websocket.rs"]
 mod websocket;
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use std::{
     array,
@@ -16,7 +17,8 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
-use websocket::{Message, Socket, Writer};
+use tokio_tungstenite::tungstenite::Message;
+use websocket::Socket;
 
 const KITCHEN: &str = "light.kitchen_downlights";
 const SAMPLE: Duration = Duration::from_millis(450);
@@ -47,7 +49,7 @@ enum ManualFeed {
 }
 
 struct Ha {
-    writer: Writer,
+    replies: mpsc::Sender<Value>,
     requests: Receiver<Value>,
     reader: JoinHandle<()>,
     state_events: u64,
@@ -63,21 +65,30 @@ impl Drop for Ha {
 
 impl Ha {
     async fn connect(listener: &TcpListener, feed: ManualFeed) -> Self {
-        let mut peer = accept(listener, "/api/websocket").await;
-        peer.writer.json(&json!({"type": "auth_required"})).await.unwrap();
-        assert_eq!(peer.json::<Value>().await.unwrap()["access_token"], "fake-home-assistant");
-        peer.writer.json(&json!({"type": "auth_ok"})).await.unwrap();
-        let Socket { mut reader, writer } = peer;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+        peer.send(Message::Text(r#"{"type":"auth_required"}"#.into())).await.unwrap();
+        let request = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["access_token"], "fake-home-assistant");
+        peer.send(Message::Text(r#"{"type":"auth_ok"}"#.into())).await.unwrap();
         let (send, requests) = mpsc::channel(16);
+        let (replies, mut incoming) = mpsc::channel::<Value>(16);
         let reader = tokio::spawn(async move {
-            while let Ok(Message::Text(text)) = reader.message().await {
-                let request = serde_json::from_str(&text).unwrap();
-                if send.send(request).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    packet = peer.next() => {
+                        let Some(Ok(Message::Text(text))) = packet else { break };
+                        if send.send(serde_json::from_str(&text).unwrap()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(value) = incoming.recv() => {
+                        peer.send(Message::Text(value.to_string().into())).await.unwrap();
+                    }
                 }
             }
         });
-        let mut this = Self { writer, requests, reader, state_events: 0, service_events: None, level: None };
+        let mut this = Self { replies, requests, reader, state_events: 0, service_events: None, level: None };
         let mut history_seen = false;
         let mut last_request = 0;
         while !history_seen || this.state_events == 0 || feed != ManualFeed::Disabled && this.service_events.is_none() {
@@ -94,8 +105,8 @@ impl Ha {
                     assert!(feed != ManualFeed::Disabled, "Auto lighting is opt-in");
                     this.service_events = Some(id);
                     if feed == ManualFeed::Denied {
-                        this.writer
-                            .json(&json!({
+                        this.replies
+                            .send(json!({
                                 "id": id, "type": "result", "success": false,
                                 "error": {"code": "unauthorized", "message": "Admin privileges required"}
                             }))
@@ -130,8 +141,8 @@ impl Ha {
     }
 
     async fn result(&mut self, id: u64, result: Value) {
-        self.writer
-            .json(&json!({
+        self.replies
+            .send(json!({
                 "type": "result", "id": id, "success": true, "result": result
             }))
             .await
@@ -139,8 +150,8 @@ impl Ha {
     }
 
     async fn event(&mut self, subscription: u64, kind: &str, data: Value, context: Value) {
-        self.writer
-            .json(&json!({
+        self.replies
+            .send(json!({
                 "type": "event", "id": subscription,
                 "event": {"event_type": kind, "data": data, "origin": "LOCAL", "context": context}
             }))
@@ -226,8 +237,8 @@ impl Ha {
 async fn receive_radars(listeners: [TcpListener; 3]) -> [Socket; 3] {
     async fn radar(listener: TcpListener) -> Socket {
         let mut peer = accept(&listener, "/rpc").await;
-        assert_eq!(peer.json::<Value>().await.unwrap()["method"], "Presence.LiveTrack");
-        peer.writer.json(&json!({"id": 1, "result": null})).await.unwrap();
+        assert_eq!(peer.receive::<Value>().await.unwrap()["method"], "Presence.LiveTrack");
+        peer.json(&json!({"id": 1, "result": null})).await.unwrap();
         peer
     }
     let [kitchen, lounge, bedroom] = listeners;
@@ -243,7 +254,7 @@ async fn publish(radar: &mut Socket, point: Option<(f32, f32)>) {
         }),
         None => json!({"component": "presence", "event": "no_track"}),
     };
-    radar.writer.json(&json!({"method": "NotifyEvent", "params": {"events": [event]}})).await.unwrap();
+    radar.json(&json!({"method": "NotifyEvent", "params": {"events": [event]}})).await.unwrap();
 }
 
 async fn kitchen_track(radar: &mut Socket) {
@@ -255,6 +266,10 @@ async fn kitchen_track(radar: &mut Socket) {
 }
 
 async fn setup(feed: ManualFeed) -> (Server, Ha, [Socket; 3]) {
+    setup_with_idle_feeds(feed, [true; 3]).await
+}
+
+async fn setup_with_idle_feeds(feed: ManualFeed, initially_empty: [bool; 3]) -> (Server, Ha, [Socket; 3]) {
     let upstream = bind().await;
     let sensors = [bind().await, bind().await, bind().await];
     let addresses: [_; 3] = array::from_fn(|i| sensors[i].local_addr().unwrap().to_string());
@@ -279,15 +294,21 @@ async fn setup(feed: ManualFeed) -> (Server, Ha, [Socket; 3]) {
             .unwrap(),
     );
     let (ha, mut peers) = tokio::join!(Ha::connect(&upstream, feed), receive_radars(sensors));
-    for peer in &mut peers {
-        publish(peer, None).await;
+    for (peer, empty) in peers.iter_mut().zip(initially_empty) {
+        if empty {
+            publish(peer, None).await;
+        }
     }
     (server, ha, peers)
 }
 
+async fn scenario(seconds: u64, run: impl Future<Output = ()>) {
+    timeout(Duration::from_secs(seconds), run).await.expect("offline Lares scenario timed out");
+}
+
 #[tokio::test]
 async fn map_room_controls_lights_until_a_remote_takes_over() {
-    timeout(Duration::from_secs(27), async {
+    scenario(27, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup(ManualFeed::Available).await;
         kitchen_track(&mut kitchen).await;
         ha.automatic("turn_on", "auto-arrival-1").await;
@@ -323,24 +344,22 @@ async fn map_room_controls_lights_until_a_remote_takes_over() {
         publish(&mut kitchen, None).await;
         ha.no_service(Duration::from_millis(5700)).await;
     })
-    .await
-    .expect("offline lighting scenario did not finish");
+    .await;
 }
 
 #[tokio::test]
 async fn auto_lights_are_disabled_unless_enabled() {
-    timeout(Duration::from_secs(10), async {
+    scenario(10, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup(ManualFeed::Disabled).await;
         kitchen_track(&mut kitchen).await;
         ha.no_service(Duration::from_millis(800)).await;
     })
-    .await
-    .expect("offline disabled scenario did not finish");
+    .await;
 }
 
 #[tokio::test]
 async fn a_disconnected_radar_is_not_a_departure() {
-    timeout(Duration::from_secs(12), async {
+    scenario(12, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup(ManualFeed::Available).await;
         kitchen_track(&mut kitchen).await;
         ha.automatic("turn_on", "arrival-before-disconnect").await;
@@ -348,24 +367,22 @@ async fn a_disconnected_radar_is_not_a_departure() {
         drop(kitchen);
         ha.no_service(Duration::from_millis(5700)).await;
     })
-    .await
-    .expect("offline disconnect scenario did not finish");
+    .await;
 }
 
 #[tokio::test]
 async fn unavailable_manual_event_feed_keeps_the_bridge_online_without_automating() {
-    timeout(Duration::from_secs(10), async {
+    scenario(10, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup(ManualFeed::Denied).await;
         kitchen_track(&mut kitchen).await;
         ha.no_service(Duration::from_millis(800)).await;
     })
-    .await
-    .expect("offline rejected-subscription scenario did not finish");
+    .await;
 }
 
 #[tokio::test]
 async fn a_remote_off_is_remembered_even_if_the_light_was_already_off() {
-    timeout(Duration::from_secs(10), async {
+    scenario(10, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup(ManualFeed::Available).await;
         // HA does not emit state_changed for a light already off. The remote
         // still intended manual off, so the next entrance is suppressed.
@@ -373,6 +390,21 @@ async fn a_remote_off_is_remembered_even_if_the_light_was_already_off() {
         kitchen_track(&mut kitchen).await;
         ha.no_service(Duration::from_millis(800)).await;
     })
-    .await
-    .expect("offline no-state-change remote scenario did not finish");
+    .await;
+}
+
+#[tokio::test]
+async fn an_idle_radar_acknowledgement_is_not_a_vacancy_report() {
+    scenario(16, async {
+        let (_server, mut ha, [mut kitchen, mut lounge, _bedroom]) =
+            setup_with_idle_feeds(ManualFeed::Available, [true, false, true]).await;
+        kitchen_track(&mut kitchen).await;
+        ha.automatic("turn_on", "arrival-with-idle-lounge").await;
+        publish(&mut kitchen, None).await;
+        // Both relevant feeds must report vacancy. Lounge only acknowledged LiveTrack.
+        ha.no_service(Duration::from_millis(5700)).await;
+        publish(&mut lounge, None).await;
+        ha.automatic("turn_off", "departure-on-confirmed-vacancy").await;
+    })
+    .await;
 }

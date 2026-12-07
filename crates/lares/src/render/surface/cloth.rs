@@ -1,8 +1,7 @@
 //! Filtered textile detail for upholstered furniture and bedding.
 use super::{coverage, hash};
 use core::f32::consts::{FRAC_PI_2, TAU};
-use isthmus::prelude::*;
-use isthmus_2d::{Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 pub const FRINGE_REACH: f32 = 0.053;
 

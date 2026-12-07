@@ -169,40 +169,37 @@ impl Runtime {
             || lights_updated
             || lights_fading
             || weather_updated;
-        self.next_frame = if changed {
+        let next_frame = if changed {
             started + Duration::from_millis(8)
         } else if animated {
             self.animation_started + Duration::from_millis((animation_tick + 1) * ANIMATION_TICK_MS)
         } else {
             started + Duration::from_millis(100)
         };
-        if let Some(deadline) = self.app.light_deadline() {
-            self.next_frame = self.next_frame.min(deadline);
-        }
+        self.next_frame = self.app.light_deadline().map_or(next_frame, |deadline| next_frame.min(deadline));
         if !changed && self.last_rendered.as_ref().is_some_and(|(_, tick)| *tick == animation_tick) {
             return Ok(true);
         }
         prepare();
-        let result = self.view.record(
+        match self.view.record(
             &mut self.gpu,
             globals,
             &self.app.scene,
             &self.app.presence.ghosts,
             self.surface,
             viewport,
-        );
-        match result {
-            Ok(()) => {}
+        ) {
+            Ok(()) => {
+                self.last_rendered = Some((stamp, animation_tick));
+                return Ok(true);
+            }
             Err(RenderError::SurfaceLost) => self.gpu.replace_window(&mut self.surface, window.clone(), size)?,
             Err(RenderError::Gpu(_) | RenderError::DeviceLost(_)) => self.gpu.recover()?,
             Err(error) => return Err(error.into()),
         }
-        let presented = result.is_ok();
-        self.last_rendered = presented.then_some((stamp, animation_tick));
-        if !presented {
-            self.next_frame = started;
-        }
-        Ok(presented)
+        self.last_rendered = None;
+        self.next_frame = started;
+        Ok(false)
     }
 }
 

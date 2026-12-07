@@ -1,8 +1,7 @@
 //! Render and inspect time-stamped readings without filling unavailable intervals.
 use super::Frame;
 use crate::{net::HistorySample, render::surface::coverage};
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Rect, Shape};
+use isthmus_2d::prelude::*;
 
 const MISSING: f32 = f32::MIN;
 
@@ -45,10 +44,6 @@ impl Panel {
         let plot =
             Rect::new(panel.min + panel.size() * vec2(0.065, 0.265), panel.min + panel.size() * vec2(0.935, 0.86));
         Some(Self { panel, plot })
-    }
-
-    pub(in crate::render) fn draw_panel(&self, frame: &mut Frame<'_>, opacity: f32) {
-        panel(frame, self.panel, opacity);
     }
 
     pub fn time_at(&self, point: Vec2) -> f32 {

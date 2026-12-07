@@ -44,7 +44,7 @@ pub struct App {
     air_quality: air_quality::Hover,
     monitor: monitor::Overlay,
     room_glow_revision: u64,
-    closing_dimmer: Option<LightSlider>,
+    slider: Option<LightSlider>,
     commands: Vec<Command>,
     /// One per object in `scene.movers()`.
     motion: Vec<Progress>,
@@ -68,7 +68,7 @@ impl App {
             air_quality: air_quality::Hover::default(),
             monitor: monitor::Overlay::default(),
             room_glow_revision: 0,
-            closing_dimmer: None,
+            slider: None,
             commands: Vec::new(),
             motion,
         }

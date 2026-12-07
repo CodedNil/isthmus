@@ -112,9 +112,6 @@ impl Presence {
         let now = Instant::now();
         let dt = self.tick.replace(now).map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f32().min(0.1));
         self.ghosts.clear();
-        if self.detections.is_empty() {
-            return false;
-        }
         let approach = |current: &mut Vec2, target: Vec2, blend: f32| {
             let changed = *current != target;
             if current.distance_squared(target) < 0.0001 {
@@ -128,10 +125,8 @@ impl Presence {
         let posture_blend = 1.0 - (-dt / 0.38).exp();
         let stale = self.received.is_none_or(|last| last.elapsed().as_secs_f32() > 5.0);
         let mut moving = false;
-        for detection in &mut self.detections {
-            if stale {
-                detection.visible = false;
-            }
+        self.detections.retain_mut(|detection| {
+            detection.visible &= !stale;
             let target_opacity = f32::from(u8::from(detection.visible));
             detection.progress = (detection.progress + dt / self.interval.max(0.2)).min(1.0);
             detection.ghost.position = detection.from.lerp(detection.target, detection.progress);
@@ -147,8 +142,8 @@ impl Presence {
                 moving |= approach(&mut detection.ghost.profile, target, posture_blend);
                 self.ghosts.push(detection.ghost);
             }
-        }
-        self.detections.retain(|d| d.visible || d.ghost.opacity > 0.002);
+            detection.visible || detection.ghost.opacity > 0.002
+        });
         moving
     }
 }

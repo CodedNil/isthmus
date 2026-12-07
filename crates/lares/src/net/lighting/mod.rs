@@ -26,13 +26,13 @@ impl Zone {
     const ALL: [Self; 5] = [Self::Hall, Self::Kitchen, Self::LoungeLeft, Self::LoungeRight, Self::Bedroom];
 
     const fn group(self) -> &'static str {
-        match self {
-            Self::Hall => "light.hall_downlights",
-            Self::Kitchen => "light.kitchen_downlights",
-            Self::LoungeLeft => "light.lounge_left_downlights",
-            Self::LoungeRight => "light.lounge_right_downlights",
-            Self::Bedroom => "light.bedroom_downlights",
-        }
+        [
+            "light.hall_downlights",
+            "light.kitchen_downlights",
+            "light.lounge_left_downlights",
+            "light.lounge_right_downlights",
+            "light.bedroom_downlights",
+        ][self as usize]
     }
 
     const fn native_group(self) -> &'static str {
@@ -103,22 +103,27 @@ impl Environment {
         let night = !(MORNING..NIGHT).contains(&minute);
         let at = |brightness, kelvin| Some(Action::On { brightness, color: Color::Kelvin(kelvin) });
         match zone {
-            Zone::Hall if (MORNING..9 * 60).contains(&minute) && self.rain.is_some_and(|rain| rain > 40.0) => {
-                Some(Action::On { brightness: ramp(minute, 10, 80), color: Color::RainBlue })
+            Zone::Hall => {
+                let rain = (MORNING..9 * 60).contains(&minute) && self.rain.is_some_and(|rain| rain > 40.0);
+                let color = if rain { Color::RainBlue } else { Color::Kelvin(3000) };
+                Some(Action::On { brightness: ramp(minute, 10, 80), color })
             }
-            Zone::Hall => at(ramp(minute, 10, 80), 3000),
             Zone::Kitchen => at(ramp(minute, 40, 90), 3000),
-            Zone::Bedroom if self.sun_below && night => at(3, 2202),
-            Zone::Bedroom if self.sun_below => at(25, 2700),
-            Zone::LoungeLeft | Zone::LoungeRight if self.sun_below || self.lounge_lux.is_some_and(|lux| lux < 30.0) => {
-                let brightness = if night {
-                    15
-                } else if minute >= EVENING {
-                    35
+            Zone::Bedroom if self.sun_below => {
+                if night {
+                    at(3, 2202)
                 } else {
-                    60
-                };
-                at(brightness, if night || minute >= EVENING { 2700 } else { 3000 })
+                    at(25, 2700)
+                }
+            }
+            Zone::LoungeLeft | Zone::LoungeRight if self.sun_below || self.lounge_lux.is_some_and(|lux| lux < 30.0) => {
+                if night {
+                    at(15, 2700)
+                } else if minute >= EVENING {
+                    at(35, 2700)
+                } else {
+                    at(60, 3000)
+                }
             }
             Zone::Bedroom | Zone::LoungeLeft | Zone::LoungeRight => None,
         }
@@ -138,7 +143,7 @@ enum Reading {
     Unknown,
 }
 
-fn readings(frame: &Frame, origin: [f32; 2], now: Instant) -> [Reading; 5] {
+fn readings(frame: &Frame, origin: [f32; 2], since: Instant, now: Instant) -> [Reading; 5] {
     let mut occupied = [None; 5];
     for (track, &seen) in frame.tracks.iter().zip(&frame.seen) {
         let [x, y] = track.position;
@@ -149,17 +154,12 @@ fn readings(frame: &Frame, origin: [f32; 2], now: Instant) -> [Reading; 5] {
             *last = Some(last.map_or(seen, |previous: Instant| previous.max(seen)));
         }
     }
-    Zone::ALL.map(|zone| {
-        occupied[zone as usize].map_or_else(
-            || {
-                if zone.coverage().iter().all(|&source| frame.coverage[source].known(now)) {
-                    Reading::Empty
-                } else {
-                    Reading::Unknown
-                }
-            },
-            Reading::Occupied,
-        )
+    Zone::ALL.map(|zone| match occupied[zone as usize] {
+        Some(seen) if seen >= since => Reading::Occupied(seen),
+        // Positions from before this HA connection aren't an entry or vacancy.
+        Some(_) => Reading::Unknown,
+        None if zone.coverage().iter().all(|&source| frame.coverage[source].known(now)) => Reading::Empty,
+        None => Reading::Unknown,
     })
 }
 
@@ -174,8 +174,13 @@ enum Manual {
 #[derive(Clone, Copy, Debug)]
 struct Attempt {
     action: Action,
-    next_at: Instant,
-    retry: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Attempt {
+    fn due(self, action: Action, now: Instant) -> bool {
+        self.action == action && self.retry_at.is_some_and(|at| now >= at)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -204,9 +209,8 @@ impl Visit {
         }
     }
 
-    const fn reset_evidence(&mut self) {
-        self.first_hit = None;
-        self.absent_since = None;
+    fn reconnect(&mut self) {
+        *self = Self { manual: self.manual, manual_at: self.manual_at, managed: self.managed, ..Self::default() };
     }
 
     /// Update confidence, independent of whether Home Assistant currently accepts a command.
@@ -219,7 +223,7 @@ impl Visit {
         if matches!(self.manual, Manual::OnUntil(until) if now >= until) {
             self.manual = Manual::Auto;
         }
-        match reading {
+        let action = match reading {
             Reading::Occupied(seen) => {
                 self.absent_since = None;
                 if !self.occupied {
@@ -231,7 +235,7 @@ impl Visit {
                     self.scene = entry_scene();
                     self.attempt = None;
                 }
-                (self.manual == Manual::Auto).then_some(self.scene).flatten()
+                self.scene
             }
             Reading::Empty => {
                 self.first_hit = None;
@@ -244,47 +248,43 @@ impl Visit {
                 if self.manual == Manual::Off && elapsed >= MANUAL_OFF_VACANCY {
                     self.manual = Manual::Auto;
                 }
-                (self.manual == Manual::Auto && self.managed).then_some(Action::Off)
+                self.managed.then_some(Action::Off)
             }
             Reading::Unknown => {
-                self.reset_evidence();
+                self.first_hit = None;
+                self.absent_since = None;
                 None
             }
-        }
+        };
+        action.filter(|_| self.manual == Manual::Auto)
     }
 
-    fn drive(&mut self, action: Option<Action>, actual: Option<bool>, now: Instant) -> Option<(Action, bool)> {
+    fn drive(&mut self, action: Option<Action>, actual: Option<bool>, now: Instant) -> Option<Action> {
         let action = action?;
         if actual == Some(action.powered()) {
-            if action == Action::Off {
-                self.managed = false;
-            }
-            if let Some(attempt) = &mut self.attempt {
-                if attempt.action != action {
-                    self.attempt = None;
-                } else if now >= attempt.next_at {
-                    attempt.retry = true;
-                }
+            self.managed &= action.powered();
+            self.attempt = self.attempt.filter(|attempt| attempt.action == action);
+            if let Some(attempt) = &mut self.attempt
+                && attempt.due(action, now)
+            {
+                attempt.retry_at = None;
             }
             return None;
         }
-        // An unavailable light is not evidence it needs to be turned on. We may
-        // still retry off after managing it, when vacancy is positively known.
+        // An unavailable light isn't evidence it needs to be turned on.
         if action.powered() && actual.is_none() && self.attempt.is_none() {
             return None;
         }
-        if let Some(attempt) = self.attempt
-            && attempt.action == action
-        {
-            if attempt.retry || now < attempt.next_at {
+        if let Some(attempt) = self.attempt.as_mut().filter(|attempt| attempt.action == action) {
+            if !attempt.due(action, now) {
                 return None;
             }
-            self.attempt = Some(Attempt { retry: true, ..attempt });
-            return Some((action, true));
+            attempt.retry_at = None;
+        } else {
+            self.managed |= action.powered();
+            self.attempt = Some(Attempt { action, retry_at: Some(now + RETRY) });
         }
-        self.managed |= action.powered();
-        self.attempt = Some(Attempt { action, next_at: now + RETRY, retry: false });
-        Some((action, false))
+        Some(action)
     }
 }
 

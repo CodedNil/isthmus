@@ -4,8 +4,7 @@ use crate::{
     net::BinDays,
     render::{Globals, surface::Mark},
 };
-use isthmus::prelude::*;
-use isthmus_2d::{Line, Rect};
+use isthmus_2d::prelude::*;
 
 pub(in crate::render) fn collections(
     frame: &mut Frame<'_>,

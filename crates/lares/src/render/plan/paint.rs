@@ -4,7 +4,7 @@ use crate::{
     render::{
         Globals, Sun,
         light::{
-            illumination::{self, Blocker, Map, Source},
+            illumination::{self, Blocker, Grid, Map, Source},
             shadows,
         },
         surface::{
@@ -14,8 +14,7 @@ use crate::{
         weather,
     },
 };
-use isthmus::prelude::*;
-use isthmus_2d::Rect;
+use isthmus_2d::prelude::*;
 
 /// Keep the nearest two visible layers; the partitioned wall cap wins height ties.
 fn insert_layer(layers: &mut [Surface; 2], surface: Surface, wall_cap: bool) {
@@ -30,12 +29,9 @@ fn insert_layer(layers: &mut [Surface; 2], surface: Surface, wall_cap: bool) {
 
 pub(super) fn shade(
     map: Map,
+    geometry: Grid<'_, Blocker>,
+    marks: Grid<'_, Mark>,
     blockers: &[Blocker],
-    blocker_bins: &[UVec2],
-    blocker_indices: &[u32],
-    marks: &[Mark],
-    bins: &[UVec2],
-    indices: &[u32],
     paths: &[u32],
     sources: &[Source],
     light: &Image,
@@ -46,7 +42,7 @@ pub(super) fn shade(
     sun: Sun,
     architecture: UVec2,
 ) -> Vec4 {
-    let range = map.indices(bins, point);
+    let range = marks.range(map.tile(point));
     if range.x == range.y {
         return Vec4::W;
     }
@@ -57,7 +53,7 @@ pub(super) fn shade(
     let cap_point = point - lean * WALL_TOP;
     let edge_samples = vec2(0.006, 0.008);
     for offset in range.x..range.y {
-        let index = indices[offset as usize];
+        let index = marks.index(offset);
         if index >= architecture.y {
             break;
         }
@@ -66,7 +62,7 @@ pub(super) fn shade(
             floor_end = wall_end;
             continue;
         }
-        let mark = marks[index as usize];
+        let mark = marks.get(index);
         let sample = surface::coverage(mark.distance(cap_point), pixel);
         wall_cap += sample;
         if mark.kind == Kind::ExteriorWall {
@@ -84,7 +80,7 @@ pub(super) fn shade(
     let mut offset = range.y;
     while offset > wall_end {
         offset -= 1;
-        let mark = marks[indices[offset as usize] as usize];
+        let mark = marks.item(offset);
         let glass_mark = mark.kind == Kind::GlassPane;
         let lowest = if glass_mark { glass.height } else { layers[if layers[0].alpha >= 1.0 { 0 } else { 1 }].height };
         if mark.top <= lowest {
@@ -121,7 +117,7 @@ pub(super) fn shade(
     let mut floor_alpha = 0.0;
     if foreground.alpha < 1.0 && behind.alpha < 1.0 {
         for offset in range.x..floor_end {
-            let mark = marks[indices[offset as usize] as usize];
+            let mark = marks.item(offset);
             let fill = surface::coverage(mark.distance(point), pixel);
             if fill > 0.0 {
                 let (albedo, finish, sheen) = surface::floor_sample(mark, point, lean, pixel);
@@ -182,22 +178,14 @@ pub(super) fn shade(
         }
         let mut irradiance = Vec3::ZERO;
         if glossy || surface.response.max_element() > 0.0 {
-            let (direct, specular) = shadows::evaluate(map, paths, blockers, sources, surface, view, sun);
+            let (direct, specular) = shadows::lighting::<true>(map, paths, blockers, sources, surface, view, sun);
             let height = surface.height / HEIGHT_SCALE + surface.normal.z * 0.004;
             let bounce = if surface.thin_cap || surface.normal.z == 0.0 {
                 // Offset vertical faces into free space before sampling the probe cache.
                 let receiver = surface.receiver + surface.normal.truncate() * (illumination::TEXEL * 0.5);
                 light.sample_raw(map.uv(receiver))
             } else {
-                illumination::sample(
-                    map,
-                    blockers,
-                    blocker_bins,
-                    blocker_indices,
-                    heights,
-                    light,
-                    surface.receiver.extend(height),
-                )
+                illumination::sample(map, geometry, heights, light, surface.receiver.extend(height))
             };
             let indirect = bounce.truncate();
             // Lift dim bounce light with less gain in bright areas.

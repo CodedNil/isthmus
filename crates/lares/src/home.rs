@@ -139,6 +139,12 @@ impl Object {
         Self { pos, size, rotation: Vec2::Y, kind, material, emission: 0.0, emission_color: DEFAULT_LIGHT_COLOR }
     }
 
+    fn rotated(mut self, degrees: f32) -> Self {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        self.rotation = vec2(sin, cos);
+        self
+    }
+
     pub const fn is_light(self) -> bool {
         matches!(self.kind, Kind::Downlight | Kind::Lamp)
     }
@@ -279,11 +285,8 @@ impl Room {
     }
 
     fn door_with_swing(mut self, pos: Vec2, rotation: f32, width: f32, outward: bool) -> Self {
-        let (sin, cos) = rotation.to_radians().sin_cos();
-        let leaf = Object {
-            rotation: vec2(sin, cos),
-            ..Object::new(Kind::Door, pos.extend(0.0), Vec3::new(width, 0.044, DOOR_HEIGHT), Material::Wood)
-        };
+        let size = Vec3::new(width, 0.044, DOOR_HEIGHT);
+        let leaf = Object::new(Kind::Door, pos.extend(0.0), size, Material::Wood).rotated(rotation);
         self.doors.push(Door { leaf, outward });
         self.opening(pos, rotation, width, 0.0, DOOR_HEIGHT)
     }
@@ -311,15 +314,10 @@ impl Room {
         let offset = axis.perp() * ((thickness - WALL_THICKNESS) * 0.5) * vec2(1.0, -1.0);
         for (base, head) in [(0.0, bottom), (top, WALL_HEIGHT)] {
             if head > base {
-                self.opening_walls.push(Object {
-                    rotation: vec2(axis.y, axis.x),
-                    ..Object::new(
-                        Kind::Box,
-                        (pos + offset).extend(base),
-                        Vec3::new(width, thickness, head - base),
-                        Material::Paint,
-                    )
-                });
+                let size = Vec3::new(width, thickness, head - base);
+                let mut wall = Object::new(Kind::Box, (pos + offset).extend(base), size, Material::Paint);
+                wall.rotation = vec2(axis.y, axis.x);
+                self.opening_walls.push(wall);
             }
         }
         self.cut_wall(pos, axis.abs() * width + axis.perp().abs() * (EXTERIOR_WALL_THICKNESS * 2.0))
@@ -328,15 +326,9 @@ impl Room {
     /// Room-local ceiling fixtures with an optional shared control.
     pub fn downlights(mut self, entity_id: impl Into<Option<&'static str>>, positions: &[(f32, f32)]) -> Self {
         let entity_id = entity_id.into();
-        let fixture = Object {
-            emission_color: indoor_white(2700.0),
-            ..Object::new(
-                Kind::Downlight,
-                Vec3::Z * (WALL_HEIGHT - 0.032),
-                Vec3::new(0.11, 0.11, 0.032),
-                Material::Paint,
-            )
-        };
+        let size = Vec3::new(0.11, 0.11, 0.032);
+        let mut fixture = Object::new(Kind::Downlight, Vec3::Z * (WALL_HEIGHT - size.z), size, Material::Paint);
+        fixture.emission_color = indoor_white(2700.0);
         self.lights.extend(
             positions
                 .iter()
@@ -363,9 +355,7 @@ impl Room {
         rotation: f32,
         material: Material,
     ) -> Self {
-        let (sin, cos) = rotation.to_radians().sin_cos();
-        self.furniture
-            .push(Object { rotation: vec2(sin, cos), ..Object::new(kind, pos.into(), size.into(), material) });
+        self.furniture.push(Object::new(kind, pos.into(), size.into(), material).rotated(rotation));
         self
     }
 }

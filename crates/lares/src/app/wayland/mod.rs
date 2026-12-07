@@ -2,11 +2,7 @@
 use super::runtime::{Runtime, background};
 use calloop::{EventLoop, channel};
 use input::Input;
-use isthmus::{
-    WaylandWindow,
-    rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle},
-    wayland_dispatch as dispatch,
-};
+use isthmus::{WaylandWindow, wayland_dispatch as dispatch};
 use std::{
     env,
     error::Error,
@@ -91,7 +87,8 @@ pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
 
     let (light_ready, light_events) = channel::sync_channel(1);
     let mut app = Wayland {
-        window: Arc::new(NativeWindow { native: WaylandWindow::new(wl), surface, toplevel, scaling, decoration }),
+        window: Arc::new(WaylandWindow::new(wl)),
+        shell: Shell { surface, toplevel, scaling, decoration },
         runtime: None,
         light_ready,
         input: Input::new(globals.bind(&queue, 1..=1, ()).ok()),
@@ -100,7 +97,7 @@ pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
         integer_scale: 1,
         fractional_scale: None,
         frame_callback: None,
-        status: WindowStatus::Configuring,
+        status: WindowStatus::Hidden,
         activated: false,
     };
 
@@ -124,27 +121,14 @@ pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(super) struct NativeWindow {
-    native: WaylandWindow,
+struct Shell {
     surface: XdgSurface,
     toplevel: XdgToplevel,
     scaling: Option<(WpViewport, WpFractionalScaleV1)>,
     decoration: Option<ZxdgToplevelDecorationV1>,
 }
 
-impl HasDisplayHandle for NativeWindow {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        self.native.display_handle()
-    }
-}
-
-impl HasWindowHandle for NativeWindow {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        self.native.window_handle()
-    }
-}
-
-impl Drop for NativeWindow {
+impl Drop for Shell {
     fn drop(&mut self) {
         if let Some(decoration) = &self.decoration {
             decoration.destroy();
@@ -161,7 +145,7 @@ impl Drop for NativeWindow {
 struct Wayland {
     runtime: Option<Runtime>,
     light_ready: channel::SyncSender<()>,
-    window: Arc<NativeWindow>,
+    shell: Shell,
     input: Input,
     logical: [i32; 2],
     pending: Configure,
@@ -170,13 +154,14 @@ struct Wayland {
     frame_callback: Option<WlCallback>,
     status: WindowStatus,
     activated: bool,
+    // Drop Vulkan runtime and xdg role before releasing the last window reference.
+    window: Arc<WaylandWindow>,
 }
 
 #[derive(PartialEq, Eq)]
 enum WindowStatus {
-    Configuring,
     Visible,
-    Suspended,
+    Hidden,
     Closed,
 }
 
@@ -197,12 +182,12 @@ impl Wayland {
 
     fn request_reconfigure(&mut self) {
         if self.fractional_scale.is_some()
-            && let Some((viewport, _)) = &self.window.scaling
+            && let Some((viewport, _)) = &self.shell.scaling
         {
             viewport.set_destination(self.logical[0], self.logical[1]);
-            self.window.native.wl.set_buffer_scale(1);
+            self.window.wl.set_buffer_scale(1);
         } else {
-            self.window.native.wl.set_buffer_scale(self.integer_scale);
+            self.window.wl.set_buffer_scale(self.integer_scale);
         }
         if let Some(runtime) = &mut self.runtime {
             runtime.reconfigure();
@@ -221,27 +206,27 @@ impl Wayland {
     fn draw(&mut self, queue: &QueueHandle<Self>) -> Result<(), Box<dyn Error>> {
         let size = self.pixel_size();
         let window = &self.window;
-        if self.runtime.is_none() {
-            let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache())?;
-            let mut updates = runtime.light_updates();
-            let ready = self.light_ready.clone();
-            tokio::spawn(async move {
-                while updates.changed().await.is_ok() {
-                    if ready.try_send(()) == Err(TrySendError::Disconnected(())) {
-                        break;
+        let runtime = match &mut self.runtime {
+            Some(runtime) => runtime,
+            None => {
+                let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache())?;
+                let mut updates = runtime.light_updates();
+                let ready = self.light_ready.clone();
+                tokio::spawn(async move {
+                    while updates.changed().await.is_ok() && ready.try_send(()) != Err(TrySendError::Disconnected(())) {
                     }
-                }
-            });
-            self.runtime = Some(runtime);
-        }
-        let presented = self.runtime.as_mut().expect("runtime initialized").draw(window, size, || {
-            self.frame_callback = Some(window.native.wl.frame(queue, ()));
+                });
+                self.runtime.insert(runtime)
+            }
+        };
+        let presented = runtime.draw(window, size, || {
+            self.frame_callback = Some(window.wl.frame(queue, ()));
         })?;
         if !presented {
             // A recovered surface can be unmapped until the next frame is presented.
             self.frame_callback = None;
         } else if self.frame_callback.is_some() {
-            window.native.wl.commit();
+            window.wl.commit();
         }
         self.update_cursor();
         Ok(())
@@ -285,7 +270,7 @@ dispatch!(Wayland, XdgSurface, |state, proxy, event, _queue| {
             state.release_input();
         }
         state.activated = state.pending.activated;
-        state.status = if state.pending.suspended { WindowStatus::Suspended } else { WindowStatus::Visible };
+        state.status = if state.pending.suspended { WindowStatus::Hidden } else { WindowStatus::Visible };
         state.request_reconfigure();
     }
 });

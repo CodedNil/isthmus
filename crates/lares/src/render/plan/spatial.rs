@@ -3,8 +3,8 @@ use crate::render::{
     Renderer,
     light::illumination::{Map, TILE},
 };
-use isthmus::{Resident, prelude::*};
-use isthmus_2d::Rect;
+use isthmus::Resident;
+use isthmus_2d::prelude::*;
 
 pub(super) struct Spatial<T: ShaderData> {
     pub(super) items: Resident<T>,

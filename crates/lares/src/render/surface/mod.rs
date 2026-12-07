@@ -16,8 +16,7 @@ use crate::{
     home::{Kind, Material, Object},
     render::{WALL_HEIGHT, WALL_THICKNESS},
 };
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 pub const FLOOR: u32 = 0;
 pub const RUG: u32 = 1;
@@ -144,148 +143,125 @@ impl Mark {
         self.base + (self.top - self.base) * fraction
     }
 
+    fn span(self, base: f32, top: f32) -> Self {
+        Self { base, top, ..self }
+    }
+
+    fn tinted(self, color: Vec3) -> Self {
+        Self { color, ..self }
+    }
+
     fn bed(self) -> [Self; 4] {
-        let cover = Self {
-            color: BED_BLUE,
-            base: (self.top - 0.038).max(self.base),
-            top: self.top + 0.007,
-            ..self.part(Kind::Bedcover, vec2(0.0, 0.126), vec2(1.019, 0.766), self.radius)
-        };
-        let pillow = |side: f32| Self {
-            color: vec3(0.78, 0.75, 0.71),
-            base: self.top,
-            top: self.top + 0.021,
-            ..self.part(Kind::BedPillow, vec2(side * 0.23, -0.380), vec2(0.42, 0.173), 0.062)
+        let cover = self
+            .part(Kind::Bedcover, vec2(0.0, 0.126), vec2(1.019, 0.766), self.radius)
+            .span((self.top - 0.038).max(self.base), self.top + 0.007)
+            .tinted(BED_BLUE);
+        let pillow = |side: f32| {
+            self.part(Kind::BedPillow, vec2(side * 0.23, -0.380), vec2(0.42, 0.173), 0.062)
+                .span(self.top, self.top + 0.021)
+                .tinted(vec3(0.78, 0.75, 0.71))
         };
         [self, cover, pillow(-1.0), pillow(1.0)]
     }
 
     fn sofa(self) -> [Self; 6] {
         let base_top = self.at_height(0.40);
-        let cushion = |center, size, height, radius, tint| Self {
-            color: self.color * tint,
-            base: base_top - 0.006,
-            top: self.at_height(height),
-            ..self.part(Kind::SofaCushion, center, size, radius)
+        let cushion = |x, y, w, h, top, radius, tint| {
+            self.part(Kind::SofaCushion, vec2(x, y), vec2(w, h), radius)
+                .span(base_top - 0.006, self.at_height(top))
+                .tinted(self.color * tint)
         };
         [
-            Self { top: base_top, ..self },
-            cushion(vec2(-0.193, 0.123), vec2(0.377, 0.724), 0.56, 0.054, 1.04),
-            cushion(vec2(0.193, 0.123), vec2(0.377, 0.724), 0.56, 0.054, 1.04),
-            cushion(vec2(-0.441, 0.040), vec2(0.118, 0.890), 0.77, 0.074, 0.96),
-            cushion(vec2(0.441, 0.040), vec2(0.118, 0.890), 0.77, 0.074, 0.96),
-            cushion(vec2(0.0, -0.380), vec2(1.0, 0.240), 1.0, 0.081, 0.92),
+            self.span(self.base, base_top),
+            cushion(-0.193, 0.123, 0.377, 0.724, 0.56, 0.054, 1.04),
+            cushion(0.193, 0.123, 0.377, 0.724, 0.56, 0.054, 1.04),
+            cushion(-0.441, 0.040, 0.118, 0.890, 0.77, 0.074, 0.96),
+            cushion(0.441, 0.040, 0.118, 0.890, 0.77, 0.074, 0.96),
+            cushion(0.0, -0.380, 1.0, 0.240, 1.0, 0.081, 0.92),
         ]
     }
 
     fn desk_chair(self) -> [Self; 5] {
         let foot =
             Self { kind: Kind::ChairFoot, color: self.color * 0.71, solid: false, top: self.at_height(0.09), ..self };
-        let seat = Self {
-            base: self.at_height(0.28),
-            top: self.at_height(0.39),
-            ..self.part(self.kind, vec2(0.0, 0.065), vec2(0.795, 0.70), 0.071)
-        };
+        let seat = self
+            .part(self.kind, vec2(0.0, 0.065), vec2(0.795, 0.70), 0.071)
+            .span(self.at_height(0.28), self.at_height(0.39));
         let back =
-            Self { base: seat.top - 0.009, ..self.part(Kind::ChairBack, vec2(0.0, -0.380), vec2(0.805, 0.18), 0.053) };
-        let arm = |side: f32| Self {
-            base: seat.top - 0.008,
-            top: self.at_height(0.48),
-            ..self.part(Kind::ChairArm, vec2(side * 0.444, 0.0), vec2(0.107, 0.56), 0.024)
+            self.part(Kind::ChairBack, vec2(0.0, -0.380), vec2(0.805, 0.18), 0.053).span(seat.top - 0.009, self.top);
+        let arm = |side: f32| {
+            self.part(Kind::ChairArm, vec2(side * 0.444, 0.0), vec2(0.107, 0.56), 0.024)
+                .span(seat.top - 0.008, self.at_height(0.48))
         };
         [foot, seat, back, arm(-1.0), arm(1.0)]
     }
 
     fn dining_chair(self) -> [Self; 2] {
-        let seat = Self { top: self.at_height(0.51), ..self.part(self.kind, vec2(0.0, 0.06), vec2(1.0, 0.85), 0.052) };
-        [seat, Self {
-            base: seat.top - 0.013,
-            ..self.part(Kind::DiningChairBack, vec2(0.0, -0.412), vec2(0.96, 0.155), 0.024)
-        }]
+        let seat = self.part(self.kind, vec2(0.0, 0.06), vec2(1.0, 0.85), 0.052).span(self.base, self.at_height(0.51));
+        let back = self
+            .part(Kind::DiningChairBack, vec2(0.0, -0.412), vec2(0.96, 0.155), 0.024)
+            .span(seat.top - 0.013, self.top);
+        [seat, back]
     }
 
     pub fn window(self) -> [Self; 2] {
         let q = self.quad;
         let center = q.center + q.axis.perp() * ((q.size.y - WALL_THICKNESS) * 0.5);
+        let plain = Self { solid: true, radius: 0.0, ..self };
         let wall = palette(Material::Paint);
         [
             Self {
                 quad: Quad::new(center, q.size, q.axis),
-                color: wall * wall,
                 layer: WALL,
-                base: 0.0,
-                top: self.base,
-                solid: true,
-                radius: 0.0,
-                ..self
+                ..plain.span(0.0, self.base).tinted(wall * wall)
             },
-            Self {
-                quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis),
-                kind: Kind::GlassPane,
-                solid: true,
-                radius: 0.0,
-                ..self
-            },
+            Self { quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis), kind: Kind::GlassPane, ..plain },
         ]
     }
 
     fn toilet(self) -> [Self; 3] {
         let width = self.quad.size.x;
         [
-            Self {
-                top: self.at_height(0.39),
-                ..self.part(Kind::ToiletPedestal, vec2(0.0, 0.04), vec2(0.49, 0.63), width * 0.20)
-            },
-            Self {
-                base: self.at_height(0.30),
-                top: self.at_height(0.56),
-                ..self.part(self.kind, vec2(0.0, 0.11), vec2(0.94, 0.76), width * 0.43)
-            },
-            Self {
-                base: self.at_height(0.27),
-                ..self.part(Kind::ToiletTank, vec2(0.0, -0.34), vec2(0.91, 0.32), 0.036)
-            },
+            self.part(Kind::ToiletPedestal, vec2(0.0, 0.04), vec2(0.49, 0.63), width * 0.20)
+                .span(self.base, self.at_height(0.39)),
+            self.part(self.kind, vec2(0.0, 0.11), vec2(0.94, 0.76), width * 0.43)
+                .span(self.at_height(0.30), self.at_height(0.56)),
+            self.part(Kind::ToiletTank, vec2(0.0, -0.34), vec2(0.91, 0.32), 0.036).span(self.at_height(0.27), self.top),
         ]
     }
 
     fn kettle(self) -> [Self; 2] {
         let q = self.quad;
-        [
-            Self {
-                quad: Quad::new(q.point(Vec2::NEG_Y * 0.121), vec2(0.043, 0.087), q.axis),
-                kind: Kind::KettleHandle,
-                color: vec3(0.40, 0.37, 0.31),
-                base: self.at_height(0.22),
-                top: self.top - 0.003,
-                radius: 0.019,
-                ..self
-            },
-            self,
-        ]
+        let handle = Self {
+            quad: Quad::new(q.point(Vec2::NEG_Y * 0.121), vec2(0.043, 0.087), q.axis),
+            kind: Kind::KettleHandle,
+            radius: 0.019,
+            ..self.span(self.at_height(0.22), self.top - 0.003).tinted(vec3(0.40, 0.37, 0.31))
+        };
+        [handle, self]
     }
 
     fn pedestal_sink(self) -> [Self; 2] {
-        let rim = Self { base: self.top - 0.025, ..self };
+        let rim = self.span(self.top - 0.025, self.top);
         let offset = vec2(0.0, -0.063 / self.quad.size.y);
-        [Self { top: rim.base + 0.003, ..self.part(Kind::SinkPedestal, offset, vec2(0.36, 0.44), 0.079) }, rim]
+        [self.part(Kind::SinkPedestal, offset, vec2(0.36, 0.44), 0.079).span(self.base, rim.base + 0.003), rim]
     }
 
     fn purifier_table(self) -> [Self; 2] {
-        let lid = Self { base: self.top - 0.043 * HEIGHT_SCALE, ..self };
-        let drum = Self {
-            color: vec3(0.078, 0.081, 0.076),
-            top: lid.base,
-            ..self.part(Kind::PurifierDrum, Vec2::ZERO, Vec2::splat(0.96), self.radius * 0.96)
-        };
+        let lid = self.span(self.top - 0.043 * HEIGHT_SCALE, self.top);
+        let drum = self
+            .part(Kind::PurifierDrum, Vec2::ZERO, Vec2::splat(0.96), self.radius * 0.96)
+            .span(self.base, lid.base)
+            .tinted(vec3(0.078, 0.081, 0.076));
         [drum, lid]
     }
 
     fn upright_purifier(self) -> [Self; 3] {
-        let foot = |side| Self {
-            top: self.base + 0.11 * HEIGHT_SCALE,
-            ..self.part(Kind::PurifierLeg, vec2(0.0, side), vec2(1.24, 0.105), 0.010)
+        let foot = |side| {
+            self.part(Kind::PurifierLeg, vec2(0.0, side), vec2(1.24, 0.105), 0.010)
+                .span(self.base, self.base + 0.11 * HEIGHT_SCALE)
         };
-        [foot(-0.38), foot(0.38), Self { base: self.base + 0.07 * HEIGHT_SCALE, ..self }]
+        [foot(-0.38), foot(0.38), self.span(self.base + 0.07 * HEIGHT_SCALE, self.top)]
     }
 
     pub fn parts(self) -> impl Iterator<Item = Self> {

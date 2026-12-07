@@ -8,8 +8,7 @@ use crate::{
         surface::{HEIGHT_SCALE, coverage},
     },
 };
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Rect, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 pub(in crate::render) fn rooms(
     frame: &mut Frame<'_>,

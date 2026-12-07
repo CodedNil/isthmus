@@ -148,11 +148,10 @@ impl Scene {
                 let (p, r) = (item.pos.truncate(), item.size.truncate() * 0.5);
                 (a.min(p - r), b.max(p + r))
             });
-        let entrance = objects.iter().find(|item| item.kind == Kind::EntryDoor).map(|item| item.pos.truncate());
-        let heater = objects.iter().position(|item| item.kind == Kind::DeskHeater);
-        let air_monitor = objects.iter().position(|item| item.kind == Kind::AirMonitor);
-        let purifiers =
-            [Kind::PurifierTable, Kind::StandingPurifier].map(|kind| objects.iter().position(|item| item.kind == kind));
+        let locate = |kind| objects.iter().position(|item| item.kind == kind);
+        let entrance = locate(Kind::EntryDoor).map(|index| objects[index].pos.truncate());
+        let [heater, air_monitor] = [Kind::DeskHeater, Kind::AirMonitor].map(locate);
+        let purifiers = [Kind::PurifierTable, Kind::StandingPurifier].map(locate);
         let power_meter = rooms.iter().find(|room| room.power_meter).and_then(|room| {
             let anchor = layout::world(room.position, origin);
             room_regions.iter().position(|room| room.contains(anchor)).map(|index| (anchor, index))

@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 
 async fn snapshot(client: &mut Socket, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
     loop {
-        if let Update::Snapshot(state) = client.json::<Update>().await.unwrap()
+        if let Update::Snapshot(state) = client.receive::<Update>().await.unwrap()
             && state.connected
             && ready(&state)
         {
@@ -15,7 +15,7 @@ async fn snapshot(client: &mut Socket, ready: impl Fn(&Snapshot) -> bool) -> Sna
 
 async fn event(peer: &mut Socket, id: &str, state: Value) {
     let state = if state.is_string() { json!({"state": state}) } else { state };
-    send(peer, json!({"id": 1, "type": "event", "event": {"data": {"entity_id": id, "new_state": state}}}))
+    send_json(peer, &json!({"id": 1, "type": "event", "event": {"data": {"entity_id": id, "new_state": state}}}))
         .await
         .unwrap();
 }
@@ -25,7 +25,7 @@ async fn result(peer: &mut Socket, id: u64, value: Value) {
     if !value.is_null() {
         response["result"] = value;
     }
-    send(peer, response).await.unwrap();
+    send_json(peer, &response).await.unwrap();
 }
 
 async fn fan_service(peer: &mut Socket, service: &str, data: Value) {
@@ -37,7 +37,7 @@ async fn fan_service(peer: &mut Socket, service: &str, data: Value) {
 }
 
 async fn command(client: &mut Socket, group: &str, action: LevelAction) {
-    send_json(&mut client.writer, &Command::LevelCommand(LevelCommand { group: group.into(), action })).await.unwrap();
+    send_json(client, &Command::LevelCommand(LevelCommand { group: group.into(), action })).await.unwrap();
 }
 
 #[tokio::test]
@@ -51,9 +51,9 @@ async fn home_bridge() {
         let home_assistant = tokio::spawn(async move {
             let (stream, _) = upstream.accept().await.unwrap();
             let mut peer = Socket::accept_at(stream, "/api/websocket", None).await.unwrap();
-            send(&mut peer, json!({"type": "auth_required"})).await.unwrap();
+            send_json(&mut peer, &json!({"type": "auth_required"})).await.unwrap();
             assert_eq!(receive(&mut peer).await.unwrap()["access_token"], "test-token");
-            send(&mut peer, json!({"type": "auth_ok"})).await.unwrap();
+            send_json(&mut peer, &json!({"type": "auth_ok"})).await.unwrap();
             assert_eq!(receive(&mut peer).await.unwrap()["type"], "subscribe_events");
             result(&mut peer, 1, Value::Null).await;
             assert_eq!(receive(&mut peer).await.unwrap()["type"], "get_states");
@@ -135,27 +135,14 @@ async fn home_bridge() {
             event(&mut peer, POWER_ENTITY, json!("410")).await;
             stale_seen.await.unwrap();
             event(&mut peer, HEATER_METER, json!({"state": "0.6", "last_changed":"2026-12-06T12:00:04Z"})).await;
-            fan_service(&mut peer, "turn_on", json!({"preset_mode": "auto"})).await;
-            event(
-                &mut peer,
-                Purifier::Bedroom.entity(),
-                json!({"state": "on", "attributes": {
-                    "percentage": 20, "preset_mode": "auto"
-                }}),
-            )
-            .await;
-            fan_service(&mut peer, "set_percentage", json!({"percentage": 70})).await;
-            event(&mut peer, Purifier::Bedroom.entity(), json!({"state": "on", "attributes": {"percentage": 70}}))
-                .await;
-            fan_service(&mut peer, "set_preset_mode", json!({"preset_mode": "auto"})).await;
-            event(
-                &mut peer,
-                Purifier::Bedroom.entity(),
-                json!({"state": "on", "attributes": {
-                    "percentage": 70, "preset_mode": "auto"
-                }}),
-            )
-            .await;
+            for (service, data, attributes) in [
+                ("turn_on", json!({"preset_mode": "auto"}), json!({"percentage": 20, "preset_mode": "auto"})),
+                ("set_percentage", json!({"percentage": 70}), json!({"percentage": 70})),
+                ("set_preset_mode", json!({"preset_mode": "auto"}), json!({"percentage": 70, "preset_mode": "auto"})),
+            ] {
+                fan_service(&mut peer, service, data).await;
+                event(&mut peer, Purifier::Bedroom.entity(), json!({"state": "on", "attributes": attributes})).await;
+            }
             restored_seen.await.unwrap();
         });
 
@@ -184,10 +171,10 @@ async fn home_bridge() {
             ));
         }
         let mut client = Socket::connect_at(&authority, "/", Some("test-lares-token")).await.unwrap();
-        let Update::Snapshot(initial) = client.json::<Update>().await.unwrap() else {
+        let Update::Snapshot(initial) = client.receive::<Update>().await.unwrap() else {
             panic!("expected snapshot");
         };
-        let Update::Presence { tracks } = client.json::<Update>().await.unwrap() else {
+        let Update::Presence { tracks } = client.receive::<Update>().await.unwrap() else {
             panic!("expected presence");
         };
         assert_eq!(tracks[0].id, 7);
@@ -232,8 +219,8 @@ async fn home_bridge() {
         assert_eq!(changed.bin_days.blue, Some(0));
         assert_eq!(changed.bin_days.black, None);
         command(&mut client, "light.local_kitchen", LevelAction::Toggle).await;
-        send_json(&mut client.writer, &Command::StopHeater).await.unwrap();
-        send_json(&mut client.writer, &Command::StopHeater).await.unwrap();
+        send_json(&mut client, &Command::StopHeater).await.unwrap();
+        send_json(&mut client, &Command::StopHeater).await.unwrap();
         let stale = snapshot(&mut client, |state| state.energy.watts == Some(410.0)).await;
         assert!(stale.heater.powered && stale.heater.watts.is_none());
         received_stale.send(()).unwrap();

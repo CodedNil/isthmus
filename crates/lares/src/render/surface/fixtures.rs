@@ -1,8 +1,7 @@
 //! Recessed bowls and the details on kitchen appliance cases.
 use super::{Mark, band, coverage, grain};
 use crate::home::Kind;
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 fn rounded(p: Vec2, size: Vec2, radius: f32) -> f32 {
     Shape::rounded_rect(Quad::new(Vec2::ZERO, size, Vec2::X), radius).distance_at(p)

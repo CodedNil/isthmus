@@ -1,21 +1,28 @@
-//! Native RFC 6455 text connections for the Home Assistant and Lares links.
+//! Lares upgrades and text transport for both Lares and Home Assistant.
+use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Serialize;
 #[cfg(feature = "server")]
 use serde::de::DeserializeOwned;
-use std::{
-    fs::File,
-    io::{self, Read},
-};
+use std::io;
 #[cfg(feature = "server")]
 use subtle::ConstantTimeEq as _;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
     net::TcpStream,
 };
+#[cfg(feature = "server")]
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Error, Message as WireMessage, Utf8Bytes,
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::{Role, WebSocketConfig},
+    },
+};
 #[cfg(feature = "client")]
 use {
     std::sync::{Arc, LazyLock},
-    tokio::io::split,
     tokio_rustls::{
         TlsConnector,
         rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
@@ -24,59 +31,33 @@ use {
 
 const MAX_HEADER: usize = 8192;
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
-const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(super) struct Socket {
-    pub reader: Reader,
-    pub writer: Writer,
-}
+trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+type Transport = Box<dyn Duplex>;
+type WebSocket = WebSocketStream<BufReader<Transport>>;
 
-pub(super) struct Reader {
-    stream: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
-    expect_mask: bool,
-    partial: Option<Vec<u8>>,
-    frame: Vec<u8>,
-}
-
-pub(super) struct Writer {
-    stream: Box<dyn AsyncWrite + Send + Unpin>,
-    entropy: Option<File>,
-    buffer: Vec<u8>,
-}
+pub(super) struct Socket(WebSocket);
 
 pub(super) enum Message {
-    Text(String),
-    Ping(Vec<u8>),
+    Text(Utf8Bytes),
+    Ping,
     Pong,
-    Close(Vec<u8>),
+    Close,
 }
 
 impl Socket {
-    fn split(stream: TcpStream, client: bool) -> io::Result<Self> {
-        stream.set_nodelay(true)?;
-        let (read, write) = stream.into_split();
-        Self::from_halves(read, write, client)
-    }
-
-    fn from_halves(
-        read: impl AsyncRead + Send + Unpin + 'static,
-        write: impl AsyncWrite + Send + Unpin + 'static,
-        client: bool,
-    ) -> io::Result<Self> {
-        let entropy = client.then(|| File::open("/dev/urandom")).transpose()?;
-        Ok(Self {
-            reader: Reader {
-                stream: BufReader::new(Box::new(read)),
-                expect_mask: !client,
-                partial: None,
-                frame: Vec::new(),
-            },
-            writer: Writer { stream: Box::new(write), entropy, buffer: Vec::new() },
-        })
+    async fn from_stream(stream: BufReader<Transport>, role: Role) -> Self {
+        let limits = WebSocketConfig::default()
+            .read_buffer_size(MAX_HEADER)
+            .write_buffer_size(0)
+            .max_frame_size(Some(MAX_MESSAGE))
+            .max_message_size(Some(MAX_MESSAGE));
+        Self(WebSocketStream::from_raw_socket(stream, role, Some(limits)).await)
     }
 
     #[cfg(feature = "server")]
@@ -85,7 +66,9 @@ impl Socket {
     }
 
     pub async fn connect_at(authority: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
-        Self::split(TcpStream::connect(authority).await?, true)?.upgrade(authority, path, token).await
+        let stream = TcpStream::connect(authority).await?;
+        stream.set_nodelay(true)?;
+        Self::upgrade(Box::new(stream), authority, path, token).await
     }
 
     #[cfg(feature = "client")]
@@ -98,24 +81,22 @@ impl Socket {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let stream = TcpStream::connect(authority).await?;
         stream.set_nodelay(true)?;
-        let (read, write) = split(TLS.connect(name, stream).await?);
-        Self::from_halves(read, write, true)?.upgrade(authority, path, token).await
+        Self::upgrade(Box::new(TLS.connect(name, stream).await?), authority, path, token).await
     }
 
-    async fn upgrade(mut self, authority: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
+    async fn upgrade(stream: Transport, authority: &str, path: &str, token: Option<&str>) -> io::Result<Self> {
+        let mut stream = BufReader::new(stream);
         if !path.starts_with('/') || !authority.bytes().chain(path.bytes()).all(|b| b.is_ascii_graphic()) {
             return Err(invalid("invalid WebSocket address"));
         }
-        let mut nonce = [0; 16];
-        self.writer.entropy.as_mut().expect("client entropy").read_exact(&mut nonce)?;
-        let key = base64(&nonce);
+        let key = generate_key();
         let authorization = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{authorization}\r\n"
         );
-        self.writer.stream.write_all(request.as_bytes()).await?;
-        self.writer.stream.flush().await?;
-        let response = self.reader.header().await?;
+        stream.write_all(request.as_bytes()).await?;
+        stream.flush().await?;
+        let response = read_header(&mut stream).await?;
         let mut lines = response.lines();
         let status = lines
             .next()
@@ -132,19 +113,20 @@ impl Socket {
             ));
         }
         if !upgrade(&response)
-            || header(&response, "Sec-WebSocket-Accept") != Some(accept(&key).as_str())
+            || header(&response, "Sec-WebSocket-Accept") != Some(derive_accept_key(key.as_bytes()).as_str())
             || header(&response, "Sec-WebSocket-Extensions").is_some()
             || header(&response, "Sec-WebSocket-Protocol").is_some()
         {
             return Err(invalid("WebSocket upgrade rejected"));
         }
-        Ok(self)
+        Ok(Self::from_stream(stream, Role::Client).await)
     }
 
     #[cfg(feature = "server")]
     pub async fn accept_at(stream: TcpStream, path: &str, token: Option<&str>) -> io::Result<Self> {
-        let mut socket = Self::split(stream, false)?;
-        let request = socket.reader.header().await?;
+        stream.set_nodelay(true)?;
+        let mut stream = BufReader::new(Box::new(stream) as Transport);
+        let request = read_header(&mut stream).await?;
         let request_path = request.lines().next().and_then(|line| line.strip_prefix("GET ")?.strip_suffix(" HTTP/1.1"));
         if request_path != Some(path)
             || !upgrade(&request)
@@ -156,7 +138,7 @@ impl Socket {
         if let Some(token) = token {
             let provided = header(&request, "Authorization").and_then(|value| value.strip_prefix("Bearer "));
             if !provided.is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes()))) {
-                socket.writer.stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await?;
+                stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await?;
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
         }
@@ -167,156 +149,85 @@ impl Socket {
         }
         let reply = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-            accept(key)
+            derive_accept_key(key.as_bytes())
         );
-        socket.writer.stream.write_all(reply.as_bytes()).await?;
-        Ok(socket)
+        stream.write_all(reply.as_bytes()).await?;
+        Ok(Self::from_stream(stream, Role::Server).await)
     }
 
     #[cfg(feature = "server")]
-    pub async fn json<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+    pub async fn receive<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         loop {
-            match self.reader.message().await? {
+            match self.message().await? {
                 Message::Text(text) => return Ok(serde_json::from_str(&text)?),
-                Message::Ping(data) => self.writer.frame(10, &data).await?,
+                Message::Ping => self.flush().await?,
                 Message::Pong => {}
-                Message::Close(data) => {
-                    self.writer.frame(8, &data).await?;
-                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                Message::Close => {
+                    self.flush().await?;
+                    return Err(io::ErrorKind::ConnectionAborted.into());
                 }
             }
         }
-    }
-}
-
-impl Reader {
-    async fn header(&mut self) -> io::Result<String> {
-        let mut bytes = Vec::new();
-        let mut stream = (&mut self.stream).take(MAX_HEADER as u64);
-        while stream.read_until(b'\n', &mut bytes).await? > 0 {
-            if bytes.ends_with(b"\r\n\r\n") {
-                return String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-            }
-        }
-        Err(invalid(if stream.limit() == 0 {
-            "WebSocket handshake too large"
-        } else {
-            "incomplete WebSocket handshake"
-        }))
-    }
-
-    // Every byte consumed from the stream is kept across a cancelled read.
-    async fn fill(&mut self, length: usize) -> io::Result<()> {
-        while self.frame.len() < length {
-            let bytes = self.stream.fill_buf().await?;
-            if bytes.is_empty() {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            let count = bytes.len().min(length - self.frame.len());
-            self.frame.extend_from_slice(&bytes[..count]);
-            self.stream.consume(count);
-        }
-        Ok(())
     }
 
     pub async fn message(&mut self) -> io::Result<Message> {
-        loop {
-            self.fill(2).await?;
-            let flags = self.frame[0];
-            let size = self.frame[1];
-            let finished = flags & 0x80 != 0;
-            let opcode = flags & 0x0f;
-            let masked = size & 0x80 != 0;
-            if flags & 0x70 != 0 || masked != self.expect_mask || (opcode >= 8 && (!finished || size & 127 > 125)) {
-                return Err(invalid("invalid WebSocket frame"));
-            }
-            let (header, inline_length) = match size & 127 {
-                126 => (4, 0),
-                127 => (10, 0),
-                small => (2, u64::from(small)),
-            };
-            self.fill(header).await?;
-            let length =
-                self.frame[2..header].iter().fold(inline_length, |value, &byte| (value << 8) | u64::from(byte));
-            let partial_len = self.partial.as_ref().map_or(0, Vec::len);
-            if length > MAX_MESSAGE as u64 || opcode < 8 && partial_len + length as usize > MAX_MESSAGE {
-                return Err(invalid("WebSocket message too large"));
-            }
-            let payload_start = header + if masked { 4 } else { 0 };
-            self.fill(payload_start + length as usize).await?;
-            let mut payload = self.frame.split_off(payload_start);
-            if masked {
-                mask_bytes(&mut payload, self.frame[header..payload_start].try_into().expect("frame mask"));
-            }
-            self.frame.clear();
-            match opcode {
-                0 => {
-                    let partial = self.partial.as_mut().ok_or_else(|| invalid("unexpected WebSocket continuation"))?;
-                    partial.extend(payload);
-                    if finished {
-                        return text(self.partial.take().expect("message in progress"));
-                    }
-                }
-                1 if self.partial.is_none() => {
-                    if finished {
-                        return text(payload);
-                    }
-                    self.partial = Some(payload);
-                }
-                8 if length != 1 => return Ok(Message::Close(payload)),
-                9 => return Ok(Message::Ping(payload)),
-                10 => return Ok(Message::Pong),
-                _ => return Err(invalid("unsupported WebSocket frame")),
-            }
+        match self.0.next().await.transpose().map_err(socket_error)? {
+            Some(WireMessage::Text(text)) => Ok(Message::Text(text)),
+            Some(WireMessage::Ping(_)) => Ok(Message::Ping),
+            Some(WireMessage::Pong(_)) => Ok(Message::Pong),
+            Some(WireMessage::Close(_)) => Ok(Message::Close),
+            Some(_) => Err(invalid("unsupported WebSocket frame")),
+            None => Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
-}
 
-impl Writer {
     pub async fn json(&mut self, value: &(impl Serialize + Sync)) -> io::Result<()> {
-        self.frame(1, &serde_json::to_vec(value)?).await
+        self.text(serde_json::to_string(value)?).await
     }
 
-    pub async fn frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let masked = if self.entropy.is_some() { 0x80 } else { 0 };
-        let bytes = &mut self.buffer;
-        bytes.clear();
-        bytes.reserve(14 + payload.len());
-        bytes.push(0x80 | opcode);
-        match payload.len() {
-            length @ 0..=125 => bytes.push(masked | length as u8),
-            length @ 126..=65535 => {
-                bytes.push(masked | 0x7e);
-                bytes.extend((length as u16).to_be_bytes());
-            }
-            length => {
-                bytes.push(masked | 127);
-                bytes.extend((length as u64).to_be_bytes());
-            }
+    pub async fn text(&mut self, text: impl Into<Utf8Bytes>) -> io::Result<()> {
+        self.send(WireMessage::Text(text.into())).await
+    }
+
+    #[cfg(feature = "server")]
+    pub async fn ping(&mut self, body: &'static [u8]) -> io::Result<()> {
+        self.send(WireMessage::Ping(body.into())).await
+    }
+
+    #[cfg(feature = "server")]
+    pub async fn reject(&mut self) -> io::Result<()> {
+        self.send(WireMessage::Close(Some(CloseFrame { code: CloseCode::Policy, reason: "".into() }))).await
+    }
+
+    // tungstenite queues the RFC 6455 reply to a ping or close when we read it.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        match self.0.flush().await {
+            Ok(()) | Err(Error::ConnectionClosed) => Ok(()),
+            Err(error) => Err(socket_error(error)),
         }
-        if let Some(entropy) = &mut self.entropy {
-            let mut mask = [0; 4];
-            entropy.read_exact(&mut mask)?;
-            bytes.extend(mask);
-            let start = bytes.len();
-            bytes.extend(payload);
-            mask_bytes(&mut bytes[start..], mask);
-        } else {
-            bytes.extend(payload);
-        }
-        self.stream.write_all(bytes).await?;
-        self.stream.flush().await
+    }
+
+    async fn send(&mut self, frame: WireMessage) -> io::Result<()> {
+        self.0.send(frame).await.map_err(socket_error)
     }
 }
 
-fn text(payload: Vec<u8>) -> io::Result<Message> {
-    String::from_utf8(payload).map(Message::Text).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+fn socket_error(error: Error) -> io::Error {
+    match error {
+        Error::Io(error) => error,
+        _ => io::Error::new(io::ErrorKind::InvalidData, error),
+    }
 }
 
-fn mask_bytes(payload: &mut [u8], mask: [u8; 4]) {
-    for (byte, mask) in payload.iter_mut().zip(mask.iter().cycle()) {
-        *byte ^= mask;
+async fn read_header(stream: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    let mut stream = stream.take(MAX_HEADER as u64);
+    while stream.read_until(b'\n', &mut bytes).await? > 0 {
+        if bytes.ends_with(b"\r\n\r\n") {
+            return String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+        }
     }
+    Err(invalid(if stream.limit() == 0 { "WebSocket handshake too large" } else { "incomplete WebSocket handshake" }))
 }
 
 fn header<'headers>(request: &'headers str, name: &str) -> Option<&'headers str> {
@@ -335,72 +246,17 @@ fn upgrade(request: &str) -> bool {
     contains("Upgrade", "websocket") && contains("Connection", "upgrade")
 }
 
-fn accept(key: &str) -> String {
-    base64(&sha1(format!("{key}{GUID}").as_bytes()))
-}
-
-fn base64(data: &[u8]) -> String {
-    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let word = (u32::from(chunk[0]) << 16)
-            | (u32::from(chunk.get(1).copied().unwrap_or_default()) << 8)
-            | u32::from(chunk.get(2).copied().unwrap_or_default());
-        for i in 0..4 {
-            output.push(if i <= chunk.len() { char::from(table[((word >> (18 - i * 6)) & 63) as usize]) } else { '=' });
-        }
-    }
-    output
-}
-
-// SHA-1 is part of the RFC 6455 challenge response, not used for authentication.
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
-    padded.extend((data.len() as u64 * 8).to_be_bytes());
-    let mut hash = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
-    for block in padded.as_chunks::<64>().0 {
-        let mut words = [0u32; 80];
-        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for i in 16..80 {
-            words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = hash;
-        for (i, word) in words.into_iter().enumerate() {
-            let (function, constant) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-                _ => (b ^ c ^ d, 0xca62_c1d6),
-            };
-            let sum = a.rotate_left(5).wrapping_add(function).wrapping_add(e).wrapping_add(constant).wrapping_add(word);
-            [a, b, c, d, e] = [sum, a, b.rotate_left(30), c, d];
-        }
-        for (value, next) in hash.iter_mut().zip([a, b, c, d, e]) {
-            *value = value.wrapping_add(next);
-        }
-    }
-    let mut output = [0; 20];
-    for (bytes, word) in output.as_chunks_mut::<4>().0.iter_mut().zip(hash) {
-        *bytes = word.to_be_bytes();
-    }
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::future::ready;
-    use tokio::io::{duplex, split};
+    use tokio::io::duplex;
 
     #[tokio::test]
     async fn partial_frame() {
         let (mut peer, stream) = duplex(256);
-        let (read, write) = split(stream);
-        let mut reader = Socket::from_halves(read, write, true).unwrap().reader;
+        let stream = BufReader::new(Box::new(stream) as Transport);
+        let mut reader = Socket::from_stream(stream, Role::Client).await;
         let payload = "a".repeat(126);
         peer.write_all(&[0x81, 126, 0]).await.unwrap();
         tokio::select! {
@@ -413,8 +269,30 @@ mod tests {
         assert!(matches!(reader.message().await.unwrap(), Message::Text(text) if text == payload));
     }
 
+    #[tokio::test]
+    async fn buffered_text_and_control_frames_interoperate() {
+        let (mut peer, stream) = duplex(256);
+        let mut socket = Socket::from_stream(BufReader::new(Box::new(stream) as Transport), Role::Server).await;
+        // An independent wire fixture: fragmented UTF-8 text with a ping between fragments.
+        for (opcode, byte) in [(0x01, b'o'), (0x89, b'x'), (0x80, b'k')] {
+            peer.write_all(&[opcode, 0x81, 1, 2, 3, 4, byte ^ 1]).await.unwrap();
+        }
+        assert!(matches!(socket.message().await.unwrap(), Message::Ping));
+        socket.flush().await.unwrap();
+        let mut pong = [0; 3];
+        peer.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong, [0x8a, 1, b'x']);
+        assert!(matches!(socket.message().await.unwrap(), Message::Text(text) if text == "ok"));
+        peer.write_all(&[0x88, 0x82, 1, 2, 3, 4, 0x03 ^ 1, 0xe8 ^ 2]).await.unwrap();
+        assert!(matches!(socket.message().await.unwrap(), Message::Close));
+        socket.flush().await.unwrap();
+        let mut close = [0; 4];
+        peer.read_exact(&mut close).await.unwrap();
+        assert_eq!(close, [0x88, 2, 0x03, 0xe8]);
+    }
+
     #[test]
     fn websocket_handshake() {
-        assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(derive_accept_key(b"dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
 }

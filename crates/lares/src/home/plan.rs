@@ -10,13 +10,15 @@ use isthmus::glam::{Vec2, Vec3, vec2};
 const SHOWER_TRAY_HEIGHT: f32 = 0.15;
 const SHOWER_GLASS_HEIGHT: f32 = WALL_HEIGHT - SHOWER_TRAY_HEIGHT;
 const KITCHEN_JOINERY_TOP: f32 = WALL_HEIGHT - 0.08;
+const UPPER_BASE: f32 = 1.45;
+const UPPER_DEPTH: f32 = 0.30;
 const KITCHEN_LEFT_UPPER_X: f32 = -1.40;
 const KITCHEN_LEFT_UPPER_END: f32 = -1.25;
 const HEADBOARD_POS: Vec3 = Vec3::new(1.84, -0.45, 0.15);
 const HEADBOARD_SIZE: Vec3 = Vec3::new(1.44, 0.11, 1.11);
 
 pub fn rooms() -> Vec<Room> {
-    add_sensors(RoomId::ALL.into_iter().map(furnished_room).collect())
+    add_sensors(RoomId::ALL.iter().copied().map(furnished_room).collect())
 }
 
 fn furnished_room(id: RoomId) -> Room {
@@ -45,22 +47,23 @@ fn add_sensors(mut rooms: Vec<Room>) -> Vec<Room> {
             Sensor::Lounge => RoomId::Lounge,
             Sensor::Bedroom => RoomId::Bedroom,
         };
-        let room = &mut rooms[RoomId::ALL.iter().position(|&room| room == id).expect("sensor room is in the plan")];
+        let room = &mut rooms[id as usize];
         let (mount, forward, height) = sensor.mount();
         let mount = Vec2::from_array(mount);
         let axis = (Vec2::from_array(forward) - mount).normalize();
-        let point = origin + (mount + axis * 0.035) * vec2(1.0, -1.0) - room.position;
-        let size = if matches!(sensor, Sensor::Bedroom) {
-            Vec3::new(0.075, 0.09, 0.055)
-        } else {
-            Vec3::new(0.095, 0.12, 0.055)
-        };
+        let mut size = Vec3::new(0.095, 0.12, 0.055);
         let pos = match sensor {
             Sensor::Kitchen => {
                 Vec3::new(KITCHEN_LEFT_UPPER_X + 0.07, KITCHEN_LEFT_UPPER_END + 0.09, KITCHEN_JOINERY_TOP)
             }
-            Sensor::Lounge => (point + Vec2::Y * 0.09).extend(height - size.z * 0.5),
-            Sensor::Bedroom => HEADBOARD_POS + Vec3::new(0.0, HEADBOARD_SIZE.x * 0.40, HEADBOARD_SIZE.z),
+            Sensor::Lounge => {
+                let point = origin + (mount + axis * 0.035) * vec2(1.0, -1.0) - room.position;
+                (point + Vec2::Y * 0.09).extend(height - size.z * 0.5)
+            }
+            Sensor::Bedroom => {
+                size = Vec3::new(0.075, 0.09, size.z);
+                HEADBOARD_POS + Vec3::new(0.0, HEADBOARD_SIZE.x * 0.40, HEADBOARD_SIZE.z)
+            }
         };
         room.furniture.push(Object {
             rotation: vec2(axis.y, axis.x),
@@ -127,6 +130,11 @@ fn lounge() -> Room {
         .furniture_material(Kind::BlackBin, (0.107, 2.08, 0.0), (0.205, 0.28, 0.57), 0.0, Material::Paint)
 }
 
+fn upper(room: Room, x: f32, y: f32, length: f32, rotation: f32) -> Room {
+    let size = (length, UPPER_DEPTH, KITCHEN_JOINERY_TOP - UPPER_BASE);
+    room.furniture_material(Kind::KitchenUpper, (x, y, UPPER_BASE), size, rotation, Material::Maple)
+}
+
 fn kitchen() -> Room {
     let fridge_y = -0.32;
     let fridge_width = 0.65;
@@ -136,15 +144,12 @@ fn kitchen() -> Room {
     let right_start = upper_start - 0.02;
     let right_center = f32::midpoint(right_start, back_edge);
     let right_length = back_edge - right_start;
-    let cabinet_depth = 0.30;
-    let upper_base = 1.45;
-    let upper_height = KITCHEN_JOINERY_TOP - upper_base;
     let left_wall = -1.55;
     let right_wall = 1.75;
     let window_x = 0.3;
     let window_width = 1.4;
     let window_clearance = window_width * 0.5 + 0.03;
-    let upper_end = back_edge - cabinet_depth;
+    let upper_end = back_edge - UPPER_DEPTH;
     let left_center = f32::midpoint(-1.25, back_edge);
     let left_worktop = (back_edge + 1.25, 0.55, 0.9);
     let mut room = Room::from_plan(RoomId::Kitchen, Material::Floorboards)
@@ -156,24 +161,13 @@ fn kitchen() -> Room {
         .furniture_material(Kind::Counter, (1.475, right_center, 0.0), (right_length, 0.55, 0.9), 90.0, Material::Stone)
         .furniture_material(Kind::KitchenSink, (0.1, 1.225, 0.0), (2.2, 0.55, 0.9), 0.0, Material::Stone);
     for (x, start, rotation) in
-        [(KITCHEN_LEFT_UPPER_X, KITCHEN_LEFT_UPPER_END, -90.0), (right_wall - cabinet_depth * 0.5, upper_start, 90.0)]
+        [(KITCHEN_LEFT_UPPER_X, KITCHEN_LEFT_UPPER_END, -90.0), (right_wall - UPPER_DEPTH * 0.5, upper_start, 90.0)]
     {
-        room = room.furniture_material(
-            Kind::KitchenUpper,
-            (x, f32::midpoint(start, upper_end), upper_base),
-            (upper_end - start, cabinet_depth, upper_height),
-            rotation,
-            Material::Maple,
-        );
+        room = upper(room, x, f32::midpoint(start, upper_end), upper_end - start, rotation);
     }
+    let fridge = (fridge_width, 0.55, KITCHEN_JOINERY_TOP);
     room = room
-        .furniture_material(
-            Kind::Fridge,
-            (1.475, fridge_y, 0.0),
-            (fridge_width, 0.55, KITCHEN_JOINERY_TOP),
-            90.0,
-            Material::Maple,
-        )
+        .furniture_material(Kind::Fridge, (1.475, fridge_y, 0.0), fridge, 90.0, Material::Maple)
         .furniture(Kind::Oven, (-1.275, 0.125, 0.90), (0.52, 0.47, 0.028), -90.0)
         .furniture(Kind::Kettle, (1.38, 0.46, 0.905), (0.21, 0.25, 0.26), 90.0)
         .furniture(Kind::Microwave, (1.38, 1.08, 0.905), (0.46, 0.33, 0.30), 45.0)
@@ -181,13 +175,7 @@ fn kitchen() -> Room {
         .furniture(Kind::AirFryer, (-1.18, -0.75, 0.905), (0.415, 0.27, 0.325), -90.0)
         .furniture(Kind::Toaster, (1.36, 0.13, 0.905), (0.28, 0.18, 0.18), 90.0);
     for (left, right) in [(left_wall, window_x - window_clearance), (window_x + window_clearance, right_wall)] {
-        room = room.furniture_material(
-            Kind::KitchenUpper,
-            (f32::midpoint(left, right), back_edge - cabinet_depth * 0.5, upper_base),
-            (right - left, cabinet_depth, upper_height),
-            0.0,
-            Material::Maple,
-        );
+        room = upper(room, f32::midpoint(left, right), back_edge - UPPER_DEPTH * 0.5, right - left, 0.0);
     }
     room
 }

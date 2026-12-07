@@ -15,7 +15,7 @@ pub(super) const STALE: Duration = Duration::from_secs(5);
 // The Shelly lease is 60 s; renew at 40 s and stop trusting it before it can lapse.
 const RENEW: Duration = Duration::from_secs(40);
 const LEASE_WATCHDOG: Duration = Duration::from_secs(50);
-const LIVE_TRACK: &[u8] = br#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
+const LIVE_TRACK: &str = r#"{"id":1,"src":"lares","method":"Presence.LiveTrack"}"#;
 
 /// Clear data on disconnect, never report a departed person from a lost radar.
 #[derive(Default)]
@@ -88,18 +88,14 @@ async fn run(authority: String, latest: watch::Sender<Sample>) {
     while !latest.is_closed() {
         tokio::select! {
             () = latest.closed() => break,
-            () = stream(&authority, &latest) => latest.send_replace(Sample::default()),
+            _ = stream(&authority, &latest) => latest.send_replace(Sample::default()),
         };
         sleep(Duration::from_secs(3)).await;
     }
 }
 
-async fn stream(authority: &str, latest: &watch::Sender<Sample>) {
-    let Ok(Ok(Socket { mut reader, mut writer })) =
-        timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await
-    else {
-        return;
-    };
+async fn stream(authority: &str, latest: &watch::Sender<Sample>) -> Option<()> {
+    let mut socket = timeout(Duration::from_secs(4), Socket::connect(authority, "/rpc")).await.ok()?.ok()?;
     let mut renew = interval(RENEW);
     let mut watchdog = interval(Duration::from_secs(1));
     let mut last_evidence = Instant::now();
@@ -109,14 +105,12 @@ async fn stream(authority: &str, latest: &watch::Sender<Sample>) {
         let message = tokio::select! {
             _ = renew.tick() => {
                 requested_at = Instant::now();
-                if writer.frame(1, LIVE_TRACK).await.is_err() {
-                    return;
-                }
+                socket.text(LIVE_TRACK).await.ok()?;
                 continue;
             }
             _ = watchdog.tick() => {
                 if last_evidence.elapsed() >= LEASE_WATCHDOG {
-                    return;
+                    return None;
                 }
                 latest.send_if_modified(|sample| {
                     if !sample.tracks.is_empty() && sample.seen.is_some_and(|seen| seen.elapsed() >= STALE) {
@@ -128,20 +122,20 @@ async fn stream(authority: &str, latest: &watch::Sender<Sample>) {
                 });
                 continue;
             }
-            message = reader.message() => message,
+            message = socket.message() => message.ok()?,
         };
         match message {
-            Ok(Message::Text(text)) => match packet(&text) {
+            Message::Text(text) => match packet(&text) {
                 Packet::Lease => {
                     last_evidence = Instant::now();
                     let until = requested_at + LEASE_WATCHDOG;
                     if until <= last_evidence {
-                        return;
+                        return None;
                     }
                     leased_until = Some(until);
                     latest.send_if_modified(|sample| sample.renew_empty(last_evidence, until));
                 }
-                Packet::Unavailable => return,
+                Packet::Unavailable => return None,
                 Packet::Sample(mut sample) => {
                     let seen = Instant::now();
                     if sample.known || !sample.tracks.is_empty() {
@@ -152,13 +146,9 @@ async fn stream(authority: &str, latest: &watch::Sender<Sample>) {
                 }
                 Packet::Other => {}
             },
-            Ok(Message::Ping(bytes)) => {
-                if writer.frame(10, &bytes).await.is_err() {
-                    return;
-                }
-            }
-            Ok(Message::Pong) => {}
-            Ok(Message::Close(_)) | Err(_) => return,
+            Message::Ping => socket.flush().await.ok()?,
+            Message::Pong => {}
+            Message::Close => return None,
         }
     }
 }
@@ -172,14 +162,15 @@ enum Packet {
 
 fn packet(text: &str) -> Packet {
     let Ok(value) = serde_json::from_str::<Value>(text) else { return Packet::Other };
-    if value["id"] == 1 {
-        if value.get("error").is_some() {
-            return Packet::Unavailable;
-        }
-        // RPC responses appear as result on the wire, or params on some revisions.
-        if value.get("result").or_else(|| value.get("params")).is_some() && value.get("method").is_none() {
-            return Packet::Lease;
-        }
+    if value["id"] == 1 && value.get("error").is_some() {
+        return Packet::Unavailable;
+    }
+    // An RPC acknowledgement on its own says nothing about occupancy.
+    if value["id"] == 1
+        && value.get("method").is_none()
+        && (value.get("result").is_some() || value.get("params").is_some())
+    {
+        return Packet::Lease;
     }
     if value["method"] == "NotifyStatus" {
         let presence = &value["params"]["presence"];
@@ -214,13 +205,8 @@ fn parse_tracks(value: &Value) -> Option<Sample> {
 }
 
 fn receiver(sensor: Sensor) -> watch::Receiver<Sample> {
-    let key = match sensor {
-        Sensor::Kitchen => "LARES_RADAR_KITCHEN_ADDR",
-        Sensor::Lounge => "LARES_RADAR_LOUNGE_ADDR",
-        Sensor::Bedroom => "LARES_RADAR_BEDROOM_ADDR",
-    };
-    let authority =
-        env::var(key).ok().filter(|address| !address.is_empty()).unwrap_or_else(|| sensor.authority().to_owned());
+    let (key, default) = sensor.endpoint();
+    let authority = env::var(key).ok().filter(|address| !address.is_empty()).unwrap_or_else(|| default.to_owned());
     let (latest, updates) = watch::channel(Sample::default());
     tokio::spawn(run(authority, latest));
     updates

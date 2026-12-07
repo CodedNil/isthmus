@@ -53,6 +53,10 @@ pub struct Forecast {
     pub week: [ForecastSlot; WEEK_SLOTS],
 }
 
+fn reading<T: Copy>(series: &[Option<T>], index: Option<usize>) -> Option<T> {
+    series.get(index?).copied().flatten()
+}
+
 fn degrees(temperature: Option<f32>) -> String {
     temperature.map_or_else(|| "—".into(), |value| format!("{value:.0}°"))
 }
@@ -74,11 +78,9 @@ impl From<Response> for Forecast {
                 });
                 ForecastSlot {
                     label,
-                    temperature: degrees(index.and_then(|i| hourly.temperature_2m.get(i).copied().flatten())),
-                    weather: condition(
-                        index.and_then(|i| hourly.weather_code.get(i).copied().flatten()).unwrap_or_default(),
-                    ),
-                    daylight: f32::from(index.and_then(|i| hourly.is_day.get(i).copied().flatten()).unwrap_or(1)),
+                    temperature: degrees(reading(&hourly.temperature_2m, index)),
+                    weather: condition(reading(&hourly.weather_code, index).unwrap_or_default()),
+                    daylight: f32::from(reading(&hourly.is_day, index).unwrap_or(1)),
                 }
             }),
             week: array::from_fn(|index| ForecastSlot {

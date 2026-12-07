@@ -1,7 +1,6 @@
 //! Map overlays and their shared labels and history cards.
 use super::Frame;
-use isthmus::prelude::*;
-use isthmus_2d::{Line, Text};
+use isthmus_2d::prelude::*;
 
 pub(crate) mod air_quality;
 pub(crate) mod airflow;

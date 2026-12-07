@@ -24,34 +24,27 @@ pub(super) enum Gesture {
     Level(LightPress),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct LightPress {
     fixture: usize,
     group: &'static str,
     origin: Vec2,
     deadline: Option<Instant>,
-    slider: Option<LightSlider>,
 }
 
 impl LightPress {
-    fn deadline(&self) -> Option<Instant> {
-        self.deadline.filter(|_| self.slider.is_none())
-    }
-
-    fn drag_anchor(&self, position: Vec2) -> Option<f32> {
+    fn vertical_drag(self, position: Vec2) -> bool {
         let delta = (position - self.origin).abs();
-        (self.deadline().is_some() && delta.y >= LIGHT_DRAG_THRESHOLD && delta.y >= delta.x).then_some(self.origin.y)
+        self.deadline.is_some() && delta.y >= LIGHT_DRAG_THRESHOLD && delta.y >= delta.x
     }
 }
 
 pub(super) struct LightSlider {
     fixture: usize,
     released: Option<Instant>,
-    bottom: f32,
+    style: LightDimmer,
     length: f32,
     grab: Vec2,
-    rail_x: f32,
-    radius: f32,
-    auto_left: f32,
     initial_level: Option<f32>,
     level: Option<f32>,
     opened: Instant,
@@ -65,24 +58,22 @@ impl App {
         self.advance_light_press(now);
         self.viewport = viewport;
         self.hovering = true;
-        if let Gesture::Level(press) = &self.gesture
-            && let Some(grab_y) = press.drag_anchor(position)
-        {
-            self.open_light_slider(grab_y, now);
-        }
-        self.pointer = position;
-        match &mut self.gesture {
+        match self.gesture {
             Gesture::Pan(origin, initial) => {
-                self.camera = *initial;
-                self.camera.pan(*origin, position, viewport);
+                self.camera = initial;
+                self.camera.pan(origin, position, viewport);
             }
             Gesture::Level(press) => {
-                if let Some(slider) = &mut press.slider {
+                if self.slider.is_none() && press.vertical_drag(position) {
+                    self.open_slider(press, press.origin.y, now);
+                }
+                if let Some(slider) = &mut self.slider {
                     slider.move_to(position, now);
                 }
             }
             _ => {}
         }
+        self.pointer = position;
     }
 
     pub(crate) const fn pointer_left(&mut self) {
@@ -137,15 +128,17 @@ impl App {
                 group,
                 origin: self.pointer,
                 deadline: dimmable.then_some(now + LIGHT_HOLD),
-                slider: None,
             });
-            self.closing_dimmer = None;
+            self.slider = None;
         } else {
             self.pointer_pan();
         }
     }
 
-    pub(crate) const fn pointer_pan(&mut self) {
+    pub(crate) fn pointer_pan(&mut self) {
+        if matches!(self.gesture, Gesture::Level(_)) {
+            self.slider = None;
+        }
         self.gesture = Gesture::Pan(self.pointer, self.camera);
     }
 
@@ -166,12 +159,9 @@ impl App {
             }
             _ => return,
         };
-        let action = if let Some(mut slider) = press.slider {
-            let change = (slider.level != slider.initial_level)
-                .then(|| slider.level.map_or(LevelAction::Auto, LevelAction::Set));
+        let action = if let Some(slider) = &mut self.slider {
             slider.released = Some(now);
-            self.closing_dimmer = Some(slider);
-            change
+            (slider.level != slider.initial_level).then(|| slider.level.map_or(LevelAction::Auto, LevelAction::Set))
         } else {
             (press.deadline.is_none_or(|deadline| now < deadline)
                 && self.pointer.distance_squared(press.origin) < LIGHT_DRAG_THRESHOLD.powi(2))
@@ -183,27 +173,26 @@ impl App {
     }
 
     pub(crate) fn light_deadline(&self) -> Option<Instant> {
-        match &self.gesture {
-            Gesture::Level(press) => press.deadline(),
+        match self.gesture {
+            Gesture::Level(press) if self.slider.is_none() => press.deadline,
             _ => None,
         }
     }
 
     pub(crate) fn advance_light_press(&mut self, now: Instant) {
-        if self.light_deadline().is_some_and(|deadline| now >= deadline) {
-            self.open_light_slider(self.pointer.y, now);
-        }
-        if let Some(released) = self.closing_dimmer.as_ref().and_then(|slider| slider.released)
-            && now.saturating_duration_since(released).as_secs_f32() >= DIMMER_CLOSE
+        if let Gesture::Level(press) = self.gesture
+            && self.light_deadline().is_some_and(|deadline| now >= deadline)
         {
-            self.closing_dimmer = None;
+            self.open_slider(press, self.pointer.y, now);
+        }
+        if self.slider.as_ref().is_some_and(|slider| slider.closing(now) >= 1.0) {
+            self.slider = None;
         }
     }
 
-    fn open_light_slider(&mut self, grab_y: f32, now: Instant) {
-        let Gesture::Level(press) = &mut self.gesture else { return };
+    fn open_slider(&mut self, press: LightPress, grab_y: f32, now: Instant) {
         let camera = self.camera.perspective(self.viewport);
-        press.slider = Some(LightSlider::open(&self.scene, camera, self.viewport, press, grab_y, now));
+        self.slider = Some(LightSlider::open(&self.scene, camera, self.viewport, press, grab_y, now));
     }
 
     pub fn scrolled(&mut self, amount: f32) {
@@ -217,13 +206,7 @@ impl App {
     }
 
     pub(super) fn dimmer_at(&self, camera: Perspective, size: Vec2, now: Instant) -> LightDimmer {
-        let active = match &self.gesture {
-            Gesture::Level(press) => press.slider.as_ref(),
-            _ => None,
-        };
-        active
-            .or(self.closing_dimmer.as_ref())
-            .map_or_else(LightDimmer::default, |slider| slider.render(&self.scene, camera, size, now))
+        self.slider.as_ref().map_or_else(LightDimmer::default, |slider| slider.render(&self.scene, camera, size, now))
     }
 }
 
@@ -232,16 +215,11 @@ impl LightSlider {
         self.impulse * (-now.saturating_duration_since(self.moved).as_secs_f32() * 8.5).exp()
     }
 
-    fn handle(&self) -> Vec2 {
-        let shift = if self.level.is_none() { self.auto_left } else { 0.0 };
-        Vec2::new(self.rail_x - shift, self.bottom - self.level.unwrap_or_default() * self.length)
-    }
-
     fn move_to(&mut self, position: Vec2, now: Instant) {
         let cursor = position - self.grab;
-        let level = ((self.bottom - cursor.y) / self.length).clamp(0.0, 1.0);
-        let left = cursor.x <= self.rail_x - self.auto_left * 0.52;
-        let level = if self.auto_left == 0.0 {
+        let level = ((self.style.track.y - cursor.y) / self.length).clamp(0.0, 1.0);
+        let left = cursor.x <= self.style.rail_x - self.style.auto_left * 0.52;
+        let level = if self.style.auto_left == 0.0 {
             Some(level)
         } else {
             (!(left && (self.level.is_none() || level < 0.065))).then(|| Purifier::snap(level))
@@ -254,7 +232,7 @@ impl LightSlider {
         self.level = level;
     }
 
-    fn open(scene: &Scene, camera: Perspective, viewport: Vec2, press: &LightPress, grab_y: f32, now: Instant) -> Self {
+    fn open(scene: &Scene, camera: Perspective, viewport: Vec2, press: LightPress, grab_y: f32, now: Instant) -> Self {
         let (projected, radius) = scene.control_marker(camera, press.fixture);
         let center = projected + viewport * 0.5;
         let fan = Purifier::from_entity(press.group);
@@ -275,15 +253,19 @@ impl LightSlider {
             .min((center.y - 16.0) / (1.0 - level).max(0.001))
             .min((viewport.y - center.y - 16.0) / level.max(0.001))
             .max(32.0);
+        let bottom = center.y + level * length;
         Self {
             fixture: press.fixture,
             released: None,
-            bottom: center.y + level * length,
+            style: LightDimmer {
+                track: Vec2::new(bottom - length, bottom),
+                rail_x,
+                radius,
+                auto_left,
+                ..Default::default()
+            },
             length,
             grab: Vec2::new(press.origin.x - rail_x + shift, grab_y - center.y),
-            rail_x,
-            radius,
-            auto_left,
             initial_level,
             level: initial_level,
             opened: now,
@@ -292,26 +274,29 @@ impl LightSlider {
         }
     }
 
+    fn closing(&self, now: Instant) -> f32 {
+        self.released.map_or(0.0, |released| now.saturating_duration_since(released).as_secs_f32() / DIMMER_CLOSE)
+    }
+
     fn render(&self, scene: &Scene, camera: Perspective, size: Vec2, now: Instant) -> LightDimmer {
-        let closing =
-            self.released.map_or(0.0, |released| now.saturating_duration_since(released).as_secs_f32() / DIMMER_CLOSE);
+        let closing = self.closing(now);
         if closing >= 1.0 {
             return LightDimmer::default();
         }
+        let level = self.level.unwrap_or_default();
+        let auto = self.level.is_none();
+        let shift = if auto { self.style.auto_left } else { 0.0 };
         LightDimmer {
             anchor: scene.control_marker(camera, self.fixture).0 + size * 0.5,
-            handle: self.handle(),
-            track: Vec2::new(self.bottom - self.length, self.bottom),
-            rail_x: self.rail_x,
-            auto_left: self.auto_left,
-            auto: self.level.is_none(),
-            radius: self.radius,
-            emission: scene.objects[self.fixture].emission_color * self.level.unwrap_or_default(),
+            handle: Vec2::new(self.style.rail_x - shift, self.style.track.y - level * self.length),
+            auto,
+            emission: scene.objects[self.fixture].emission_color * level,
             phase: now.saturating_duration_since(self.opened).as_secs_f32(),
             opening: (self.released.unwrap_or(now).saturating_duration_since(self.opened).as_secs_f32() / DIMMER_OPEN)
                 .min(1.0),
             closing,
             momentum: self.momentum(now),
+            ..self.style
         }
     }
 }

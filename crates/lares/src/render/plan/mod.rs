@@ -6,7 +6,7 @@ use super::{
     Frame, Globals, Perspective, Renderer, Scene, Sun,
     geometry::{layout, motion::Mover},
     light::{
-        illumination::{self, Blocker, Floor, Map, Source},
+        illumination::{self, Blocker, Floor, Grid, Map, Source},
         photometry, shadows,
     },
     overlay::{air_quality, airflow, badges, dimmer, forecast, heater, monitor, power::PowerPlot, presence},
@@ -16,8 +16,8 @@ use crate::{
     home::{Kind, Object},
     presence::Ghost,
 };
-use isthmus::{RenderError, Resident, SurfaceHandle, prelude::*};
-use isthmus_2d::{Quad, Rect, install_fonts};
+use isthmus::{RenderError, Resident, SurfaceHandle};
+use isthmus_2d::{install_fonts, prelude::*};
 use paint::{background, shade};
 use spatial::Spatial;
 use std::{ops::Range, sync::OnceLock};
@@ -351,8 +351,11 @@ impl View {
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_, surface| {
                             let point = map.origin + surface.pixel;
-                            let height =
-                                illumination::probe_height(map, blockers, blocker_bins, blocker_indices, point);
+                            let height = illumination::probe_height(
+                                map,
+                                Grid::new(blockers, blocker_bins, blocker_indices),
+                                point,
+                            );
                             vec4(height, 0.0, 0.0, 0.0)
                         });
                 });
@@ -383,12 +386,9 @@ impl View {
                         .paint(|frame, surface| {
                             illumination::transport(
                                 map,
+                                Grid::new(blockers, blocker_bins, blocker_indices),
+                                Grid::new(floors, bins, indices),
                                 blockers,
-                                blocker_bins,
-                                blocker_indices,
-                                floors,
-                                bins,
-                                indices,
                                 paths,
                                 sources,
                                 heights,
@@ -409,9 +409,7 @@ impl View {
                         .paint(|_frame, surface| {
                             illumination::filter(
                                 map,
-                                blockers,
-                                blocker_bins,
-                                blocker_indices,
+                                Grid::new(blockers, blocker_bins, blocker_indices),
                                 heights,
                                 transport,
                                 map.origin + surface.pixel,
@@ -448,12 +446,9 @@ impl View {
                             let (point, sweep, pixel) = frame.globals.camera.sightline(surface.pixel + screen_offset);
                             shade(
                                 map,
+                                Grid::new(blockers, blocker_bins, blocker_indices),
+                                Grid::new(marks, bins, indices),
                                 blockers,
-                                blocker_bins,
-                                blocker_indices,
-                                marks,
-                                bins,
-                                indices,
                                 paths,
                                 sources,
                                 light,

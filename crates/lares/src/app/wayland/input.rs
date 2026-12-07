@@ -21,8 +21,7 @@ pub(super) struct Input {
     pointer: Option<WlPointer>,
     touch: Option<WlTouch>,
     touch_id: Option<i32>,
-    pointer_enter: Option<u32>,
-    cursor_shape: Option<Shape>,
+    pointer_focus: Option<(u32, Option<Shape>)>,
 }
 
 impl Input {
@@ -33,13 +32,15 @@ impl Input {
 
 impl Wayland {
     pub(super) fn update_cursor(&mut self) {
-        let (Some(serial), Some(cursor)) = (self.input.pointer_enter, &self.input.cursor) else { return };
+        let (Some((serial, current)), Some(cursor)) = (&mut self.input.pointer_focus, &self.input.cursor) else {
+            return;
+        };
         let over_control = self.input.touch_id.is_none()
             && self.runtime.as_ref().is_some_and(|runtime| runtime.app.hovering_control());
         let shape = if over_control { Shape::Pointer } else { Shape::Default };
-        if self.input.cursor_shape != Some(shape) {
-            cursor.set_shape(serial, shape);
-            self.input.cursor_shape = Some(shape);
+        if *current != Some(shape) {
+            cursor.set_shape(*serial, shape);
+            *current = Some(shape);
         }
     }
 
@@ -65,6 +66,13 @@ impl Wayland {
             }
         });
         self.update_cursor();
+    }
+
+    fn pointer_unfocused(&mut self) {
+        self.input.pointer_focus = None;
+        if self.input.touch_id.is_none() {
+            self.release_input();
+        }
     }
 
     pub(super) fn release_input(&mut self) {
@@ -100,16 +108,10 @@ dispatch!(Wayland, WlSeat, |state, proxy, event, queue| {
             if pointer.version() >= 3 {
                 pointer.release();
             }
-            state.input.pointer_enter = None;
-            state.input.cursor_shape = None;
-            if state.input.touch_id.is_none() {
-                state.release_input();
-            }
+            state.pointer_unfocused();
         }
         if capabilities.contains(wl_seat::Capability::Touch) {
-            if state.input.touch.is_none() {
-                state.input.touch = Some(proxy.get_touch(queue, ()));
-            }
+            state.input.touch.get_or_insert_with(|| proxy.get_touch(queue, ()));
         } else if let Some(touch) = state.input.touch.take() {
             if touch.version() >= 3 {
                 touch.release();
@@ -123,23 +125,16 @@ dispatch!(Wayland, WlSeat, |state, proxy, event, queue| {
 
 dispatch!(Wayland, WlPointer, |state, _proxy, event, _queue| {
     match event {
-        wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } if surface == state.window.native.wl => {
-            state.input.pointer_enter = Some(serial);
-            state.input.cursor_shape = None;
+        wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } if surface == state.window.wl => {
+            state.input.pointer_focus = Some((serial, None));
             if state.input.touch_id.is_none() {
                 state.move_pointer(surface_x, surface_y, true);
             } else {
                 state.update_cursor();
             }
         }
-        wl_pointer::Event::Leave { .. } => {
-            state.input.pointer_enter = None;
-            state.input.cursor_shape = None;
-            if state.input.touch_id.is_none() {
-                state.release_input();
-            }
-        }
-        event if state.input.pointer_enter.is_some() && state.input.touch_id.is_none() => match event {
+        wl_pointer::Event::Leave { .. } => state.pointer_unfocused(),
+        event if state.input.pointer_focus.is_some() && state.input.touch_id.is_none() => match event {
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => state.move_pointer(surface_x, surface_y, true),
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(button), .. } => {
                 state.press_pointer(button == wl_pointer::ButtonState::Pressed);
@@ -159,7 +154,7 @@ dispatch!(Wayland, WlTouch, |state, _proxy, event, _queue| {
     match event {
         wl_touch::Event::Down { id, surface, x, y, .. }
             if state.input.touch_id.is_none()
-                && surface == state.window.native.wl
+                && surface == state.window.wl
                 && state.runtime.as_ref().is_some_and(|runtime| !runtime.app.is_dragging()) =>
         {
             state.input.touch_id = Some(id);

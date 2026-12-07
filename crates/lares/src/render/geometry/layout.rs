@@ -4,7 +4,7 @@ use crate::{
     home::{Kind, Material, Object, Room, Walls},
     render::{EXTERIOR_WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
 };
-use isthmus::glam::{Vec2, Vec3, Vec4, vec2};
+use isthmus::glam::{Vec2, Vec4, vec2};
 use isthmus_2d::Rect;
 
 pub fn origin(rooms: &[Room]) -> Vec2 {
@@ -58,50 +58,43 @@ fn wall_runs(interior: &[Rect], exterior: &[Rect], cuts: &[Rect]) -> (Vec<Object
         edges.dedup_by(|a, b| (*a - *b).abs() < 0.000_1);
         edges
     };
-    let xs = edges(0);
-    let ys = edges(1);
+    let [xs, ys] = [0, 1].map(edges);
     let centers = |edges: &[f32]| edges.windows(2).map(|edge| f32::midpoint(edge[0], edge[1])).collect::<Vec<_>>();
     let (cx, cy) = (centers(&xs), centers(&ys));
     let width = cx.len();
     let mut occupied = vec![None; width * cy.len()];
+    let cells =
+        |centers: &[f32], min, max| centers.partition_point(|&x| x <= min)..centers.partition_point(|&x| x < max);
     for (rect, kind) in regions() {
-        let start = cx.partition_point(|&x| x <= rect.min.x);
-        let end = cx.partition_point(|&x| x < rect.max.x);
-        if start >= end {
-            continue;
-        }
-        let first_row = cy.partition_point(|&y| y <= rect.min.y);
-        let last_row = cy.partition_point(|&y| y < rect.max.y);
-        for row in first_row..last_row {
-            occupied[row * width + start..row * width + end].fill(kind);
+        let cols = cells(&cx, rect.min.x, rect.max.x);
+        if !cols.is_empty() {
+            for row in cells(&cy, rect.min.y, rect.max.y) {
+                occupied[row * width + cols.start..row * width + cols.end].fill(kind);
+            }
         }
     }
 
     let faces = wall_faces([&xs, &ys], &occupied);
     let mut runs = Vec::new();
-    for row in 0..ys.len().saturating_sub(1) {
+    for row in 0..cy.len() {
+        let start = row * width;
         let mut col = 0;
-        while col < width {
-            let cell = occupied[row * width + col];
-            let Some(kind) = cell else {
-                col += 1;
-                continue;
-            };
-            let mut right = col + 1;
-            while right < width && occupied[row * width + right] == Some(kind) {
-                right += 1;
-            }
+        while let Some((skip, kind)) =
+            occupied[start + col..start + width].iter().enumerate().find_map(|(skip, cell)| Some((skip, (*cell)?)))
+        {
+            col += skip;
+            let right =
+                col + occupied[start + col..start + width].iter().take_while(|&&cell| cell == Some(kind)).count();
             let mut next_row = row;
-            while next_row + 1 < ys.len() {
-                let span = &mut occupied[next_row * width + col..next_row * width + right];
-                if span.iter().any(|&cell| cell != Some(kind)) {
+            for row_cells in occupied.chunks_exact_mut(width).skip(row) {
+                let span = &mut row_cells[col..right];
+                if !span.iter().all(|&cell| cell == Some(kind)) {
                     break;
                 }
                 span.fill(None);
                 next_row += 1;
             }
-            let min = vec2(xs[col], ys[row]);
-            let max = vec2(xs[right], ys[next_row]);
+            let (min, max) = (vec2(xs[col], ys[row]), vec2(xs[right], ys[next_row]));
             runs.push(Object::new(
                 kind,
                 ((min + max) * 0.5).extend(0.0),
@@ -124,31 +117,30 @@ fn wall_faces(edges: [&[f32]; 2], occupied: &[Option<Kind>]) -> Vec<Object> {
                 let index = if axis == 0 { run * width + fixed } else { fixed * width + run };
                 occupied[index].is_some()
             };
+            let edges = (0..along.len().saturating_sub(1)).map(|run| {
+                let before = plane > 0 && filled(plane - 1, run);
+                let after = plane + 1 < planes.len() && filled(plane, run);
+                i32::from(before) - i32::from(after)
+            });
             let mut start = 0;
             let mut direction = 0;
-            for run in 0..along.len() {
-                let next = if run + 1 < along.len() {
-                    let before = plane > 0 && filled(plane - 1, run);
-                    let after = plane + 1 < planes.len() && filled(plane, run);
-                    i32::from(before) - i32::from(after)
-                } else {
-                    0
-                };
+            for (run, next) in edges.chain([0]).enumerate() {
                 if next == direction {
                     continue;
                 }
                 if direction != 0 {
-                    let mut center = Vec2::ZERO;
-                    center[axis] = coordinate;
-                    center[1 - axis] = f32::midpoint(along[start], along[run]);
-                    let mut normal = Vec2::ZERO;
-                    normal[axis] = direction as f32;
+                    let middle = f32::midpoint(along[start], along[run]);
+                    let (center, rotation) = if axis == 0 {
+                        (vec2(coordinate, middle), vec2(0.0, direction as f32))
+                    } else {
+                        (vec2(middle, coordinate), vec2(direction as f32, 0.0))
+                    };
                     faces.push(Object {
-                        rotation: vec2(normal.y, normal.x),
+                        rotation,
                         ..Object::new(
                             Kind::WallFace,
                             center.extend(0.0),
-                            Vec3::new(0.0, along[run] - along[start], WALL_HEIGHT),
+                            vec2(0.0, along[run] - along[start]).extend(WALL_HEIGHT),
                             Material::Paint,
                         )
                     });
@@ -217,40 +209,34 @@ pub fn compile(rooms: &[Room], origin: Vec2) -> (Vec<Object>, Vec<Object>, Vec<O
 }
 
 /// The full square where two exterior wall runs meet, including their outside notch.
-fn corner_blocks(room: &Room, rooms: &[Room], origin: Vec2) -> Vec<Rect> {
+fn corner_blocks<'a>(room: &'a Room, rooms: &'a [Room], origin: Vec2) -> impl Iterator<Item = Rect> + 'a {
     let outline = &room.outline;
     let count = outline.len();
-    let area: f32 = (0..count).map(|i| outline[i].perp_dot(outline[(i + 1) % count])).sum();
-    // The outward side of an edge, in authored axes.
-    let outward =
-        |direction: Vec2| if area > 0.0 { vec2(direction.y, -direction.x) } else { vec2(-direction.y, direction.x) };
-    let walled = |a: Vec2, b: Vec2| room.walls.contains(Walls::from_bits_retain(1 << edge_side(a, b)));
-    let open_air = |point: Vec2| !rooms.iter().any(|other| contains(other, room.position + point));
-    let mut blocks = Vec::new();
-    for index in 0..count {
+    let area: f32 = edges(outline).map(|(a, b)| a.perp_dot(b)).sum();
+    let outward = move |v: Vec2| if area > 0.0 { vec2(v.y, -v.x) } else { vec2(-v.y, v.x) };
+    let walled = move |a, b| room.walls.contains(Walls::from_bits_retain(1 << edge_side(a, b)));
+    let open_air = move |point| !rooms.iter().any(|other| contains(other, room.position + point));
+    (0..count).filter_map(move |index| {
         let (before, corner, after) =
             (outline[(index + count - 1) % count], outline[index], outline[(index + 1) % count]);
         let (arrive, leave) = ((corner - before).normalize(), (after - corner).normalize());
         // Only outside corners leave a notch.
         if arrive.perp_dot(leave) * area.signum() <= 0.0 || !walled(before, corner) || !walled(corner, after) {
-            continue;
+            return None;
         }
         let (first, second) = (outward(arrive), outward(leave));
         let reach = WALL_THICKNESS + 0.01;
         // Probes sit just off each wall, away from the corner, so a neighbour sharing the wall is found.
-        let (back, forward) = (corner - arrive * 0.05, corner + leave * 0.05);
-        if !open_air(back + first * reach)
-            || !open_air(forward + second * reach)
-            || !open_air(corner + (first + second) * reach)
-        {
-            continue;
-        }
-        let offset = (EXTERIOR_WALL_THICKNESS - WALL_THICKNESS) * 0.5;
-        let center = corner + (first + second) * offset;
-        blocks
-            .push(Rect::from_center_size(world(room.position + center, origin), Vec2::splat(EXTERIOR_WALL_THICKNESS)));
-    }
-    blocks
+        let probes = [
+            corner - arrive * 0.05 + first * reach,
+            corner + leave * 0.05 + second * reach,
+            corner + (first + second) * reach,
+        ];
+        probes.into_iter().all(open_air).then(|| {
+            let center = corner + (first + second) * ((EXTERIOR_WALL_THICKNESS - WALL_THICKNESS) * 0.5);
+            Rect::from_center_size(world(room.position + center, origin), Vec2::splat(EXTERIOR_WALL_THICKNESS))
+        })
+    })
 }
 
 fn crossings(outline: &[Vec2], y: f32) -> impl Iterator<Item = f32> + '_ {
@@ -332,13 +318,12 @@ mod tests {
                 Shape::rectangle(Quad::new(wall.pos.truncate(), wall.size.truncate(), Vec2::X)).contains(point)
             })
         };
-        assert!(!blocked(vec2(0.0, 2.13)));
-        assert!(!blocked(vec2(-2.13, 0.0)));
-        assert!(blocked(vec2(1.0, 2.13)));
-        assert!(blocked(vec2(-2.13, 2.13)));
-        assert!(blocked(vec2(1.0, 1.96)));
-        assert!(!blocked(vec2(1.0, 1.92)));
-        assert!(!blocked(vec2(1.0, 2.18)));
+        for point in [vec2(0.0, 2.13), vec2(-2.13, 0.0), vec2(1.0, 1.92), vec2(1.0, 2.18)] {
+            assert!(!blocked(point), "opening blocked at {point:?}");
+        }
+        for point in [vec2(1.0, 2.13), vec2(-2.13, 2.13), vec2(1.0, 1.96)] {
+            assert!(blocked(point), "wall unexpectedly open at {point:?}");
+        }
     }
 
     #[test]

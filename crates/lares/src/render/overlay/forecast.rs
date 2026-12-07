@@ -8,8 +8,7 @@ use crate::{
         weather::{self, WeatherCondition},
     },
 };
-use isthmus::prelude::*;
-use isthmus_2d::{Rect, Shape};
+use isthmus_2d::prelude::*;
 use std::array;
 
 pub fn draw(frame: &mut Frame<'_>, globals: Globals, scene: &Scene, viewport: Vec2) {

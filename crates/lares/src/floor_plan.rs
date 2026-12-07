@@ -1,19 +1,5 @@
 //! Authored room footprints, shared by the headless controller and the rendered floor plan.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RoomId {
-    Hall,
-    Lounge,
-    Kitchen,
-    EntranceStorage,
-    Storage,
-    Bedroom,
-    Ensuite,
-    Boiler,
-    Spare,
-    Bathroom,
-}
-
 pub(crate) const BED_POSITION: (f32, f32, f32) = (0.8, -0.45, 0.0);
 pub(crate) const BED_SIZE: (f32, f32, f32) = (1.4, 2.1, 0.66);
 pub(crate) const BED_YAW: f32 = 90.0;
@@ -23,60 +9,44 @@ pub(crate) struct Footprint {
     pub(crate) outline: &'static [[f32; 2]],
 }
 
+// The declaration order is also the scene’s room-index order.
+macro_rules! plan {
+    ($($room:ident: ($position:expr, $outline:expr)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum RoomId { $($room),+ }
+
+        impl RoomId {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$room),+];
+
+            pub(crate) const fn footprint(self) -> Footprint {
+                match self {
+                    $(Self::$room => Footprint { position: $position, outline: $outline }),+
+                }
+            }
+        }
+    };
+}
+
+plan! {
+    Hall: ([1.35, 0.5], &[[-2.25, -0.55], [2.25, -0.55], [2.25, 0.55], [-1.15, 0.55], [-1.15, 2.55], [-2.25, 2.55]]),
+    Lounge: ([-2.75, -1.4], &[
+        [-3.05, -1.35], [3.05, -1.35], [3.05, 1.35], [1.85, 1.35],
+        [1.85, 2.25], [-0.15, 2.25], [-0.15, 1.35], [-3.05, 1.35],
+    ]),
+    Kitchen: ([-4.2, 1.5], &[[-1.6, -1.55], [1.3, -1.55], [1.3, -0.65], [1.8, -0.65], [1.8, 1.55], [-1.6, 1.55]]),
+    EntranceStorage: ([-1.65, 2.5], &const { rectangle([1.5, 1.1]) }),
+    Storage: ([-1.65, 1.4], &const { rectangle([1.5, 1.1]) }),
+    Bedroom: ([3.85, -0.95], &[[-1.95, -1.8], [1.95, -1.8], [1.95, 1.8], [-0.25, 1.8], [-0.25, 0.9], [-1.95, 0.9]]),
+    Ensuite: ([1.1, -1.4], &[[-0.8, -1.35], [0.8, -1.35], [0.8, 0.35], [0.0, 0.35], [0.0, 1.35], [-0.8, 1.35]]),
+    Boiler: ([1.5, -0.55], &const { rectangle([0.8, 1.0]) }),
+    Spare: ([4.2, 1.95], &[[-1.6, -0.9], [-0.6, -0.9], [-0.6, -1.1], [1.6, -1.1], [1.6, 1.1], [-1.6, 1.1]]),
+    Bathroom: ([1.4, 2.05], &const { rectangle([2.4, 2.0]) }),
+}
+
 impl RoomId {
-    pub(crate) const ALL: [Self; 10] = [
-        Self::Hall,
-        Self::Lounge,
-        Self::Kitchen,
-        Self::EntranceStorage,
-        Self::Storage,
-        Self::Bedroom,
-        Self::Ensuite,
-        Self::Boiler,
-        Self::Spare,
-        Self::Bathroom,
-    ];
-
-    pub(crate) const fn footprint(self) -> Footprint {
-        let (position, outline): (_, &[[f32; 2]]) = match self {
-            Self::Hall => {
-                ([1.35, 0.5], &[[-2.25, -0.55], [2.25, -0.55], [2.25, 0.55], [-1.15, 0.55], [-1.15, 2.55], [
-                    -2.25, 2.55,
-                ]])
-            }
-            Self::Lounge => ([-2.75, -1.4], &[
-                [-3.05, -1.35],
-                [3.05, -1.35],
-                [3.05, 1.35],
-                [1.85, 1.35],
-                [1.85, 2.25],
-                [-0.15, 2.25],
-                [-0.15, 1.35],
-                [-3.05, 1.35],
-            ]),
-            Self::Kitchen => {
-                ([-4.2, 1.5], &[[-1.6, -1.55], [1.3, -1.55], [1.3, -0.65], [1.8, -0.65], [1.8, 1.55], [-1.6, 1.55]])
-            }
-            Self::EntranceStorage => ([-1.65, 2.5], &const { rectangle([1.5, 1.1]) }),
-            Self::Storage => ([-1.65, 1.4], &const { rectangle([1.5, 1.1]) }),
-            Self::Bedroom => {
-                ([3.85, -0.95], &[[-1.95, -1.8], [1.95, -1.8], [1.95, 1.8], [-0.25, 1.8], [-0.25, 0.9], [-1.95, 0.9]])
-            }
-            Self::Ensuite => {
-                ([1.1, -1.4], &[[-0.8, -1.35], [0.8, -1.35], [0.8, 0.35], [0.0, 0.35], [0.0, 1.35], [-0.8, 1.35]])
-            }
-            Self::Boiler => ([1.5, -0.55], &const { rectangle([0.8, 1.0]) }),
-            Self::Spare => {
-                ([4.2, 1.95], &[[-1.6, -0.9], [-0.6, -0.9], [-0.6, -1.1], [1.6, -1.1], [1.6, 1.1], [-1.6, 1.1]])
-            }
-            Self::Bathroom => ([1.4, 2.05], &const { rectangle([2.4, 2.0]) }),
-        };
-        Footprint { position, outline }
-    }
-
     #[cfg(feature = "server")]
     pub(crate) fn at([x, y]: [f32; 2]) -> Option<Self> {
-        Self::ALL.into_iter().find(|room| {
+        Self::ALL.iter().copied().find(|room| {
             let Footprint { position: [px, py], outline } = room.footprint();
             contains(outline.iter().copied(), [x - px, y - py])
         })
@@ -92,7 +62,7 @@ impl RoomId {
 
     #[cfg(feature = "server")]
     pub(crate) fn plan_origin() -> [f32; 2] {
-        origin(Self::ALL.into_iter().flat_map(|room| {
+        origin(Self::ALL.iter().copied().flat_map(|room| {
             let Footprint { position: [x, y], outline } = room.footprint();
             outline.iter().map(move |[dx, dy]| [x + dx, y + dy])
         }))

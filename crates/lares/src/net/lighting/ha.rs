@@ -3,16 +3,12 @@
 use super::{Action, Color, Environment, Visit, Zone, readings};
 use crate::{
     floor_plan::RoomId,
-    net::{Light, Snapshot, radar::Frame},
+    net::{Light, Snapshot, radar::Frame, service_command},
 };
 use jiff::{Timestamp, tz::TimeZone};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    io,
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, time::Duration};
 use tokio::time::Instant;
 
 pub(in crate::net) const SERVICE_EVENTS: u64 = 3;
@@ -25,9 +21,8 @@ const LUX: &str = "sensor.lounge_shelly_presence_gen4_2_illuminance";
 
 #[derive(Default)]
 pub(in crate::net) struct Conditions {
-    sun_below: bool,
-    lux: Option<f32>,
-    rain: Option<(f32, Option<Timestamp>)>,
+    environment: Environment,
+    rain_reported: Option<Timestamp>,
 }
 
 impl Conditions {
@@ -35,35 +30,40 @@ impl Conditions {
         let value = state["state"].as_str();
         let number = || value?.parse::<f32>().ok().filter(|value| value.is_finite() && *value >= 0.0);
         match entity {
-            "sun.sun" => self.sun_below = value == Some("below_horizon"),
-            LUX => self.lux = number(),
+            "sun.sun" => self.environment.sun_below = value == Some("below_horizon"),
+            LUX => self.environment.lounge_lux = number(),
             RAIN => {
-                self.rain = number().filter(|&percent| percent <= 100.0).map(|percent| {
-                    let reported = state["last_reported"].as_str().and_then(|time| time.parse().ok());
-                    (percent, reported)
-                });
+                self.environment.rain = number().filter(|&percent| percent <= 100.0);
+                self.rain_reported = state["last_reported"].as_str().and_then(|time| time.parse().ok());
             }
             _ => {}
         }
     }
 
     fn at(&self, ts: Timestamp) -> Environment {
-        let rain = self
-            .rain
-            .filter(|&(_, reported)| reported.is_none_or(|sent| ts.as_second() - sent.as_second() <= RAIN_MAX_AGE))
-            .map(|(percent, _)| percent);
-        Environment { sun_below: self.sun_below, lounge_lux: self.lux, rain }
+        let fresh = self.rain_reported.is_none_or(|sent| ts.as_second() - sent.as_second() <= RAIN_MAX_AGE);
+        Environment { rain: self.environment.rain.filter(|_| fresh), ..self.environment }
+    }
+}
+
+struct Group {
+    target: String,
+    visit: Visit,
+    previous: Option<LightState>,
+}
+
+impl Group {
+    fn current(&self, state: &Snapshot) -> Option<LightState> {
+        LightState::from_light(state.lights.get(&self.target)?)
     }
 }
 
 pub(in crate::net) struct Lighting {
     floor_origin: [f32; 2],
     timezone: TimeZone,
-    targets: [String; 5],
-    visits: [Visit; 5],
+    groups: [Group; 5],
     conditions: Conditions,
     since: Instant,
-    previous: [Option<LightState>; 5],
     echoes: Echoes,
 }
 
@@ -88,11 +88,9 @@ impl Lighting {
         Ok(Self {
             floor_origin: RoomId::plan_origin(),
             timezone,
-            targets,
-            visits: [Visit::default(); 5],
+            groups: targets.map(|target| Group { target, visit: Visit::default(), previous: None }),
             conditions: Conditions::default(),
             since: Instant::now(),
-            previous: [None; 5],
             echoes: Echoes::default(),
         })
     }
@@ -101,40 +99,28 @@ impl Lighting {
         self.conditions = conditions;
         self.since = now;
         self.echoes = Echoes::default();
-        for zone in Zone::ALL {
-            let i = zone as usize;
-            let actual = self.current(zone, state);
-            let visit = &mut self.visits[i];
-            visit.reset_evidence();
-            visit.occupied = false;
-            visit.scene = None;
-            visit.attempt = None;
-            // Changed during a connection gap? Err on the side of the physical
-            // control rather than restoring what Lares last remembered.
-            if let (Some(before), Some(after)) = (self.previous[i], actual)
+        for group in &mut self.groups {
+            let actual = group.current(state);
+            group.visit.reconnect();
+            // Treat a change during a connection gap as physical control.
+            if let Some((before, after)) = group.previous.zip(actual)
                 && before.differs(after)
             {
-                visit.manual(after.on, now);
+                group.visit.manual(after.on, now);
             }
-            if actual.is_some() {
-                self.previous[i] = actual;
-            }
+            group.previous = actual.or(group.previous);
         }
     }
 
     fn zone(&self, entity: &str) -> Option<Zone> {
         Zone::ALL.into_iter().find(|&zone| {
-            let target = &self.targets[zone as usize];
+            let target = &self.groups[zone as usize].target;
             target == entity || matches_zone(zone, entity) || group_members(zone, target).contains(&entity)
         })
     }
 
-    fn actual(&self, zone: Zone, state: &Snapshot) -> Option<bool> {
-        self.current(zone, state).map(|light| light.on)
-    }
-
-    fn current(&self, zone: Zone, state: &Snapshot) -> Option<LightState> {
-        LightState::from_light(state.lights.get(&self.targets[zone as usize])?)
+    fn intent(&self, zone: Zone, call: &Value, state: &Snapshot) -> Option<bool> {
+        intent_power(call, self.groups[zone as usize].current(state).map(|light| light.on))
     }
 
     pub(in crate::net) fn actions(&mut self, state: &Snapshot, frame: &Frame, now: Instant, mut id: u64) -> Vec<Value> {
@@ -143,43 +129,24 @@ impl Lighting {
         let minute = local_minute(utc, &self.timezone);
         let conditions = self.conditions.at(utc);
         let mut output = Vec::new();
-        for (zone, reading) in Zone::ALL.into_iter().zip(readings(frame, self.floor_origin, now)) {
-            let i = zone as usize;
-            let current = self.current(zone, state);
-            if current.is_some() {
-                self.previous[i] = current;
-            }
-            let actual = current.map(|light| light.on);
-            // Never debounce entry using a position that predated this link.
-            let reading = if matches!(reading, super::Reading::Occupied(seen) if seen < self.since) {
-                super::Reading::Unknown
-            } else {
-                reading
-            };
-            let visit = &mut self.visits[i];
+        for (zone, reading) in Zone::ALL.into_iter().zip(readings(frame, self.floor_origin, self.since, now)) {
+            let group = &mut self.groups[zone as usize];
+            let current = group.current(state);
+            group.previous = current.or(group.previous);
+            let Group { target, visit, .. } = group;
             let action = visit.desired(reading, now, || conditions.turn_on(zone, minute));
             if self.echoes.waiting(zone) {
                 continue;
             }
-            let target = &self.targets[i];
-            let mismatched = match (action, visit.attempt) {
-                (Some(on @ Action::On { .. }), Some(attempt))
-                    if attempt.action == on && !attempt.retry && now >= attempt.next_at =>
-                {
-                    group_members(zone, target)
-                        .iter()
-                        .copied()
-                        .filter(|member| state.lights.get(*member).is_some_and(|light| needs_repair(light, on)))
-                        .collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
-            };
-            let evidence = if mismatched.is_empty() { actual } else { Some(false) };
-            if let Some((action, retry)) = visit.drive(action, evidence, now) {
-                let request = if retry && !mismatched.is_empty() {
-                    command(id, &mismatched, action)
-                } else {
+            let retry_members = action
+                .filter(|action| visit.attempt.is_some_and(|try_| try_.due(*action, now)))
+                .map_or_else(Vec::new, |action| repair_members(zone, target, state, action));
+            let actual = if retry_members.is_empty() { current.map(|light| light.on) } else { Some(false) };
+            if let Some(action) = visit.drive(action, actual, now) {
+                let request = if retry_members.is_empty() {
                     command(id, target, action)
+                } else {
+                    command(id, retry_members, action)
                 };
                 self.echoes.sent(id, zone, action.powered(), request_brightness(&request), now);
                 output.push(request);
@@ -195,60 +162,51 @@ impl Lighting {
         }
         let Some(entity) = command["target"]["entity_id"].as_str() else { return };
         let Some(zone) = self.zone(entity) else { return };
-        let Some(on) = intent_power(command, self.actual(zone, state)) else { return };
-        self.visits[zone as usize].manual(on, now);
+        let Some(on) = self.intent(zone, command, state) else { return };
+        self.groups[zone as usize].visit.manual(on, now);
         if let Some(id) = command["id"].as_u64() {
             self.echoes.sent(id, zone, on, request_brightness(command), now);
         }
     }
 
     pub(in crate::net) fn message(&mut self, message: &Value, state: &Snapshot, now: Instant) {
-        if message["type"] == "result" {
-            self.echoes.result(message, now);
-        } else if message["type"] == "event" {
-            let event = &message["event"];
-            let data = &event["data"];
-            match message["id"].as_u64() {
-                Some(1) => {
-                    if let Some(entity) = data["entity_id"].as_str() {
-                        self.conditions.observe(entity, &data["new_state"]);
-                        if let Some(zone) = self.zone(entity)
-                            && self.targets[zone as usize] == entity
-                        {
-                            let new = &data["new_state"];
-                            let old = &data["old_state"];
-                            if let Some(actual) = LightState::from_ha(new) {
-                                self.previous[zone as usize] = Some(actual);
-                            }
+        let event = &message["event"];
+        let data = &event["data"];
+        match (message["type"].as_str(), message["id"].as_u64()) {
+            (Some("result"), _) => self.echoes.result(message, now),
+            (Some("event"), Some(1)) => {
+                if let Some(entity) = data["entity_id"].as_str() {
+                    let new = &data["new_state"];
+                    self.conditions.observe(entity, new);
+                    if let Some(zone) = Zone::ALL.into_iter().find(|zone| self.groups[*zone as usize].target == entity)
+                    {
+                        let previous = &mut self.groups[zone as usize].previous;
+                        *previous = LightState::from_ha(new).or(*previous);
+                        if let Some((on, source)) = state_signal(&data["old_state"], new) {
                             let context = event.get("context").unwrap_or_else(|| &new["context"]);
-                            if let Some((on, source)) = state_signal(old, new) {
-                                self.echoes.push(Signal::new(zone, on, context, now, source));
-                            }
+                            self.echoes.push(zone, on, context, now, source);
                         }
                     }
                 }
-                Some(SERVICE_EVENTS) if data["domain"] == "light" => {
-                    let target = &data["service_data"]["entity_id"];
-                    let direct = target.as_str().into_iter();
-                    let list = target.as_array().into_iter().flatten().filter_map(Value::as_str);
-                    for entity in direct.chain(list) {
-                        if let Some(zone) = self.zone(entity)
-                            && let Some(on) = intent_power(data, self.actual(zone, state))
-                        {
-                            self.echoes.push(Signal::new(zone, on, &event["context"], now, SignalSource::Service));
-                        }
-                    }
-                }
-                _ => {}
             }
+            (Some("event"), Some(SERVICE_EVENTS)) if data["domain"] == "light" => {
+                let target = &data["service_data"]["entity_id"];
+                let entities = target.as_array().into_iter().flatten().filter_map(Value::as_str);
+                for entity in target.as_str().into_iter().chain(entities) {
+                    if let Some(zone) = self.zone(entity)
+                        && let Some(on) = self.intent(zone, data, state)
+                    {
+                        self.echoes.push(zone, on, &event["context"], now, SignalSource::Service);
+                    }
+                }
+            }
+            _ => {}
         }
         self.flush(now);
     }
 
     fn flush(&mut self, now: Instant) {
-        for (zone, on, at) in self.echoes.drain(now) {
-            self.visits[zone as usize].manual(on, at);
-        }
+        self.echoes.apply(now, |zone, on, at| self.groups[zone as usize].visit.manual(on, at));
     }
 }
 
@@ -268,45 +226,40 @@ fn group_members(zone: Zone, target: &str) -> &'static [&'static str] {
     if !matches_zone(zone, target) {
         return &[];
     }
+    macro_rules! bulbs {
+        ($room:literal; $($suffix:literal),+) => {
+            &[$(concat!("light.", $room, "_gu10_light", $suffix)),+]
+        };
+    }
     match zone {
-        Zone::Hall => {
-            &["light.hall_gu10_light", "light.hall_gu10_light_2", "light.hall_gu10_light_3", "light.hall_gu10_light_4"]
+        Zone::Hall => bulbs!("hall"; "", "_2", "_3", "_4"),
+        Zone::Kitchen => bulbs!("kitchen"; "", "_2"),
+        Zone::Bedroom => bulbs!("bedroom"; "", "_2", "_8", "_9"),
+        Zone::LoungeLeft => {
+            const LEFT: &[&str] = bulbs!("lounge_left"; "_3", "_4", "_5", "_6");
+            if target == zone.native_group() { &LEFT[..3] } else { LEFT }
         }
-        Zone::Kitchen => &["light.kitchen_gu10_light", "light.kitchen_gu10_light_2"],
-        Zone::Bedroom => &[
-            "light.bedroom_gu10_light",
-            "light.bedroom_gu10_light_2",
-            "light.bedroom_gu10_light_8",
-            "light.bedroom_gu10_light_9",
-        ],
-        Zone::LoungeLeft if target == zone.native_group() => {
-            &["light.lounge_left_gu10_light_3", "light.lounge_left_gu10_light_4", "light.lounge_left_gu10_light_5"]
-        }
-        Zone::LoungeLeft => &[
-            "light.lounge_left_gu10_light_3",
-            "light.lounge_left_gu10_light_4",
-            "light.lounge_left_gu10_light_5",
-            "light.lounge_left_gu10_light_6",
-        ],
-        Zone::LoungeRight => &[
-            "light.lounge_right_gu10_light",
-            "light.lounge_right_gu10_light_2",
-            "light.lounge_right_gu10_light_3",
-            "light.lounge_right_gu10_light_4",
-        ],
+        Zone::LoungeRight => bulbs!("lounge_right"; "", "_2", "_3", "_4"),
     }
 }
 
-fn needs_repair(light: &Light, action: Action) -> bool {
-    let Action::On { brightness, color } = action else { return false };
-    let Some(actual) = LightState::from_light(light) else { return false };
+fn repair_members(zone: Zone, target: &str, state: &Snapshot, action: Action) -> Vec<&'static str> {
+    let Action::On { brightness, color } = action else { return Vec::new() };
     let expected = (f32::from(brightness) * 255.0 / 100.0).round() as u8;
-    !actual.on
-        || actual.brightness.is_none_or(|level| level.abs_diff(expected) > 2)
-        || match color {
-            Color::Kelvin(kelvin) => light.kelvin.is_some_and(|now| now.abs_diff(kelvin) > 100),
-            Color::RainBlue => light.rgb.is_some_and(|[r, g, b]| b <= r.max(g)),
-        }
+    group_members(zone, target)
+        .iter()
+        .copied()
+        .filter(|member| {
+            let Some(light) = state.lights.get(*member) else { return false };
+            let Some(actual) = LightState::from_light(light) else { return false };
+            !actual.on
+                || actual.brightness.is_none_or(|level| level.abs_diff(expected) > 2)
+                || match color {
+                    Color::Kelvin(kelvin) => light.kelvin.is_some_and(|now| now.abs_diff(kelvin) > 100),
+                    Color::RainBlue => light.rgb.is_some_and(|[r, g, b]| b <= r.max(g)),
+                }
+        })
+        .collect()
 }
 
 fn matches_zone(zone: Zone, entity: &str) -> bool {
@@ -328,11 +281,7 @@ impl LightState {
     }
 
     fn from_ha(value: &Value) -> Option<Self> {
-        let on = match value["state"].as_str()? {
-            "on" => true,
-            "off" => false,
-            _ => return None,
-        };
+        let on = state_power(value)?;
         let brightness = value["attributes"]["brightness"].as_u64().and_then(|value| u8::try_from(value).ok());
         Some(Self { on, brightness })
     }
@@ -361,34 +310,40 @@ fn intent_power(call: &Value, actual: Option<bool>) -> Option<bool> {
     }
 }
 
-fn state_signal(old: &Value, new: &Value) -> Option<(bool, SignalSource)> {
-    let before = old["state"].as_str()?;
-    let after = new["state"].as_str()?;
-    if !matches!(before, "on" | "off") || !matches!(after, "on" | "off") {
-        return None;
+fn state_power(state: &Value) -> Option<bool> {
+    match state["state"].as_str()? {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
     }
-    if before != after {
-        return Some((after == "on", SignalSource::PowerReport));
+}
+
+fn state_signal(old: &Value, new: &Value) -> Option<(bool, SignalSource)> {
+    let before = state_power(old)?;
+    let on = state_power(new)?;
+    if before != on {
+        return Some((on, SignalSource::PowerReport));
     }
     let a = old["attributes"]["brightness"].as_u64()?;
     let b = new["attributes"]["brightness"].as_u64()?;
-    (after == "on" && a.abs_diff(b) > 1).then_some((true, SignalSource::DimmerReport(b.min(255) as u8)))
+    (on && a.abs_diff(b) > 1).then_some((true, SignalSource::DimmerReport(b.min(255) as u8)))
 }
 
 fn command(id: u64, entity: impl Serialize, action: Action) -> Value {
-    let mut msg = json!({
-        "id": id, "type": "call_service", "domain": "light", "target": {"entity_id": entity},
-        "service": if action.powered() { "turn_on" } else { "turn_off" },
-    });
-    if let Action::On { brightness, color } = action {
-        let mut data = json!({"brightness_pct": brightness, "transition": 0});
-        match color {
-            Color::Kelvin(kelvin) => data["color_temp_kelvin"] = json!(kelvin),
-            Color::RainBlue => data["rgb_color"] = json!([0, 0, 255]),
-        }
-        msg["service_data"] = data;
-    }
-    msg
+    let Action::On { brightness, color } = action else {
+        return service_command(id, "light", entity, "turn_off", None);
+    };
+    let (key, value) = match color {
+        Color::Kelvin(kelvin) => ("color_temp_kelvin", json!(kelvin)),
+        Color::RainBlue => ("rgb_color", json!([0, 0, 255])),
+    };
+    service_command(
+        id,
+        "light",
+        entity,
+        "turn_on",
+        Some(json!({"brightness_pct": brightness, "transition": 0, (key): value})),
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -398,67 +353,25 @@ enum SignalSource {
     DimmerReport(u8),
 }
 
-#[derive(Debug)]
 struct Signal {
     zone: Zone,
     on: bool,
-    context: Option<String>,
-    parent: Option<String>,
+    context: [Option<String>; 2],
     at: Instant,
-    source: SignalSource,
-}
-
-impl Signal {
-    fn new(zone: Zone, on: bool, context: &Value, at: Instant, source: SignalSource) -> Self {
-        Self {
-            zone,
-            on,
-            context: context["id"].as_str().map(str::to_owned),
-            parent: context["parent_id"].as_str().map(str::to_owned),
-            at,
-            source,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Pending {
-    zone: Zone,
-    expires: Instant,
-}
-
-#[derive(Clone, Copy)]
-struct ExpectedState {
-    on: bool,
-    brightness: Option<u8>,
-    sent: Instant,
-}
-
-impl ExpectedState {
-    fn matches(self, signal: &Signal) -> bool {
-        self.on == signal.on
-            && signal.at.saturating_duration_since(self.sent) < EXPECTED_STATE_WINDOW
-            && signal.at >= self.sent
-            && match signal.source {
-                SignalSource::Service => false,
-                SignalSource::PowerReport => true,
-                SignalSource::DimmerReport(level) => self.brightness.is_some_and(|target| level.abs_diff(target) <= 2),
-            }
-    }
 }
 
 #[derive(Default)]
 struct Echoes {
-    pending: BTreeMap<u64, Pending>,
-    expected: [Option<ExpectedState>; 5],
-    own: VecDeque<(String, Instant)>,
-    signals: VecDeque<Signal>,
+    pending: BTreeMap<u64, (Zone, Instant)>,
+    expected: [Option<(LightState, Instant)>; 5],
+    own: Vec<(String, Instant)>,
+    signals: Vec<Signal>,
 }
 
 impl Echoes {
     fn sent(&mut self, id: u64, zone: Zone, on: bool, brightness: Option<u8>, now: Instant) {
-        self.pending.insert(id, Pending { zone, expires: now + ACK_TIMEOUT });
-        self.expected[zone as usize] = Some(ExpectedState { on, brightness, sent: now });
+        self.pending.insert(id, (zone, now + ACK_TIMEOUT));
+        self.expected[zone as usize] = Some((LightState { on, brightness }, now));
     }
 
     fn result(&mut self, message: &Value, now: Instant) {
@@ -466,40 +379,47 @@ impl Echoes {
             && self.pending.remove(&id).is_some()
             && let Some(context) = message["result"]["context"]["id"].as_str()
         {
-            self.own.push_back((context.to_owned(), now + CONTEXT_LIFETIME));
+            self.own.push((context.to_owned(), now + CONTEXT_LIFETIME));
         }
     }
 
-    fn push(&mut self, signal: Signal) {
-        // A radio acknowledgment can arrive with an integration-generated
-        // context. This fallback covers only the expected canonical state,
-        // never an external service call, even one that changes no state.
-        if !self.expected[signal.zone as usize].is_some_and(|expected| expected.matches(&signal)) {
-            self.signals.push_back(signal);
+    fn push(&mut self, zone: Zone, on: bool, context: &Value, at: Instant, source: SignalSource) {
+        // Generated radio contexts can still echo our expected canonical state, but never erase remote service intent.
+        if self.expected[zone as usize].is_some_and(|(target, sent)| {
+            on == target.on
+                && (sent..sent + EXPECTED_STATE_WINDOW).contains(&at)
+                && match source {
+                    SignalSource::Service => false,
+                    SignalSource::PowerReport => true,
+                    SignalSource::DimmerReport(level) => {
+                        target.brightness.is_some_and(|wanted| level.abs_diff(wanted) <= 2)
+                    }
+                }
+        }) {
+            return;
         }
+        let context = ["id", "parent_id"].map(|key| context[key].as_str().map(str::to_owned));
+        self.signals.push(Signal { zone, on, context, at });
     }
 
     fn waiting(&self, zone: Zone) -> bool {
         self.signals.iter().any(|signal| signal.zone == zone)
     }
 
-    fn drain(&mut self, now: Instant) -> Vec<(Zone, bool, Instant)> {
-        self.pending.retain(|_, pending| pending.expires > now);
+    fn apply(&mut self, now: Instant, mut manual: impl FnMut(Zone, bool, Instant)) {
+        self.pending.retain(|_, (_, expires)| *expires > now);
         self.own.retain(|(_, expires)| *expires > now);
-        let mut overrides = Vec::new();
         self.signals.retain(|signal| {
-            if self.own.iter().any(|(id, _)| signal.context.as_ref() == Some(id) || signal.parent.as_ref() == Some(id))
-            {
+            if self.own.iter().any(|(id, _)| signal.context.iter().flatten().any(|context| context == id)) {
                 return false;
             }
-            if self.pending.values().any(|pending| pending.zone == signal.zone) {
-                // HA may deliver the event before call_service's result tells us its context.
+            // Echoes can precede call_service's result; wait until we can correlate their context.
+            if self.pending.values().any(|(zone, _)| *zone == signal.zone) {
                 return true;
             }
-            overrides.push((signal.zone, signal.on, signal.at));
+            manual(signal.zone, signal.on, signal.at);
             false
         });
-        overrides
     }
 }
 
@@ -528,26 +448,30 @@ mod tests {
         let mut echoes = Echoes::default();
         let now = Instant::now();
         let zone = Zone::Hall;
+        let drain = |echoes: &mut Echoes, at| {
+            let mut drained = Vec::new();
+            echoes.apply(at, |zone, on, at| drained.push((zone, on, at)));
+            drained
+        };
+        let push = |echoes: &mut Echoes, on, id: &str, at, source| echoes.push(zone, on, &json!({"id":id}), at, source);
         echoes.sent(5, zone, true, Some(80), now);
-        let service = |id, at| Signal::new(zone, true, &json!({"id":id}), at, SignalSource::Service);
-        echoes.push(service("our-context", now));
-        echoes.push(service("same-state-remote-on", now));
-        assert!(echoes.drain(now).is_empty());
+        push(&mut echoes, true, "our-context", now, SignalSource::Service);
+        push(&mut echoes, true, "same-state-remote-on", now, SignalSource::Service);
+        assert!(drain(&mut echoes, now).is_empty());
         let later = now + Duration::from_millis(250);
         echoes.result(&json!({"id": 5, "result":{"context":{"id":"our-context"}}}), later);
-        // The physical switch call is captured even though the lamp was already turning on.
-        assert_eq!(echoes.drain(later), [(zone, true, now)]);
+        assert_eq!(drain(&mut echoes, later), [(zone, true, now)]);
 
-        echoes.push(Signal::new(zone, true, &json!({"id":"radio-context"}), later, SignalSource::PowerReport));
-        assert!(echoes.drain(later).is_empty());
-        echoes.push(Signal::new(zone, true, &json!({"id":"radio-dim"}), later, SignalSource::DimmerReport(81)));
-        assert!(echoes.drain(later).is_empty());
-        echoes.push(Signal::new(zone, false, &json!({"id":"different-intent"}), later, SignalSource::PowerReport));
-        assert_eq!(echoes.drain(later), [(zone, false, later)]);
+        push(&mut echoes, true, "radio-context", later, SignalSource::PowerReport);
+        assert!(drain(&mut echoes, later).is_empty());
+        push(&mut echoes, true, "radio-dim", later, SignalSource::DimmerReport(81));
+        assert!(drain(&mut echoes, later).is_empty());
+        push(&mut echoes, false, "different-intent", later, SignalSource::PowerReport);
+        assert_eq!(drain(&mut echoes, later), [(zone, false, later)]);
 
         let after = now + EXPECTED_STATE_WINDOW;
-        echoes.push(Signal::new(zone, true, &json!({"id":"late-physical"}), after, SignalSource::PowerReport));
-        assert_eq!(echoes.drain(after), [(zone, true, after)]);
+        push(&mut echoes, true, "late-physical", after, SignalSource::PowerReport);
+        assert_eq!(drain(&mut echoes, after), [(zone, true, after)]);
     }
 
     #[test]
@@ -555,27 +479,30 @@ mod tests {
         let mut lighting = Lighting::new(&BTreeMap::new()).unwrap();
         let now = Instant::now();
         let display_alias = Zone::LoungeLeft.native_group();
-        lighting.message(
-            &json!({
-                "type": "event", "id": 1, "event": { "data": {
-                    "entity_id": display_alias,
-                    "old_state": {"state":"off"}, "new_state": {"state":"on"}
-                }},
-            }),
-            &Snapshot::default(),
-            now,
+        let mut event = |id, data| {
+            lighting.message(
+                &json!({"type":"event", "id":id, "event":{"context":{"id":"external"}, "data":data}}),
+                &Snapshot::default(),
+                now,
+            );
+            lighting.groups[Zone::LoungeLeft as usize].visit.manual
+        };
+        assert_eq!(
+            event(
+                1,
+                json!({
+                    "entity_id": display_alias, "old_state":{"state":"off"}, "new_state":{"state":"on"}
+                })
+            ),
+            Manual::Auto
         );
-        assert_eq!(lighting.visits[Zone::LoungeLeft as usize].manual, Manual::Auto);
-        lighting.message(
-            &json!({
-                "type": "event", "id": SERVICE_EVENTS, "event": {"context": {"id": "external"}, "data": {
-                    "domain": "light", "service": "turn_on", "service_data": {"entity_id": [display_alias]},
-                }},
+        let manual = event(
+            SERVICE_EVENTS,
+            json!({
+                "domain":"light", "service":"turn_on", "service_data":{"entity_id":[display_alias]}
             }),
-            &Snapshot::default(),
-            now,
         );
-        assert!(matches!(lighting.visits[Zone::LoungeLeft as usize].manual, Manual::OnUntil(_)));
+        assert!(matches!(manual, Manual::OnUntil(_)));
     }
 
     #[test]

@@ -6,11 +6,21 @@ use jiff::Timestamp;
 use serde_json::Value;
 use std::mem;
 
-pub(super) fn history_samples(
-    rows: &Value,
-    start: i64,
-    parse: impl Fn(Option<&str>) -> Option<f32>,
-) -> Vec<HistorySample> {
+pub(super) fn apply_history(state: &mut Snapshot, rows: &Value, start: i64) {
+    state.power_history = Some(power_buckets(&rows[POWER_ENTITY], start));
+    for (fan, reading) in Purifier::ALL.into_iter().zip(&mut state.particulates) {
+        reading.history = Some(history_samples(&rows[fan.pm_entity()], start, pm_reading));
+    }
+    for (metric, reading) in AirMetric::ALL.into_iter().zip(&mut state.bedroom_air) {
+        reading.history = Some(history_samples(&rows[metric.entity()], start, |value| air_reading(metric, value)));
+    }
+}
+
+fn replace<T: Copy + PartialEq>(slot: &mut T, next: T) -> bool {
+    mem::replace(slot, next) != next
+}
+
+fn history_samples(rows: &Value, start: i64, parse: impl Fn(Option<&str>) -> Option<f32>) -> Vec<HistorySample> {
     let mut samples: Vec<_> = recorder_rows(rows)
         .map(|(timestamp, value)| HistorySample {
             time: ((timestamp - start as f64) / HISTORY_WINDOW as f64).clamp(0.0, 1.0) as f32,
@@ -21,19 +31,17 @@ pub(super) fn history_samples(
     samples
 }
 
-pub(super) fn pm_reading(value: Option<&str>) -> Option<f32> {
-    value.and_then(|value| value.parse().ok()).filter(|value| (0.0..5500.0).contains(value))
+fn pm_reading(value: Option<&str>) -> Option<f32> {
+    air_reading(AirMetric::Particles, value)
 }
 
-pub(super) fn air_reading(metric: AirMetric, value: Option<&str>) -> Option<f32> {
-    if matches!(metric, AirMetric::Particles) {
-        return pm_reading(value);
-    }
+fn air_reading(metric: AirMetric, value: Option<&str>) -> Option<f32> {
     let value: f32 = value?.parse().ok()?;
     let valid = match metric {
+        AirMetric::Particles => (0.0..5500.0).contains(&value),
         AirMetric::Humidity => (0.0..=100.0).contains(&value),
         AirMetric::Voc => value.is_finite() && value >= 0.0,
-        AirMetric::Temperature | AirMetric::Particles => value.is_finite(),
+        AirMetric::Temperature => value.is_finite(),
     };
     valid.then_some(value)
 }
@@ -45,7 +53,7 @@ fn recorder_rows(rows: &Value) -> impl Iterator<Item = (f64, Option<&str>)> {
     })
 }
 
-pub(super) fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
+fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
     let step = HISTORY_WINDOW as f64 / POWER_BUCKETS as f64;
     let start = start as f64;
     let mut bins = [(0.0, 0.0); POWER_BUCKETS];
@@ -73,24 +81,26 @@ pub(super) fn power_buckets(rows: &Value, start: i64) -> Vec<Option<f32>> {
     bins.into_iter().map(|(sum, covered)| (covered > 0.0).then(|| (sum / covered) as f32)).collect()
 }
 
+fn device_level(power: Option<&str>, on: impl FnOnce() -> Option<f32>) -> Option<f32> {
+    match power? {
+        "on" => on(),
+        "off" => Some(0.0),
+        _ => None,
+    }
+}
+
 fn light(state: &Value) -> Light {
     let attributes = &state["attributes"];
-    let dimmable = attributes["supported_color_modes"].as_array().is_none_or(|modes| {
-        modes.iter().any(|mode| mode.as_str().is_some_and(|mode| mode != "onoff" && mode != "unknown"))
-    });
+    let dimmable = attributes["supported_color_modes"]
+        .as_array()
+        .is_none_or(|modes| modes.iter().filter_map(Value::as_str).any(|mode| !matches!(mode, "onoff" | "unknown")));
     let power = state["state"].as_str();
-    let level = match power {
-        Some("on") if dimmable => attributes["brightness"].as_u64().map(|value| value.min(255) as f32 / 255.0),
-        Some("on") => Some(1.0),
-        Some("off") => Some(0.0),
-        _ => None,
-    };
-    let kelvin = match attributes["color_mode"].as_str() {
-        None | Some("color_temp") => {
-            attributes["color_temp_kelvin"].as_u64().and_then(|value| u16::try_from(value).ok())
-        }
-        _ => None,
-    };
+    let level = device_level(power, || {
+        if dimmable { attributes["brightness"].as_u64().map(|value| value.min(255) as f32 / 255.0) } else { Some(1.0) }
+    });
+    let kelvin = matches!(attributes["color_mode"].as_str(), None | Some("color_temp"))
+        .then(|| u16::try_from(attributes["color_temp_kelvin"].as_u64()?).ok())
+        .flatten();
     Light {
         name: attributes["friendly_name"].as_str().map(str::to_owned),
         level,
@@ -134,29 +144,23 @@ pub(super) fn apply_state(
     let value = state["state"].as_str();
     if let Some(fan) = Purifier::from_entity(entity) {
         let auto = value == Some("on") && state["attributes"]["preset_mode"] == "auto";
-        let level = match value {
-            Some("on") => state["attributes"]["percentage"].as_u64().map(|value| value.min(100) as f32 / 100.0),
-            Some("off") => Some(0.0),
-            _ => None,
-        };
-        let speed_changed = mem::replace(&mut snapshot.purifiers[fan as usize], level) != level;
-        let preset_changed = mem::replace(&mut snapshot.purifier_auto[fan as usize], auto) != auto;
+        let level =
+            device_level(value, || state["attributes"]["percentage"].as_u64().map(|v| v.min(100) as f32 / 100.0));
+        let speed_changed = replace(&mut snapshot.purifiers[fan as usize], level);
+        let preset_changed = replace(&mut snapshot.purifier_auto[fan as usize], auto);
         return speed_changed || preset_changed;
     }
     for fan in Purifier::ALL {
         let reading = &mut snapshot.particulates[fan as usize];
         if entity == fan.pm_entity() {
-            let next = pm_reading(value);
-            return mem::replace(&mut reading.current, next) != next;
+            return replace(&mut reading.current, pm_reading(value));
         }
         if entity == fan.filter_entity() {
-            let next = value == Some("on");
-            return mem::replace(&mut reading.replace_filter, next) != next;
+            return replace(&mut reading.replace_filter, value == Some("on"));
         }
     }
     if let Some(metric) = AirMetric::ALL.into_iter().find(|metric| metric.entity() == entity) {
-        let next = air_reading(metric, value);
-        return mem::replace(&mut snapshot.bedroom_air[metric as usize].current, next) != next;
+        return replace(&mut snapshot.bedroom_air[metric as usize].current, air_reading(metric, value));
     }
     let bin = match entity {
         "sensor.recycling_bin_days" => Some(&mut snapshot.bin_days.blue),
@@ -164,12 +168,11 @@ pub(super) fn apply_state(
         _ => None,
     };
     if let Some(days) = bin {
-        let next = value.and_then(|value| value.parse::<u16>().ok());
-        return mem::replace(days, next) != next;
+        return replace(days, value.and_then(|value| value.parse().ok()));
     }
     if entity == HEATER_SWITCH {
         let powered = value == Some("on");
-        let changed = mem::replace(&mut snapshot.heater.powered, powered) != powered;
+        let changed = replace(&mut snapshot.heater.powered, powered);
         if changed {
             *heater_since = if powered { last_changed(state) } else { None };
             snapshot.heater.watts = None;
@@ -189,7 +192,5 @@ pub(super) fn apply_state(
         _ => return false,
     };
     let next = value.and_then(|value| value.parse::<f32>().ok()).filter(|value| value.is_finite());
-    let changed = reading.map(f32::to_bits) != next.map(f32::to_bits);
-    *reading = next;
-    changed
+    mem::replace(reading, next).map(f32::to_bits) != next.map(f32::to_bits)
 }

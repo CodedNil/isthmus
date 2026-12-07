@@ -2,8 +2,7 @@
 use super::{Frame, draw_text, smooth};
 use crate::render::surface::coverage;
 use core::f32::consts::PI;
-use isthmus::prelude::*;
-use isthmus_2d::{Line, Rect, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderData)]
 pub(crate) struct LightDimmer {

@@ -69,11 +69,11 @@ impl Sensor {
     const BEDROOM_MOUNT: [f32; 2] = [5.67, 0.51];
 
     #[cfg(feature = "server")]
-    pub const fn authority(self) -> &'static str {
+    pub const fn endpoint(self) -> (&'static str, &'static str) {
         match self {
-            Self::Kitchen => "192.168.0.133:80",
-            Self::Lounge => "192.168.0.145:80",
-            Self::Bedroom => "192.168.0.234:80",
+            Self::Kitchen => ("LARES_RADAR_KITCHEN_ADDR", "192.168.0.133:80"),
+            Self::Lounge => ("LARES_RADAR_LOUNGE_ADDR", "192.168.0.145:80"),
+            Self::Bedroom => ("LARES_RADAR_BEDROOM_ADDR", "192.168.0.234:80"),
         }
     }
 
@@ -113,21 +113,12 @@ impl Sensor {
 pub fn fuse_timed<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, T)> {
     let mut tracks = Vec::new();
     for ((sensor, (source, seen)), ids) in Sensor::ALL.into_iter().zip(frames).zip([0, 1 << 31, 1 << 30]) {
-        let incoming = source
-            .iter()
-            .filter(|track| track.in_range())
-            .map(|track| {
-                (
-                    Track {
-                        position: sensor.to_plan(track.x, track.y),
-                        id: (track.id & 0x3fff_ffff) | ids,
-                        height: track.height_bounds(),
-                    },
-                    seen,
-                )
-            })
-            .collect::<Vec<_>>();
-        merge(&mut tracks, incoming);
+        let incoming = source.iter().filter(|track| track.in_range()).map(|track| {
+            let position = sensor.to_plan(track.x, track.y);
+            let id = (track.id & 0x3fff_ffff) | ids;
+            (Track { position, id, height: track.height_bounds() }, seen)
+        });
+        merge(&mut tracks, incoming.collect());
     }
     tracks
 }
@@ -164,11 +155,8 @@ fn merge<T: Copy + Ord>(tracks: &mut Vec<(Track, T)>, incoming: Vec<(Track, T)>)
             track.height = Some(track.height.map_or([min, max], |[low, high]| [low.min(min), high.max(max)]));
         }
     }
-    for (track, matched) in incoming.into_iter().zip(matched_incoming) {
-        if !matched {
-            tracks.push(track);
-        }
-    }
+    tracks
+        .extend(incoming.into_iter().zip(matched_incoming).filter_map(|(track, matched)| (!matched).then_some(track)));
 }
 
 #[cfg(all(test, feature = "client"))]

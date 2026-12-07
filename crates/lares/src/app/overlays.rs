@@ -1,6 +1,6 @@
 //! Room highlighting and the interactive readouts layered over the floor plan.
 use super::{App, approach};
-use crate::render::PowerGraph;
+use crate::render::{Perspective, PowerGraph};
 use isthmus::glam::Vec2;
 
 impl App {
@@ -16,10 +16,8 @@ impl App {
         let power_room = self.scene.power_meter.map(|(_, room)| room);
         let hovered = if inside_panel {
             power_room
-        } else if active {
-            self.scene.room_at(camera.sightline(self.pointer - viewport * 0.5).0)
         } else {
-            None
+            active.then(|| self.room_beneath_pointer(camera, viewport)).flatten()
         };
         let mut glow_changed = false;
         for (index, room) in self.scene.room_regions.iter_mut().enumerate() {
@@ -32,7 +30,7 @@ impl App {
 
         let over_meter = self.scene.energy.watts.is_some() && hovered.is_some() && hovered == power_room;
         let over_readout = self.power_pinned || active && (inside_panel || over_meter);
-        if active && let Some(graph) = graph.filter(|graph| graph.plot.expanded(5.0).contains(self.pointer)) {
+        if let Some(graph) = graph.filter(|graph| graph.plot.expanded(5.0).contains(self.pointer)) {
             self.power_probe = graph.time_at(self.pointer);
         } else if !self.power_pinned {
             self.power_probe = -1.0;
@@ -43,12 +41,14 @@ impl App {
         self.air_quality.advance(&self.scene, camera, viewport, pointer, dt);
     }
 
+    fn room_beneath_pointer(&self, camera: Perspective, viewport: Vec2) -> Option<usize> {
+        self.scene.room_at(camera.sightline(self.pointer - viewport * 0.5).0)
+    }
+
     fn over_power_room(&self) -> bool {
         self.scene.energy.watts.is_some()
             && self.scene.power_meter.is_some_and(|(_, room)| {
-                let camera = self.camera.perspective(self.viewport);
-                let (point, ..) = camera.sightline(self.pointer - self.viewport * 0.5);
-                self.scene.room_at(point) == Some(room)
+                self.room_beneath_pointer(self.camera.perspective(self.viewport), self.viewport) == Some(room)
             })
     }
 
