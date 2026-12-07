@@ -11,7 +11,6 @@ use crate::{
     timer::{self, Request},
 };
 use fend_core::Context;
-use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
 use reqwest::{Client, Response, StatusCode, header::USER_AGENT};
 use serde::Deserialize;
@@ -619,7 +618,7 @@ impl LauncherState {
             let texts =
                 [(name.at(vec2(text_left, name_y)), TEXT_COLOR), (detail.at(vec2(text_left, detail_y)), MUTED_COLOR)]
                     .into_iter()
-                    .chain(action_lines.iter().map(|(line, edge)| (line.at(Vec2::ZERO).right(*edge), MUTED_COLOR)));
+                    .chain(action_lines.iter().map(|(line, edge)| (line.right(*edge), MUTED_COLOR)));
             for (text, color) in texts {
                 context.paint_text(pill, ROW_HEIGHT * 0.5, text.translated(top), color.extend(1.0));
             }

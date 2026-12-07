@@ -5454,7 +5454,7 @@ rec {
         features = {
           "client" = [ "dep:isthmus" "dep:isthmus_2d" "dep:isthmus_build" "dep:bitflags" "dep:reqwest" "dep:jiff" "dep:tokio-rustls" "dep:webpki-roots" "dep:calloop" "dep:calloop-wayland-source" "dep:wayland-client" "dep:wayland-protocols" "dep:android-activity" "dep:ndk" "dep:ndk-sys" "dep:raw-window-handle" ];
           "default" = [ "server" "client" ];
-          "server" = [ "dep:jiff" "dep:subtle" ];
+          "server" = [ "dep:jiff" "dep:subtle" "jiff/tzdb-zoneinfo" ];
         };
         resolvedDefaultFeatures = [ "client" "default" "server" ];
       };

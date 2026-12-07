@@ -38,3 +38,27 @@ impl Drop for WaylandWindow {
         self.wl.destroy();
     }
 }
+
+/// Implements a Wayland event handler without repeating the dispatch trait signature.
+///
+/// With no data type, the handler receives unit userdata. To use typed userdata, insert
+/// `DataType, data,` before the closure-like bindings.
+#[macro_export]
+macro_rules! wayland_dispatch {
+    ($app:ty, $proxy:ty, |$state:ident, $object:ident, $event:ident, $queue:ident| $body:block) => {
+        $crate::wayland_dispatch!($app, $proxy, (), _data, |$state, $object, $event, $queue| $body);
+    };
+    ($app:ty, $proxy:ty, $data_type:ty, $data:ident,
+        |$state:ident, $object:ident, $event:ident, $queue:ident| $body:block) => {
+        impl $crate::__private::wayland_client::Dispatch<$proxy, $data_type> for $app {
+            fn event(
+                $state: &mut Self,
+                $object: &$proxy,
+                $event: <$proxy as $crate::__private::wayland_client::Proxy>::Event,
+                $data: &$data_type,
+                _connection: &$crate::__private::wayland_client::Connection,
+                $queue: &$crate::__private::wayland_client::QueueHandle<Self>,
+            ) $body
+        }
+    };
+}

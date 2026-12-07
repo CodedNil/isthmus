@@ -1,5 +1,5 @@
 //! The Android app: a native activity whose window Lares draws into, panned with one finger and zoomed by pinching.
-use super::runtime::Runtime;
+use super::runtime::{Runtime, background};
 use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
     input::{InputEvent, MotionAction},
@@ -10,7 +10,7 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::{
     ffi::CString,
     io::{self, Write},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::error;
 
@@ -136,13 +136,8 @@ fn android_main(app: AndroidApp) {
         .with_max_level(tracing::Level::WARN)
         .with_writer(Logcat::default)
         .try_init();
-    if let Some(directory) = app.internal_data_path() {
-        // SAFETY: no other thread is running yet to read the environment concurrently.
-        unsafe {
-            std::env::set_var("ISTHMUS_PIPELINE_CACHE", directory.join("pipelines.bin"));
-        }
-    }
-    let background = match tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() {
+    let cache = app.internal_data_path().map(|directory| directory.join("pipelines.bin"));
+    let background = match background() {
         Ok(background) => background,
         Err(error) => {
             error!(%error, "could not start the network runtime");
@@ -155,9 +150,7 @@ fn android_main(app: AndroidApp) {
     let mut touch = Touch::default();
     let mut running = true;
     while running {
-        let wait = runtime
-            .as_ref()
-            .map_or(Duration::from_millis(100), |runtime| runtime.next_frame.saturating_duration_since(Instant::now()));
+        let wait = runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait);
         app.poll_events(Some(wait), |event| match event {
             PollEvent::Main(MainEvent::InitWindow { .. }) => {
                 window = app.native_window().map(Window);
@@ -172,7 +165,7 @@ fn android_main(app: AndroidApp) {
         let Some(surface) = &window else { continue };
         let size = [surface.0.width().max(1) as u32, surface.0.height().max(1) as u32];
         if runtime.is_none() {
-            match Runtime::new(surface.clone(), size) {
+            match Runtime::new(surface.clone(), size, cache.clone()) {
                 Ok(started) => runtime = Some(started),
                 Err(error) => {
                     error!(%error, "Lares could not start");
@@ -186,11 +179,11 @@ fn android_main(app: AndroidApp) {
             // Input asks for a frame at once, as the desktop app does, rather than at the idle refresh.
             while events.next(|event| {
                 touch.handle(active, event, viewport);
-                active.next_frame = Instant::now();
+                active.redraw();
                 InputStatus::Handled
             }) {}
         }
-        if Instant::now() >= active.next_frame
+        if active.wait().is_zero()
             && let Err(error) = active.draw(surface, size, || {})
         {
             error!(%error, "Lares stopped");

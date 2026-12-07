@@ -2,11 +2,12 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{BinDays, EnergyReadings, Heater, Particulates, Purifier, SensorReading, Snapshot, outdoor::Forecast},
+    net::{BinDays, EnergyReadings, Heater, Purifier, Snapshot, outdoor::Forecast},
     render::{
-        Perspective, Sun, SunSettings, history,
+        Perspective, Sun, SunSettings,
         light::photometry,
-        style::{FURNITURE, Mark},
+        overlay::history::Series,
+        surface::{FURNITURE, Mark},
     },
 };
 use isthmus::glam::{FloatExt as _, Vec2, Vec3};
@@ -37,10 +38,10 @@ pub struct Scene {
     pub(crate) purifiers: [Option<usize>; 2],
     purifier_levels: [Option<f32>; 2],
     purifier_auto: [bool; 2],
-    pub(crate) particulates: [Particulates; 2],
+    pub(in crate::render) particulates: [Series; 2],
+    pub(in crate::render) replace_filter: [bool; 2],
     pub(crate) air_monitor: Option<usize>,
-    pub(crate) bedroom_air: [SensorReading; 4],
-    pub(crate) bedroom_air_curves: [Vec<Vec2>; 4],
+    pub(in crate::render) bedroom_air: [Series; 4],
     pub(crate) bin_days: BinDays,
     pub(crate) power_meter: Option<(Vec2, usize)>,
     pub energy: EnergyReadings,
@@ -167,9 +168,9 @@ impl Scene {
             purifier_levels: [None; 2],
             purifier_auto: [false; 2],
             particulates: Default::default(),
+            replace_filter: [false; 2],
             air_monitor,
             bedroom_air: Default::default(),
-            bedroom_air_curves: Default::default(),
             bin_days: BinDays::default(),
             floors,
             walls,
@@ -300,21 +301,12 @@ impl Scene {
         self.heater_state = snapshot.connected.then_some(snapshot.heater);
         self.purifier_levels = if snapshot.connected { snapshot.purifiers } else { [None; 2] };
         self.purifier_auto = if snapshot.connected { snapshot.purifier_auto } else { [false; 2] };
-        for (reading, next) in self.particulates.iter_mut().zip(&snapshot.particulates) {
-            reading.current = next.current;
-            reading.replace_filter = next.replace_filter;
-            if reading.history != next.history {
-                reading.history.clone_from(&next.history);
-            }
+        for (index, next) in snapshot.particulates.iter().enumerate() {
+            self.particulates[index].sync(next.current, &next.history);
+            self.replace_filter[index] = next.replace_filter;
         }
-        for ((reading, curve), next) in
-            self.bedroom_air.iter_mut().zip(&mut self.bedroom_air_curves).zip(&snapshot.bedroom_air)
-        {
-            reading.current = next.current;
-            if reading.history != next.history {
-                reading.history.clone_from(&next.history);
-                *curve = history::curve(next.history.as_deref().unwrap_or_default());
-            }
+        for (reading, next) in self.bedroom_air.iter_mut().zip(&snapshot.bedroom_air) {
+            reading.sync(next.current, &next.history);
         }
         self.bin_days = snapshot.bin_days;
         self.energy = snapshot.energy;

@@ -12,8 +12,8 @@ pub use frame::{FrameState, ShaderFrame};
 pub use host::WaylandWindow;
 #[cfg(not(target_arch = "spirv"))]
 pub use host::{
-    Arena, Frame, PaintOutput, Record, Render, RenderError, Renderer, Resident, SetupError, Shader, Shaped,
-    SurfaceHandle, TextureFormat, Upload, Window,
+    Arena, Frame, PaintOutput, Record, Render, RenderError, Renderer, RendererOptions, Resident, SetupError, Shader,
+    Shaped, SurfaceHandle, TextureFormat, Upload, Window,
 };
 pub use image::Image;
 pub use isthmus_macros::{ShaderData, program};
@@ -56,4 +56,6 @@ pub mod __private {
     pub use crate::gpu::{ShaderSlice, fragment, fragment_depth, fragment_input, vertex};
     #[cfg(not(target_arch = "spirv"))]
     pub use crate::program::ShaderEntry;
+    #[cfg(all(not(target_arch = "spirv"), feature = "wayland"))]
+    pub use wayland_client;
 }

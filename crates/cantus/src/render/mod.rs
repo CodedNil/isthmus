@@ -1,6 +1,5 @@
 use crate::{app::Background, config::Config, interaction::Interaction, music::Music, timer::Timer};
 use arrayvec::ArrayString;
-use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
 use sdf::refract;
 use std::sync::OnceLock;
@@ -149,8 +148,8 @@ impl UiContext<'_> {
     fn paint_text(&mut self, rect: Rect, radius: f32, line: Text, color: Vec4) {
         self.frame
             .shader("glass text")
-            .with((rect, radius, line, color))
+            .with((rect, radius, line))
             .shape(|frame| refract(Shape::rounded_rect(rect, radius), frame, line))
-            .paint(|_, _| color);
+            .fill(color);
     }
 }

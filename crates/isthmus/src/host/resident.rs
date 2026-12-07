@@ -6,7 +6,6 @@ use super::{
 use crate::ShaderData;
 use ash::vk;
 use core::{
-    marker::PhantomData,
     ops::{Deref, Range},
     slice,
 };
@@ -154,7 +153,6 @@ pub struct Resident<T: ShaderData> {
     data: Vec<T>,
     offset: u32,
     store: Rc<RefCell<ResidentStore>>,
-    marker: PhantomData<T>,
 }
 
 impl<T: ShaderData> Resident<T> {
@@ -164,7 +162,17 @@ impl<T: ShaderData> Resident<T> {
         shared.write(offset as usize, &data);
         shared.allocations.insert((data.as_ptr() as usize, data.len()), (offset, T::WORDS));
         drop(shared);
-        Self { data, offset, store: Rc::clone(store), marker: PhantomData }
+        Self { data, offset, store: Rc::clone(store) }
+    }
+
+    /// Copies the new elements into an existing region. The next submitted frame sees the changes.
+    ///
+    /// Panics if the region is outside this allocation.
+    pub fn overwrite(&mut self, start: usize, values: &[T]) {
+        let end = start.checked_add(values.len()).filter(|&end| end <= self.data.len()).expect("resident range");
+        if !values.is_empty() {
+            self.update(start..end, |target| target.copy_from_slice(values));
+        }
     }
 
     /// Rewrites `range` of the elements with `edit`; the GPU sees the change from the next submitted frame.
@@ -188,5 +196,27 @@ impl<T: ShaderData> Drop for Resident<T> {
     fn drop(&mut self) {
         // The words stay allocated; only the host identity is forgotten, so a new Vec at this address never aliases it.
         self.store.borrow_mut().allocations.remove(&(self.data.as_ptr() as usize, self.data.len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glam::UVec2;
+
+    #[test]
+    fn overwrite_changes_the_cpu_mirror_and_only_marks_replaced_words() {
+        let store = Rc::new(RefCell::new(ResidentStore::default()));
+        let mut data = Resident::new(&store, vec![UVec2::ZERO; 4]);
+        store.borrow_mut().log.clear();
+
+        data.overwrite(1, &[UVec2::new(2, 3), UVec2::new(4, 5)]);
+        data.overwrite(4, &[]);
+
+        assert_eq!(&*data, &[UVec2::ZERO, UVec2::new(2, 3), UVec2::new(4, 5), UVec2::ZERO]);
+        let store = store.borrow();
+        assert_eq!(store.words, [0, 0, 2, 3, 4, 5, 0, 0]);
+        assert_eq!(store.log.len(), 1);
+        assert_eq!(store.log[0], 2..6);
     }
 }

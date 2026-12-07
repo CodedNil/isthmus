@@ -1,17 +1,21 @@
 //! Native xdg-shell window and compositor-paced presentation.
-use super::runtime::Runtime;
+use super::runtime::{Runtime, background};
 use calloop::{EventLoop, channel};
 use input::Input;
 use isthmus::{
     WaylandWindow,
     rwh::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle},
+    wayland_dispatch as dispatch,
 };
 use std::{
+    env,
     error::Error,
+    fs,
+    path::PathBuf,
     sync::{Arc, mpsc::TrySendError},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::runtime::{Builder, Handle};
+use tokio::runtime::Handle;
 use wayland_client::{
     Connection, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
@@ -45,25 +49,10 @@ use wayland_protocols::{
     },
 };
 
-macro_rules! dispatch {
-    ($proxy:ty, |$state:ident, $object:ident, $event:ident, $queue:ident| $body:block) => {
-        impl wayland_client::Dispatch<$proxy, ()> for Wayland {
-            fn event(
-                $state: &mut Self,
-                $object: &$proxy,
-                $event: <$proxy as wayland_client::Proxy>::Event,
-                (): &(),
-                _connection: &wayland_client::Connection,
-                $queue: &wayland_client::QueueHandle<Self>,
-            ) $body
-        }
-    };
-}
-
 mod input;
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let background = Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+    let background = background()?;
     run_with_background(background.handle())
 }
 
@@ -117,8 +106,10 @@ pub fn run_with_background(background: &Handle) -> Result<(), Box<dyn Error>> {
 
     let mut event_loop = EventLoop::try_new()?;
     event_loop.handle().insert_source(light_events, |event, (), app: &mut Wayland| {
-        if matches!(event, channel::Event::Msg(())) {
-            app.request_redraw();
+        if matches!(event, channel::Event::Msg(()))
+            && let Some(runtime) = &mut app.runtime
+        {
+            runtime.redraw();
         }
     })?;
     calloop_wayland_source::WaylandSource::new(connection, events).insert(event_loop.handle())?;
@@ -201,17 +192,7 @@ impl Wayland {
         if self.status != WindowStatus::Visible || self.frame_callback.is_some() {
             return None;
         }
-        Some(
-            self.runtime
-                .as_ref()
-                .map_or(Duration::ZERO, |runtime| runtime.next_frame.saturating_duration_since(Instant::now())),
-        )
-    }
-
-    fn request_redraw(&mut self) {
-        if let Some(runtime) = &mut self.runtime {
-            runtime.next_frame = Instant::now();
-        }
+        Some(self.runtime.as_ref().map_or(Duration::ZERO, Runtime::wait))
     }
 
     fn request_reconfigure(&mut self) {
@@ -241,7 +222,7 @@ impl Wayland {
         let size = self.pixel_size();
         let window = &self.window;
         if self.runtime.is_none() {
-            let runtime = Runtime::new(Arc::clone(window), size)?;
+            let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache())?;
             let mut updates = runtime.light_updates();
             let ready = self.light_ready.clone();
             tokio::spawn(async move {
@@ -267,13 +248,13 @@ impl Wayland {
     }
 }
 
-dispatch!(XdgWmBase, |_state, proxy, event, _queue| {
+dispatch!(Wayland, XdgWmBase, |_state, proxy, event, _queue| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         proxy.pong(serial);
     }
 });
 
-dispatch!(XdgToplevel, |state, _proxy, event, _queue| {
+dispatch!(Wayland, XdgToplevel, |state, _proxy, event, _queue| {
     match event {
         xdg_toplevel::Event::Configure { width, height, states } => {
             let has = |value| states.as_chunks::<4>().0.contains(&u32::to_ne_bytes(value));
@@ -288,7 +269,7 @@ dispatch!(XdgToplevel, |state, _proxy, event, _queue| {
     }
 });
 
-dispatch!(XdgSurface, |state, proxy, event, _queue| {
+dispatch!(Wayland, XdgSurface, |state, proxy, event, _queue| {
     if let xdg_surface::Event::Configure { serial } = event {
         proxy.ack_configure(serial);
         if state.status == WindowStatus::Closed {
@@ -309,13 +290,13 @@ dispatch!(XdgSurface, |state, proxy, event, _queue| {
     }
 });
 
-dispatch!(WlCallback, |state, proxy, _event, _queue| {
+dispatch!(Wayland, WlCallback, |state, proxy, _event, _queue| {
     if state.frame_callback.as_ref() == Some(proxy) {
         state.frame_callback = None;
     }
 });
 
-dispatch!(WlSurface, |state, _proxy, event, _queue| {
+dispatch!(Wayland, WlSurface, |state, _proxy, event, _queue| {
     if let wl_surface::Event::PreferredBufferScale { factor } = event
         && factor > 0
         && factor != state.integer_scale
@@ -327,7 +308,7 @@ dispatch!(WlSurface, |state, _proxy, event, _queue| {
     }
 });
 
-dispatch!(WpFractionalScaleV1, |state, _proxy, event, _queue| {
+dispatch!(Wayland, WpFractionalScaleV1, |state, _proxy, event, _queue| {
     if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
         && scale > 0
         && state.fractional_scale != Some(scale)
@@ -345,14 +326,17 @@ delegate_noop!(Wayland: ignore WpCursorShapeManagerV1);
 delegate_noop!(Wayland: ignore ZxdgDecorationManagerV1);
 delegate_noop!(Wayland: ignore ZxdgToplevelDecorationV1);
 
-impl wayland_client::Dispatch<WlRegistry, GlobalListContents> for Wayland {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as wayland_client::Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+dispatch!(Wayland, WlRegistry, GlobalListContents, _data, |_state, _proxy, _event, _queue| {});
+
+// Honor an explicit shared-framework cache path before choosing the desktop app default.
+fn pipeline_cache() -> Option<PathBuf> {
+    if env::var_os("ISTHMUS_PIPELINE_CACHE").is_some() {
+        return None;
     }
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?
+        .join("lares");
+    fs::create_dir_all(&cache).ok()?;
+    Some(cache.join("pipelines.bin"))
 }

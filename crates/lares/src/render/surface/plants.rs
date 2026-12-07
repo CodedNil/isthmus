@@ -1,5 +1,5 @@
 //! Plan silhouettes for the plants in the room photographs.
-use super::style::{coverage, hash};
+use super::{coverage, hash};
 use crate::home::{Kind, Material};
 use core::f32::consts::TAU;
 use isthmus::prelude::*;

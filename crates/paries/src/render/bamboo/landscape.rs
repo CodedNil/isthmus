@@ -1,5 +1,5 @@
 use super::{Frame, atmosphere, daylight, hash, noise, pigment, scene_point, wash, wind};
-use isthmus::{prelude::*, spirv_std::arch::kill};
+use isthmus::spirv_std::arch::kill;
 use isthmus_2d::prelude::*;
 
 pub(super) fn river(y: f32) -> Vec2 {

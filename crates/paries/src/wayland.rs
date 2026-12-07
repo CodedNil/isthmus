@@ -1,6 +1,6 @@
 #![expect(clippy::print_stderr, reason = "The wallpaper daemon logs to stderr")]
 use crate::render::{Renderer, bamboo::Bamboo};
-use isthmus::{SurfaceHandle, WaylandWindow, glam::Vec2};
+use isthmus::{SurfaceHandle, WaylandWindow, glam::Vec2, wayland_dispatch as dispatch};
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -29,22 +29,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
-
-macro_rules! dispatch {
-    ($app:ty, $proxy:ty, $data_type:ty, $data:ident,
-        |$state:ident, $object:ident, $value:ident, $queue:ident| $body:block) => {
-        impl wayland_client::Dispatch<$proxy, $data_type> for $app {
-            fn event(
-                $state: &mut Self,
-                $object: &$proxy,
-                $value: <$proxy as wayland_client::Proxy>::Event,
-                $data: &$data_type,
-                _conn: &wayland_client::Connection,
-                $queue: &wayland_client::QueueHandle<Self>,
-            ) $body
-        }
-    };
-}
 
 type OutputId = u32;
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -125,23 +109,15 @@ impl Wallpaper {
         }
         output.viewport.set_destination(output.size.x as i32, output.size.y as i32);
         let size = (output.size * output.scale).to_array().map(|size| size.round().max(1.0) as u32);
-        if output.render_surface.is_none() {
-            let render_surface = if let Some(renderer) = &mut self.renderer {
-                renderer
-                    .add_surface(Arc::clone(&output.native), size)
-                    .expect("wallpaper surface is incompatible with the renderer")
-            } else {
-                let (renderer, surface) =
-                    Renderer::new(Arc::clone(&output.native), size).expect("failed to initialize wallpaper renderer");
-                eprintln!("Paries is rendering with {}", renderer.device_name());
-                self.renderer = Some(renderer);
-                surface
-            };
-            output.render_surface = Some(render_surface);
-        }
-        let render_surface = output.render_surface.unwrap();
+        let opening = self.renderer.is_none();
+        let native = &output.native;
+        let render_surface =
+            Renderer::configure_window(&mut self.renderer, &mut output.render_surface, size, || Arc::clone(native))
+                .expect("could not configure wallpaper renderer");
         let renderer = self.renderer.as_mut().unwrap();
-        renderer.resize(render_surface, size);
+        if opening {
+            eprintln!("Paries is rendering with {}", renderer.device_name());
+        }
         if let Err(error) = renderer.render(|render| {
             render.surface("wallpaper", render_surface, output.size, (), |mut frame| {
                 self.bamboo.show(&mut frame);

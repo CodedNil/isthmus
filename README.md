@@ -9,6 +9,9 @@ Project code is licensed under the [GNU GPL v3 or later](LICENSE).
 - **Shared Rust.** Reuse types and helpers across CPU and GPU code, with checked data interfaces.
 - **Rendering beyond a window.** Draw to images, combine multiple passes, and share a renderer across surfaces.
 
+See [Lares](crates/lares/README.md) for the floor-plan app and its optional server lighting, or
+[Cantus](crates/cantus/README.md) for the Wayland music widget.
+
 ## An image with a moving, wavy border
 
 Load an image once, then draw it each frame:
@@ -50,13 +53,40 @@ The image fills an animated circle, with an antialiased lavender outline. Each s
 
 When Rust-GPU reports an error in generated code, Isthmus adds the original closure or helper location when it can identify it. Shader diagnostics also list the captures.
 
+For a uniform colour, use `.fill(color)` instead of a paint closure. The colour is evaluated
+on the host and uploaded automatically, so it doesn't belong in `.with(..)` unless your
+shape also uses it. Use `.paint(..)` when the colour or depth varies by fragment.
+
+For 2D drawing, `use isthmus_2d::prelude::*;` brings in the core shader vocabulary as well
+as shapes and text.
+
+## Windows and renderers
+
+Use `Renderer::new(window, size)` for one window. If you need to select an adapter or set
+a pipeline-cache path, configure those together before opening the window:
+
+```rust
+let (mut renderer, surface) = RendererOptions::default()
+    .adapter_filter(accept_adapter)
+    .pipeline_cache_path(Some(cache))
+    .open::<Program>(window, size)?;
+```
+
+For windows whose sizes arrive asynchronously, such as Wayland layer surfaces, keep an
+`Option<Renderer<_>>` and one `Option<SurfaceHandle>` per window. Once configured, call
+`Renderer::configure_window` with the renderer, the handle, the pixel size and a function
+that supplies the native window. It opens the renderer on the first window, attaches any
+later windows, and resizes windows that are already attached. The native-window function
+is not called for a resize. Rendering still takes the logical size through `render.surface`.
+
 ## Text uses the same drawing tools
 
-Install fonts once with `install_fonts`. A `Line` is shaped text, cached and independent of any renderer, and `at` places it. Send the result like any other value:
+Install fonts once with `install_fonts`. A `Line` is shaped text, cached and independent of any renderer.
+Use `at` for left alignment, `centered` for centering or `right` to align to the right edge. Send the positioned text like any other value:
 
 ```rust
 let line = Line::new("Hello, GPU", 28.0, 700.0);
-let title: Text = line.at(Vec2::ZERO).centered(frame.screen_size * 0.5);
+let title: Text = line.centered(frame.screen_size * 0.5);
 
 frame.shader("title").with(title).shape(|_| title.outlined(2.0)).paint(|frame, fragment| {
     let t = (fragment.pixel.x * 0.02 - frame.time).sin() * 0.5 + 0.5;

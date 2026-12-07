@@ -1,17 +1,18 @@
-use super::{Frame, Globals, Perspective, Scene, draw_text, fit_line, history, style};
-use crate::net::{EnergyReadings, POWER_BUCKETS};
-use isthmus::prelude::*;
+use super::{
+    Frame, draw_text, fit_line,
+    history::{self, Panel},
+    smooth,
+};
+use crate::{
+    net::{EnergyReadings, POWER_BUCKETS},
+    render::{Globals, Perspective, Renderer, Scene, surface::coverage},
+};
+use isthmus::{Resident, prelude::*};
 use isthmus_2d::{Line, Rect, Text};
-use std::array;
 
-pub(super) const POWER_MISSING: f32 = f32::MIN;
+const POWER_MISSING: f32 = f32::MIN;
 
-pub struct PowerGraph {
-    pub panel: Rect,
-    pub plot: Rect,
-}
-
-impl PowerGraph {
+impl Panel {
     pub fn floor_bounds(scene: &Scene, camera: Perspective, viewport: Vec2) -> Option<Rect> {
         let (anchor, room) = scene.power_meter?;
         let room = &scene.room_regions[room];
@@ -20,50 +21,60 @@ impl PowerGraph {
         let max = viewport * 0.5 + camera.project(room.bounds.max).0 - inset;
         Some(Rect::new(min, max))
     }
+}
 
-    pub fn new(floor: Rect, viewport: Vec2, progress: f32) -> Option<Self> {
-        if viewport.x < 160.0 || viewport.y < 120.0 {
-            return None;
+/// The visible chart caches one resident series per history revision.
+pub(in crate::render) struct PowerPlot {
+    samples: Resident<f32>,
+    revision: Option<u64>,
+    range: Option<Vec2>,
+}
+
+impl PowerPlot {
+    pub(in crate::render) fn new(renderer: &mut Renderer) -> Self {
+        Self { samples: renderer.resident(vec![POWER_MISSING; POWER_BUCKETS]), revision: None, range: None }
+    }
+
+    pub(in crate::render) fn refresh(&mut self, scene: &Scene, opacity: f32) {
+        if opacity.is_nan() || opacity <= 0.0 || self.revision == Some(scene.power_revision) {
+            return;
         }
-        let extent = floor.size().max(vec2(328.0, 208.0)).min(viewport - 18.0);
-        let half = extent * 0.5;
-        let center = floor.center().clamp(half + 8.0, viewport - half - 8.0);
-        let panel = Rect::from_center_size(center, extent * (0.965 + 0.035 * progress));
-        let plot =
-            Rect::new(panel.min + panel.size() * vec2(0.065, 0.265), panel.min + panel.size() * vec2(0.935, 0.86));
-        Some(Self { panel, plot })
-    }
-
-    pub(super) fn draw_panel(&self, frame: &mut Frame<'_>, opacity: f32) {
-        history::panel(frame, self.panel, opacity);
-    }
-
-    pub fn time_at(&self, point: Vec2) -> f32 {
-        ((point.x - self.plot.min.x) / self.plot.size().x).clamp(0.0, 1.0)
-    }
-}
-
-pub(super) struct PowerTrace {
-    pub watts: [f32; POWER_BUCKETS],
-    pub range: Vec2,
-}
-
-impl PowerTrace {
-    pub(super) fn from_history(history: &[Option<f32>]) -> Option<Self> {
-        history.iter().flatten().next()?;
-        let (low, high) =
-            history.iter().flatten().fold((0.0f32, 100.0f32), |(low, high), &watts| (low.min(watts), high.max(watts)));
-        let watts = array::from_fn(|index| {
-            let Some(center) = history.get(index).copied().flatten() else { return POWER_MISSING };
-            let before = index.checked_sub(1).and_then(|index| history[index]).unwrap_or(center);
-            let after = history.get(index + 1).copied().flatten().unwrap_or(center);
-            center * 0.5 + (before + after) * 0.25
+        self.revision = Some(scene.power_revision);
+        self.range = scene.power_history.as_deref().and_then(|history| {
+            history.iter().flatten().next()?;
+            let (low, high) = history
+                .iter()
+                .flatten()
+                .fold((0.0f32, 100.0f32), |(low, high), &watts| (low.min(watts), high.max(watts)));
+            self.samples.update(0..POWER_BUCKETS, |samples| {
+                for (index, sample) in samples.iter_mut().enumerate() {
+                    *sample = match history.get(index).copied().flatten() {
+                        Some(center) => {
+                            let before = index.checked_sub(1).and_then(|index| history[index]).unwrap_or(center);
+                            let after = history.get(index + 1).copied().flatten().unwrap_or(center);
+                            center * 0.5 + (before + after) * 0.25
+                        }
+                        None => POWER_MISSING,
+                    };
+                }
+            });
+            Some(vec2((low / 100.0).floor(), (high / 100.0).ceil()) * 100.0)
         });
-        Some(Self { watts, range: vec2((low / 100.0).floor(), (high / 100.0).ceil()) * 100.0 })
+    }
+
+    pub(in crate::render) fn draw(&self, frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size: Vec2) {
+        draw(frame, scene, globals, size, &self.samples, self.range);
     }
 }
 
-pub(super) fn draw(
+/// Adjacent buckets and the fraction between them, shared by the plot and hover readout.
+fn segment(samples: &[f32], time: f32) -> (f32, f32, f32) {
+    let x = time * (POWER_BUCKETS - 1) as f32;
+    let index = (x as usize).min(POWER_BUCKETS - 2);
+    (samples[index], samples[index + 1], x - index as f32)
+}
+
+fn draw(
     frame: &mut Frame<'_>,
     scene: &Scene,
     globals: Globals,
@@ -72,11 +83,10 @@ pub(super) fn draw(
     power_range: Option<Vec2>,
 ) {
     if scene.energy != EnergyReadings::default()
-        && let Some(floor) = PowerGraph::floor_bounds(scene, globals.camera, size)
+        && let Some(floor) = Panel::floor_bounds(scene, globals.camera, size)
         && (!floor.intersection(Rect::new(Vec2::ZERO, size)).is_empty() || globals.power_hover > 0.0)
     {
-        let progress = globals.power_hover;
-        let opacity: f32 = progress * progress * (3.0 - 2.0 * progress);
+        let opacity: f32 = smooth(globals.power_hover);
         if opacity < 1.0 && !floor.is_empty() {
             let watts = scene.energy.watts.map_or_else(|| "— W".into(), |v| format!("{v:.0} W"));
             let usage = scene.energy.today_kwh.map_or_else(|| "— kWh".into(), |v| format!("{v:.1} kWh"));
@@ -100,11 +110,11 @@ pub(super) fn draw(
                 let line = fit_line(&label, font_size, weight, available.x);
                 let center = vec2(floor.center().x, top + (index as f32 + 0.5) * slot);
                 let color = if index == 0 { vec3(1.0, 0.88, 0.71) } else { vec3(0.90, 0.86, 0.80) };
-                draw_text(frame, line.at(Vec2::ZERO).centered(center), color.extend(1.0 - opacity));
+                draw_text(frame, line.centered(center), color.extend(1.0 - opacity));
             }
         }
         if opacity > 0.0
-            && let Some(graph) = PowerGraph::new(floor, size, opacity)
+            && let Some(graph) = Panel::new(floor, size, opacity)
         {
             let panel_size = graph.panel.size();
             graph.draw_panel(frame, opacity);
@@ -122,29 +132,18 @@ pub(super) fn draw(
                     .paint(|_, surface| {
                         let uv = ((surface.pixel - chart_min) / chart_size).clamp(Vec2::ZERO, Vec2::ONE);
                         let grid = ((uv.y * 3.0 + 0.5).fract_gl() - 0.5).abs() * chart_size.y / 3.0;
-                        let axis = if probe >= 0.0 {
-                            style::coverage((uv.x - probe).abs() * chart_size.x - 0.55, 1.0) * 0.70
-                        } else {
-                            0.0
-                        };
-                        let grid = (style::coverage(grid - 0.42, 1.0) * 0.25).max(axis);
-                        let x = uv.x * (POWER_BUCKETS - 1) as f32;
-                        let index = (x as usize).min(POWER_BUCKETS - 2);
-                        let a = power_samples[index];
-                        let b = power_samples[index + 1];
+                        let axis = history::cursor(uv.x, chart_size.x, probe) * 0.70;
+                        let grid = (coverage(grid - 0.42, 1.0) * 0.25).max(axis);
+                        let (a, b, t) = segment(power_samples, uv.x);
                         if a <= POWER_MISSING || b <= POWER_MISSING {
                             return vec4(0.50, 0.65, 0.64, grid * opacity);
                         }
-                        let t = x - index as f32;
                         let span = vertical_range.y - vertical_range.x;
                         let y = 1.0 - (a.lerp(b, t) - vertical_range.x) / span;
-                        let distance = (uv.y - y) * chart_size.y;
                         let slope = (b - a) * chart_size.y * (POWER_BUCKETS - 1) as f32 / (span * chart_size.x);
-                        let line_distance = distance.abs() / (1.0 + slope * slope).sqrt();
                         let reveal = ((opacity - uv.x) * chart_size.x + 0.5).clamp(0.0, 1.0);
-                        let stroke = style::coverage(line_distance - 1.2, 1.0) * reveal;
-                        let fill = style::coverage(-distance, 1.0) * (1.0 - uv.y) * 0.52 * reveal;
-                        vec4(0.49, 0.91, 0.77, grid.max(stroke).max(fill) * opacity)
+                        let trace = history::trace_ink(uv.y, chart_size.y, y, slope, 1.2, 0.52) * reveal;
+                        vec4(0.49, 0.91, 0.77, grid.max(trace) * opacity)
                     });
             }
             let label = match (&scene.power_history, power_range) {
@@ -154,10 +153,8 @@ pub(super) fn draw(
             };
             let ceiling = power_range.map_or_else(String::new, |range| format!("{:.0} W", range.y));
             let inspected = (probe >= 0.0 && power_range.is_some()).then(|| {
-                let x = probe * (POWER_BUCKETS - 1) as f32;
-                let index = (x as usize).min(POWER_BUCKETS - 2);
-                let (a, b) = (power_samples[index], power_samples[index + 1]);
-                let watts = (a > POWER_MISSING && b > POWER_MISSING).then(|| a.lerp(b, x - index as f32));
+                let (a, b, t) = segment(power_samples, probe);
+                let watts = (a > POWER_MISSING && b > POWER_MISSING).then(|| a.lerp(b, t));
                 let minutes = ((1.0 - probe) * 24.0 * 60.0).round() as u32;
                 let time = format!("{} h {:02} m ago", minutes / 60, minutes % 60);
                 (watts.map_or_else(|| "No reading".into(), |watts| format!("{watts:.0} W")), time)
@@ -192,7 +189,7 @@ pub(super) fn draw(
                 if line.text.width > panel_size.x * if size > tick_size { 0.60 } else { 0.85 } {
                     continue;
                 }
-                let text: Text = if right { line.at(Vec2::ZERO).right(position) } else { line.at(position) };
+                let text: Text = if right { line.right(position) } else { line.at(position) };
                 let color: Vec4 = vec4(0.82, 0.91, 0.87, opacity);
                 draw_text(frame, text, color);
             }

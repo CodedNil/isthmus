@@ -1,7 +1,7 @@
 //! A shader draw found in source, and the GPU entry points built from it.
-pub use chain::{Chain, parse};
+pub use chain::{Chain, Paint, parse};
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{ToTokens as _, format_ident, quote};
 pub use slices::SliceIndices;
 use syn::{ExprClosure, Ident, Path, Type, parse_quote};
 use upload::Upload;
@@ -26,8 +26,30 @@ pub struct Shader {
 
 impl Shader {
     /// A shader from its chain, given the type of each variable the chain sends.
-    pub fn new(chain: Chain, types: Vec<Type>) -> syn::Result<Self> {
-        let Chain { name, with, shape, paint, blend, format, depth } = chain;
+    pub fn new(chain: Chain, types: Vec<Type>, isthmus: &TokenStream) -> syn::Result<Self> {
+        let Chain { name, mut with, shape, paint, blend, format, depth } = chain;
+        let mut types = types;
+        let paint = match paint {
+            Paint::Fragment(paint) => paint,
+            Paint::Fill(span) => {
+                if depth {
+                    return Err(syn::Error::new(
+                        span,
+                        "`fill` writes colour only; use `paint` for a depth-tested draw",
+                    ));
+                }
+                // This name is private, and must not shadow anything in the user's shape closure.
+                let shape_source = shape.to_token_stream().to_string();
+                let mut ident = "__isthmus_fill_color".to_owned();
+                while shape_source.contains(ident.as_str()) || with.iter().any(|name| name == ident.as_str()) {
+                    ident.push('_');
+                }
+                let color = Ident::new(&ident, span);
+                with.push(color.clone());
+                types.push(parse_quote!(#isthmus::glam::Vec4));
+                parse_quote!(|_, _| #color)
+            }
+        };
         for (closure, parameters, shape_of) in
             [(&shape, 1, "|frame| primitive"), (&paint, 2, "|frame, fragment| color")]
         {
@@ -142,7 +164,7 @@ mod tests {
         assert_eq!(chain.name, "Track text");
         assert_eq!(chain.with.iter().map(ToString::to_string).collect::<Vec<_>>(), ["center", "image"]);
         let types = vec![parse_quote!(Vec2), parse_quote!(&Image)];
-        let shader = Shader::new(chain, types).unwrap();
+        let shader = Shader::new(chain, types, &quote!(::isthmus)).unwrap();
         assert_eq!(
             (shader.blend.to_string(), shader.format.as_ref().map(ToString::to_string)),
             ("Add".into(), Some("Rgba16Float".into()))
@@ -161,6 +183,37 @@ mod tests {
     }
 
     #[test]
+    fn fill_uploads_one_color_after_the_shape_captures() {
+        let chain =
+            find(&quote!(frame.shader("solid").with(rect).shape(|_| rect).fill(color_for_row(i)))).unwrap().unwrap();
+        let shader = Shader::new(chain, vec![parse_quote!(Rect)], &quote!(::isthmus)).unwrap();
+        assert_eq!(shader.uploads.len(), 2);
+        assert_eq!(shader.uploads[0].name, "rect");
+        assert_eq!(shader.uploads[1].ty.to_token_stream().to_string(), ":: isthmus :: glam :: Vec4");
+        assert_eq!(shader.paint.body.to_token_stream().to_string(), "__isthmus_fill_color");
+        assert!(find(&quote!(shape.fill(color))).unwrap().is_none());
+    }
+
+    #[test]
+    fn fill_capture_does_not_shadow_an_input_to_shape() {
+        let chain = find(&quote! {
+            frame.shader("solid").with(__isthmus_fill_color).shape(|_| __isthmus_fill_color).fill(color)
+        })
+        .unwrap()
+        .unwrap();
+        let shader = Shader::new(chain, vec![parse_quote!(Rect)], &quote!(::isthmus)).unwrap();
+        assert_eq!(shader.uploads[0].name, "__isthmus_fill_color");
+        assert_eq!(shader.uploads[1].name, "__isthmus_fill_color_");
+    }
+
+    #[test]
+    fn depth_draws_need_a_fragment_depth() {
+        let chain = find(&quote!(frame.shader("invalid").depth().bounds(rect).fill(color))).unwrap().unwrap();
+        let err = Shader::new(chain, Vec::new(), &quote!(::isthmus)).err().unwrap();
+        assert!(err.to_string().contains("depth-tested draw"));
+    }
+
+    #[test]
     fn non_shader_paint() {
         assert!(find(&quote!(sample.paint(fill, outline))).unwrap().is_none());
         assert!(find(&quote!(x.shape(|_| r).paint(|_, _| c))).unwrap().is_none());
@@ -174,11 +227,11 @@ mod tests {
             error(&quote!(frame.shader("a").with(draw.time).shape(|_| r).paint(|_, _| c))).contains("plain variable")
         );
         let chain = find(&quote!(frame.shader("a").with(x).shape(|_, _| r).paint(|_, _| c))).unwrap().unwrap();
-        let shader = Shader::new(chain, vec![parse_quote!(f32)]);
+        let shader = Shader::new(chain, vec![parse_quote!(f32)], &quote!(::isthmus));
         assert!(shader.err().is_some_and(|error| error.to_string().contains("closure of the form")));
         let chain = find(&quote!(frame.shader("a").with(x).shape(|_| r).paint(|_, _| c))).unwrap().unwrap();
         assert!(
-            Shader::new(chain, vec![parse_quote!(&mut Image)])
+            Shader::new(chain, vec![parse_quote!(&mut Image)], &quote!(::isthmus))
                 .err()
                 .is_some_and(|e| e.to_string().contains("immutable"))
         );

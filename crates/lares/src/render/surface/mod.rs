@@ -1,11 +1,17 @@
 //! The floor plan's silhouettes, materials and inset details.
-use super::{
+use self::{
     cloth::{FRINGE_REACH, drape, fringe, knit, pile, woven},
-    fixtures,
     granite::tile,
     plants::{is_plant, paint_plant},
     wood::{floorboards, furniture},
 };
+mod cloth;
+mod fixtures;
+pub(super) mod granite;
+pub(super) mod plants;
+pub(super) mod projection;
+mod wood;
+
 use crate::{
     home::{Kind, Material, Object},
     render::{WALL_HEIGHT, WALL_THICKNESS},

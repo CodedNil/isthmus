@@ -1,5 +1,5 @@
 //! Recessed bowls and the details on kitchen appliance cases.
-use super::style::{Mark, band, coverage, grain};
+use super::{Mark, band, coverage, grain};
 use crate::home::Kind;
 use isthmus::prelude::*;
 use isthmus_2d::{Quad, Sdf as _, Shape};

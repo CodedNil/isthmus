@@ -1,5 +1,10 @@
 //! Diffuse lighting through the extruded floor plan.
-use super::{Sun, WALL_HEIGHT, shadows};
+use super::shadows;
+use crate::render::{
+    Sun, WALL_HEIGHT,
+    geometry::rays::{rounded_span, slab, slabs, span_intersection},
+    surface,
+};
 use core::f32::consts::TAU;
 use isthmus::prelude::*;
 use isthmus_2d::Quad;
@@ -76,64 +81,16 @@ pub fn reflectance(color: Vec3) -> Vec3 {
     color.lerp(color.sqrt(), 0.45)
 }
 
-pub fn slab(point: f32, ray: f32, low: f32, high: f32) -> Vec2 {
-    if ray.abs() < 0.000_001 {
-        return if point >= low && point <= high { vec2(f32::MIN, f32::MAX) } else { vec2(f32::MAX, f32::MIN) };
-    }
-    let a = (low - point) / ray;
-    let b = (high - point) / ray;
-    vec2(a.min(b), a.max(b))
-}
-
-/// Interval cut from the line `point - direction * t` by a box about the origin.
-fn box_span(point: Vec2, direction: Vec2, half: Vec2) -> Vec2 {
-    let signs = vec2(if direction.x < 0.0 { -1.0 } else { 1.0 }, if direction.y < 0.0 { -1.0 } else { 1.0 });
-    let axis = direction.abs().max(Vec2::splat(0.000_001)) * signs;
-    let a = (point - half) / axis;
-    let b = (point + half) / axis;
-    let low = a.min(b).max_element();
-    let high = a.max(b).min_element();
-    if low <= high { vec2(low, high) } else { vec2(f32::MAX, f32::MIN) }
-}
-
-fn circle_span(point: Vec2, direction: Vec2, radius: f32) -> Vec2 {
-    let across = point.perp_dot(direction);
-    let remainder = radius * radius - across * across;
-    if remainder < 0.0 {
-        return vec2(f32::MAX, f32::MIN);
-    }
-    let center = point.dot(direction);
-    let reach = remainder.sqrt();
-    vec2(center - reach, center + reach)
-}
-
-pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
-    if core == Vec2::ZERO {
-        return circle_span(point, direction, radius);
-    }
-    // A round rectangle is the union of two crossed strips and four corner circles.
-    let x = box_span(point, direction, core + Vec2::X * radius);
-    let y = box_span(point, direction, core + Vec2::Y * radius);
-    let mut span = vec2(x.x.min(y.x), x.y.max(y.y));
-    for i in 0..4 {
-        let corner = core * vec2((i & 1) as f32, (i >> 1) as f32).mul_add(Vec2::splat(2.0), Vec2::NEG_ONE);
-        let arc = circle_span(point - corner, direction, radius);
-        span = vec2(span.x.min(arc.x), span.y.max(arc.y));
-    }
-    span
-}
-
-pub(super) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
+pub(in crate::render) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
     let q = blocker.quad;
     let point = q.local(start.truncate());
     let xy = vec2(ray.truncate().dot(q.axis), ray.truncate().dot(q.axis.perp()));
     let half = q.size * 0.5;
     let radius = blocker.radius;
     let core = half - radius;
-    let x = slab(point.x, xy.x, -half.x, half.x);
-    let y = slab(point.y, xy.y, -half.y, half.y);
+    let (x, y) = slabs(point, xy, half);
     let z = slab(start.z, ray.z, blocker.heights.x, blocker.heights.y);
-    let mut span = vec2(x.x.max(y.x), x.y.min(y.y));
+    let mut span = span_intersection(x, y);
     if span.x.max(z.x) >= span.y.min(z.y) {
         return (f32::MAX, Vec3::ZERO);
     }
@@ -217,12 +174,18 @@ fn trace<const ANY_HIT: bool>(
     (best, normal, albedo)
 }
 
-pub(super) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
+pub(in crate::render) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
     let edge = blocker.quad.local(point).abs() - blocker.quad.size * 0.5 + blocker.radius;
     edge.max(Vec2::ZERO).length() + edge.max_element().min(0.0) - blocker.radius
 }
 
-pub(super) fn probe_height(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], point: Vec2) -> f32 {
+pub(in crate::render) fn probe_height(
+    map: Map,
+    blockers: &[Blocker],
+    bins: &[UVec2],
+    indices: &[u32],
+    point: Vec2,
+) -> f32 {
     let range = map.indices(bins, point);
     let mut height: f32 = 0.0;
     for index in range.x..range.y {
@@ -290,7 +253,7 @@ pub fn transport(
     let start = point.extend(height + RAY_BIAS);
     let mut irradiance = Vec3::ZERO;
     let mut occlusion = 0.0;
-    let rotation = super::style::hash(((point - map.origin) / TEXEL).floor());
+    let rotation = surface::hash(((point - map.origin) / TEXEL).floor());
     for i in 0..PATHS {
         let seed = i as f32 + 0.5;
         // Stratify rays over the hemisphere and weight by projected area.

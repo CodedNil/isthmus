@@ -6,7 +6,7 @@ version = "0.1.0"
 
 [features]
 default = ["server", "client"]
-server = ["dep:jiff", "dep:subtle"]
+server = ["dep:jiff", "dep:subtle", "jiff/tzdb-zoneinfo"]
 client = [
     "dep:isthmus",
     "dep:isthmus_2d",

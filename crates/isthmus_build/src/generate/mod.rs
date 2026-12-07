@@ -59,3 +59,38 @@ impl<'ast> Visit<'ast> for Dependencies {
         self.0.extend(paths.into_iter().map(|(_, path)| path.segments[0].ident.to_string()));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn fill_extracts_the_shape_but_keeps_colour_computation_on_the_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let shader = directory.path().join("lib.rs");
+        fs::write(
+            &shader,
+            r#"
+use isthmus_2d::prelude::*;
+isthmus::program!();
+
+fn host_colour() -> Vec4 {
+    todo!()
+}
+
+fn draw(frame: &mut Frame<'_>, rect: Rect) {
+    frame.shader("foreground").with(rect).shape(|_| rect).fill(host_colour());
+}
+"#,
+        )
+        .unwrap();
+
+        let generated = generate(&shader, Vec::new(), &quote!(::isthmus)).unwrap();
+        assert_eq!(generated.shaders.len(), 1);
+        assert!(generated.source.contains("isthmus_foreground_fragment"));
+        assert!(generated.source.contains("__isthmus_fill_color"));
+        assert!(!generated.source.contains("host_colour"));
+        assert!(generated.identifiers.contains("isthmus_2d"));
+    }
+}

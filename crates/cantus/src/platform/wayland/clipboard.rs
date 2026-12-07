@@ -1,4 +1,4 @@
-use super::LayerShellApp;
+use super::{LayerShellApp, dispatch};
 use std::{
     fs::File,
     io::{self, Write as _},

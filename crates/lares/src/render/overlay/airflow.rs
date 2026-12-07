@@ -1,9 +1,12 @@
 //! Animated plumes from the heater and purifiers.
-use super::{
-    Frame, Perspective, Scene,
-    style::{FURNITURE, HEIGHT_SCALE, Mark},
+use super::Frame;
+use crate::{
+    home::Kind,
+    render::{
+        Perspective, Scene,
+        surface::{FURNITURE, HEIGHT_SCALE, Mark},
+    },
 };
-use crate::home::Kind;
 use isthmus::prelude::*;
 use isthmus_2d::Rect;
 
@@ -44,7 +47,7 @@ fn jets(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> imp
     })
 }
 
-pub(super) fn draw(
+pub(in crate::render) fn draw(
     frame: &mut Frame<'_>,
     scene: &Scene,
     camera: Perspective,

@@ -1,10 +1,9 @@
 //! Analytic soft shadows with tile-binned lights and blockers.
-use super::{
+use super::illumination::{self, Blocker, Map, Source, TILE};
+use crate::render::{
     Sun,
-    granite::specular,
-    illumination::{self, Blocker, Map, Source, TILE, slab},
-    projection::Surface,
-    style::HEIGHT_SCALE,
+    geometry::rays::{EMPTY, rounded_span, slab, slabs, span_intersection, span_union},
+    surface::{HEIGHT_SCALE, granite::specular, projection::Surface},
 };
 use isthmus::prelude::*;
 use isthmus_2d::Rect;
@@ -138,7 +137,7 @@ fn wall_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, sprea
     let near = clip.x.max(0.002);
     let end = end.min(clip.y);
     if end <= near {
-        return vec2(f32::MAX, f32::MIN);
+        return EMPTY;
     }
     let quad = blocker.quad;
     let point = point.truncate();
@@ -153,7 +152,7 @@ fn wall_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, sprea
         || center.x - extent.x > end
         || center.y.abs() > extent.y + spread * (center.x + extent.x).min(end)
     {
-        return vec2(f32::MAX, f32::MIN);
+        return EMPTY;
     }
 
     let radius = blocker.radius;
@@ -170,12 +169,12 @@ fn wall_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, sprea
     let b = side * core.y;
     let horizontal = rectangle_interval(center, x, b, near, end);
     let vertical = rectangle_interval(center, a, y, near, end);
-    let mut bounds = vec2(horizontal.x.min(vertical.x), horizontal.y.max(vertical.y));
+    let mut bounds = span_union(horizontal, vertical);
     for i in 0..4 {
         let sx = (i & 1) as f32 * 2.0 - 1.0;
         let sy = (i >> 1) as f32 * 2.0 - 1.0;
         let corner = circle_interval(center + a * sx + b * sy, radius, near, end);
-        bounds = vec2(bounds.x.min(corner.x), bounds.y.max(corner.y));
+        bounds = span_union(bounds, corner);
     }
     bounds
 }
@@ -184,12 +183,12 @@ fn circle_interval(center: Vec2, radius: f32, near: f32, end: f32) -> Vec2 {
     let low = (center.x - radius).max(near);
     let high = (center.x + radius).min(end);
     if low >= high {
-        return vec2(f32::MAX, f32::MIN);
+        return EMPTY;
     }
     let rim = |x: f32| (radius * radius - (x - center.x).powi(2)).max(0.0).sqrt();
     let a = vec2(center.y - rim(low), center.y + rim(low)) / low;
     let b = vec2(center.y - rim(high), center.y + rim(high)) / high;
-    let mut bounds = vec2(a.x.min(b.x), a.y.max(b.y));
+    let mut bounds = span_union(a, b);
     let distance = center.length_squared();
     let r2 = radius * radius;
     if distance > r2 {
@@ -209,7 +208,7 @@ fn circle_interval(center: Vec2, radius: f32, near: f32, end: f32) -> Vec2 {
 fn rectangle_interval(center: Vec2, x: Vec2, y: Vec2, near: f32, end: f32) -> Vec2 {
     let extent = x.abs() + y.abs();
     if center.x + extent.x <= near || center.x - extent.x >= end {
-        return vec2(f32::MAX, f32::MIN);
+        return EMPTY;
     }
     let along = center.x + vec4(-x.x - y.x, x.x - y.x, x.x + y.x, y.x - x.x);
     let offset = center.y + vec4(-x.y - y.y, x.y - y.y, x.y + y.y, y.y - x.y);
@@ -241,23 +240,22 @@ fn vertical_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, s
     let ray = direction.truncate();
     let local_ray = vec2(ray.dot(quad.axis), ray.dot(quad.axis.perp()));
     let half = quad.size * 0.5;
-    let x = slab(local.x, local_ray.x, -half.x, half.x);
-    let y = slab(local.y, local_ray.y, -half.y, half.y);
-    let mut span = vec2(x.x.max(y.x).max(0.002), x.y.min(y.y).min(end));
+    let (x, y) = slabs(local, local_ray, half);
+    let mut span = span_intersection(span_intersection(x, y), vec2(0.002, end));
     if span.x >= span.y {
-        return vec2(f32::MAX, f32::MIN);
+        return EMPTY;
     }
     if blocker.radius > 0.0 {
-        let rounded = illumination::rounded_span(local, -local_ray, half - blocker.radius, blocker.radius);
-        span = vec2(span.x.max(rounded.x), span.y.min(rounded.y));
+        let rounded = rounded_span(local, -local_ray, half - blocker.radius, blocker.radius);
+        span = span_intersection(span, rounded);
         if span.x >= span.y {
-            return vec2(f32::MAX, f32::MIN);
+            return EMPTY;
         }
     }
     let heights = blocker.heights - point.z;
     let a = heights / span.x;
     let b = heights / span.y;
-    let slopes = (vec2(a.x.min(b.x), a.y.max(b.y)) - direction.z).clamp(Vec2::splat(-spread), Vec2::splat(spread));
+    let slopes = (span_union(a, b) - direction.z).clamp(Vec2::splat(-spread), Vec2::splat(spread));
     if blocker.radius <= 0.0 {
         return slopes;
     }
@@ -308,7 +306,7 @@ fn visibility<const VERTICAL: bool>(
             continue;
         }
         if covered.x > covered.y || interval.x <= covered.y && interval.y >= covered.x {
-            covered = vec2(covered.x.min(interval.x), covered.y.max(interval.y));
+            covered = span_union(covered, interval);
         } else {
             separate = true;
         }
@@ -599,7 +597,7 @@ mod tests {
     use super::*;
     use crate::{
         home::{Kind, Material, Object},
-        render::style::{FURNITURE, Mark, WALL},
+        render::surface::{FURNITURE, Mark, WALL},
     };
     use isthmus_2d::Quad;
 

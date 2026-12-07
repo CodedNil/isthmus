@@ -10,6 +10,7 @@ use clipboard::Clipboard;
 use isthmus::{
     RenderError, SurfaceHandle, WaylandWindow,
     glam::{Vec2, vec2},
+    wayland_dispatch as dispatch,
 };
 use smallvec::SmallVec;
 use std::{
@@ -56,25 +57,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use xkbcommon::xkb;
 
 const PANEL_OVERFLOW: f32 = 12.0;
-
-macro_rules! dispatch {
-    ($app:ty, $proxy:ty, |$state:ident, $object:ident, $value:ident, $queue:ident| $body:block) => {
-        dispatch!($app, $proxy, (), _data, |$state, $object, $value, $queue| $body);
-    };
-    ($app:ty, $proxy:ty, $data_type:ty, $data:ident,
-        |$state:ident, $object:ident, $value:ident, $queue:ident| $body:block) => {
-        impl wayland_client::Dispatch<$proxy, $data_type> for $app {
-            fn event(
-                $state: &mut Self,
-                $object: &$proxy,
-                $value: <$proxy as wayland_client::Proxy>::Event,
-                $data: &$data_type,
-                _conn: &wayland_client::Connection,
-                $queue: &wayland_client::QueueHandle<Self>,
-            ) $body
-        }
-    };
-}
 
 mod clipboard;
 
@@ -338,36 +320,21 @@ impl LayerShellApp {
                 surface.viewport_size = Some(destination);
             }
             let size = (surface.size * surface.scale).to_array().map(|size| size.round().max(1.0) as u32);
-            if self.gpu.is_none() {
+            let opening = self.gpu.is_none();
+            if opening {
                 install_fonts();
-                let (gpu, handle) = match Renderer::new(Arc::clone(&surface.native), size) {
-                    Ok(renderer) => renderer,
-                    Err(error) => {
-                        tracing::error!(%error, "Could not initialize renderer; retrying");
-                        self.gpu_retry = Some(Instant::now() + Duration::from_secs(1));
-                        return;
-                    }
-                };
-                tracing::info!("Using GPU device: {}", gpu.device_name());
-                self.gpu = Some(gpu);
-                surface.gpu = Some(handle);
             }
-            let gpu = self.gpu.as_mut().unwrap();
-            let handle = if let Some(handle) = surface.gpu {
-                handle
-            } else {
-                let handle = match gpu.add_surface(Arc::clone(&surface.native), size) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        tracing::error!(%error, "Could not attach surface; retrying");
-                        self.gpu_retry = Some(Instant::now() + Duration::from_secs(1));
-                        return;
-                    }
-                };
-                surface.gpu = Some(handle);
-                handle
-            };
-            gpu.resize(handle, size);
+            let native = &surface.native;
+            if let Err(error) = Renderer::configure_window(&mut self.gpu, &mut surface.gpu, size, || Arc::clone(native))
+            {
+                let operation = if opening { "initialize renderer" } else { "attach surface" };
+                tracing::error!(%error, "Could not {operation}; retrying");
+                self.gpu_retry = Some(Instant::now() + Duration::from_secs(1));
+                return;
+            }
+            if opening {
+                tracing::info!("Using GPU device: {}", self.gpu.as_ref().unwrap().device_name());
+            }
         }
         if let Err(error) = self.gpu.as_mut().unwrap().render(|render| {
             for (&view, surface) in View::VARIANTS.iter().zip(&self.surfaces) {

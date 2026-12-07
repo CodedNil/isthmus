@@ -1,6 +1,9 @@
 //! The bedroom VINDSTYRKA readout and synchronized history charts.
-use super::{Frame, Globals, Perspective, Scene, draw_text, fit_line, history, style};
-use crate::net::{AirMetric, HistorySample};
+use super::{Frame, draw_text, fit_line, history, smooth};
+use crate::{
+    net::{AirMetric, HistorySample},
+    render::{Globals, Perspective, Scene, surface::coverage},
+};
 use isthmus::prelude::*;
 use isthmus_2d::{Rect, Sdf as _, Shape};
 
@@ -165,12 +168,11 @@ fn scale(metric: AirMetric, history: &[HistorySample], current: Option<f32>) -> 
     }
 }
 
-pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size: Vec2) {
+pub(in crate::render) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size: Vec2) {
     let Some(layout) = Layout::new(scene, globals.camera, size) else { return };
     let ink = vec3(0.87, 0.94, 0.91);
     let muted = vec3(0.60, 0.72, 0.70);
-    let amount = globals.monitor.amount;
-    let opacity = amount * amount * (3.0 - 2.0 * amount);
+    let opacity = smooth(globals.monitor.amount);
     if opacity > 0.0
         && let Some(panel) = layout.panel
     {
@@ -178,24 +180,27 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
         let probe = globals.monitor.probe;
         let time = if probe >= 0.0 { history::time_label(probe) } else { "Last 24 hours".into() };
         let origin = panel.min + vec2(12.0, 16.0);
-        let title = fit_line("Bedroom air history", 16.0, 740.0, panel.size().x * 0.53);
-        let time = fit_line(&time, 12.0, 580.0, panel.size().x * 0.35);
-        draw_text(frame, title.at(origin), ink.extend(opacity));
-        draw_text(frame, time.at(Vec2::ZERO).right(vec2(panel.max.x - 12.0, origin.y)), muted.extend(opacity));
+        let width = panel.size().x;
+        draw_text(frame, fit_line("Bedroom air history", 16.0, 740.0, width * 0.53).at(origin), ink.extend(opacity));
+        draw_text(
+            frame,
+            fit_line(&time, 12.0, 580.0, width * 0.35).right(vec2(panel.max.x - 12.0, origin.y)),
+            muted.extend(opacity),
+        );
 
         for (metric, cell) in AirMetric::ALL.into_iter().zip(cells(panel)) {
             let data = &scene.bedroom_air[metric as usize];
-            let samples = data.history.as_deref().unwrap_or_default();
+            let samples = data.samples();
             let (label, unit, tint) = appearance(metric);
             let chart = plot(cell);
             let range = scale(metric, samples, data.current);
-            history::draw(frame, &scene.bedroom_air_curves[metric as usize], chart, range, tint, opacity, probe);
+            history::draw(frame, &data.curve, chart, range, tint, opacity, probe);
 
             let value = if probe >= 0.0 { history::reading_at(samples, probe) } else { data.current };
             let label = fit_line(label, 12.0, 670.0, cell.size().x * 0.53);
             let value = fit_line(&reading_text(metric, value), 12.0, 740.0, cell.size().x * 0.42);
             draw_text(frame, label.at(cell.min + Vec2::Y * 8.0), ink.extend(opacity));
-            draw_text(frame, value.at(Vec2::ZERO).right(vec2(cell.max.x, cell.min.y + 8.0)), tint.extend(opacity));
+            draw_text(frame, value.right(vec2(cell.max.x, cell.min.y + 8.0)), tint.extend(opacity));
 
             let count = samples.iter().filter(|sample| sample.value.is_some()).count();
             let footer = match count {
@@ -217,7 +222,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
     frame.shader("air monitor leader").with((pin, edge)).bounds(leader).paint(|_, surface| {
         let stem = Shape::segment(pin, edge, 0.65).distance_at(surface.pixel);
         let dot = surface.pixel.distance(pin) - 2.4;
-        vec3(0.56, 0.92, 0.85).extend(style::coverage(stem.min(dot), 1.0) * 0.77)
+        vec3(0.56, 0.92, 0.85).extend(coverage(stem.min(dot), 1.0) * 0.77)
     });
     history::panel(frame, card, 1.0);
     let heading = fit_line("Bedroom air", 12.0, 730.0, card.size().x - 24.0);
@@ -227,11 +232,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
         let (label, _, tint) = appearance(metric);
         let label = if matches!(metric, AirMetric::Temperature) { "Temp" } else { label };
         let x = card.min.x + 11.0 + metric as usize as f32 * step;
-        let label = fit_line(label, 10.0, 600.0, step - 5.0);
         let value = reading_text(metric, scene.bedroom_air[metric as usize].current);
-        let value = fit_line(&value, 15.0, 740.0, step - 5.0);
-        draw_text(frame, label.at(vec2(x, card.min.y + 28.0)), muted.extend(1.0));
-        draw_text(frame, value.at(vec2(x, card.min.y + 47.0)), tint.extend(1.0));
+        for (text, y, size, weight, color) in [(label, 28.0, 10.0, 600.0, muted), (&value, 47.0, 15.0, 740.0, tint)] {
+            draw_text(frame, fit_line(text, size, weight, step - 5.0).at(vec2(x, card.min.y + y)), color.extend(1.0));
+        }
     }
 }
 

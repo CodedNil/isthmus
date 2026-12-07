@@ -74,7 +74,7 @@ in
       type = runtimeFile;
       default = null;
       example = "/run/secrets/lares.env";
-      description = "Optional dotenv file for HA_ACCESS_TOKEN, HA_WS_URL, and LARES_LIGHT_MAP.";
+      description = "Optional dotenv file for HA_ACCESS_TOKEN, HA_WS_URL, LARES_LIGHT_MAP, and LARES_AUTO_LIGHTS.";
     };
 
     inherit accessTokenFile;
@@ -118,6 +118,7 @@ in
         after = [ "network-online.target" ];
         environment = {
           LARES_LISTEN_ADDR = server.listenAddress;
+          TZDIR = "${pkgs.tzdata}/share/zoneinfo";
         }
         // lib.mapAttrs' (name: _: lib.nameValuePair "${name}_FILE" "%d/${name}") credentials;
         serviceConfig = {

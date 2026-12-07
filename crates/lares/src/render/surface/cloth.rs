@@ -1,5 +1,5 @@
 //! Filtered textile detail for upholstered furniture and bedding.
-use super::style::{coverage, hash};
+use super::{coverage, hash};
 use core::f32::consts::{FRAC_PI_2, TAU};
 use isthmus::prelude::*;
 use isthmus_2d::{Sdf as _, Shape};

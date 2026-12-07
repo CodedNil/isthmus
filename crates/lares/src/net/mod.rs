@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, env, fs, io};
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "server")]
+mod lighting;
 #[cfg(feature = "client")]
 pub(crate) mod outdoor;
 #[cfg(feature = "server")]

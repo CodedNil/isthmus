@@ -1,5 +1,6 @@
 //! Desk heater airflow, power display and shutoff control.
-use super::{Frame, Perspective, Scene, draw_text, style::coverage};
+use super::{Frame, draw_text};
+use crate::render::{Perspective, Scene, surface::coverage};
 use isthmus::prelude::*;
 use isthmus_2d::{Line, Rect, Sdf as _, Shape};
 
@@ -40,7 +41,7 @@ pub fn controls(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, viewp
     let reading = format!("{watts:.0} W");
     let line = Line::new(&reading, (radius * 0.47).clamp(9.0, 32.0), 700.0);
     let label = center + Vec2::Y * if heating { (radius * 0.30).max(6.0) } else { 0.0 };
-    draw_text(frame, line.at(Vec2::ZERO).centered(label), vec4(1.0, 0.91, 0.77, 1.0));
+    draw_text(frame, line.centered(label), vec4(1.0, 0.91, 0.77, 1.0));
     if heating {
         let (button_pos, button_radius) = power_button(center, radius);
         let button_pos: Vec2 = button_pos;

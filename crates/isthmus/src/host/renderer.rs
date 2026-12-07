@@ -19,13 +19,46 @@ use std::{
 /// CPU time to build and upload a frame beyond which it is logged. Presenting is excluded because it waits for vsync.
 const SLOW_FRAME: Duration = Duration::from_millis(8);
 
+/// Settings for opening the first window of a renderer.
+#[derive(Clone, Default)]
+pub struct RendererOptions {
+    accepts: Option<fn(&PhysicalDeviceProperties) -> bool>,
+    pipeline_cache: Option<PathBuf>,
+}
+
+impl RendererOptions {
+    /// Limits adapter selection to devices accepted by the program.
+    pub fn adapter_filter(mut self, accepts: fn(&PhysicalDeviceProperties) -> bool) -> Self {
+        self.accepts = Some(accepts);
+        self
+    }
+
+    /// Sets an application-specific pipeline cache, or leaves it to Isthmus's environment defaults.
+    pub fn pipeline_cache_path(mut self, path: Option<PathBuf>) -> Self {
+        self.pipeline_cache = path;
+        self
+    }
+
+    /// Opens the first presentation window and selects which device will drive it.
+    pub fn open<P: Program>(
+        self,
+        window: impl Window,
+        size: [u32; 2],
+    ) -> Result<(Renderer<P>, SurfaceHandle), SetupError> {
+        Renderer::for_window(window, size, self)
+    }
+
+    fn adapter(&self) -> fn(&PhysicalDeviceProperties) -> bool {
+        self.accepts.unwrap_or(|_| true)
+    }
+}
+
 /// GPU resources and presentation surfaces for one shader program.
 pub struct Renderer<P: Program> {
     surfaces: SlotMap<SurfaceHandle, SurfaceTarget>,
     pub(super) gpu: Gpu,
     program: PhantomData<P>,
-    accepts: fn(&PhysicalDeviceProperties) -> bool,
-    pipeline_cache: Option<PathBuf>,
+    options: RendererOptions,
     started: Instant,
     last_frame: f64,
     order: SmallVec<[SurfaceHandle; 4]>,
@@ -67,54 +100,50 @@ impl<P: Program> Render<'_, P> {
 impl<P: Program> Renderer<P> {
     /// Creates a renderer that owns its presentation target.
     pub fn new(window: impl Window, size: [u32; 2]) -> Result<(Self, SurfaceHandle), SetupError> {
-        Self::new_with_adapter_filter(window, size, |_| true)
+        RendererOptions::default().open(window, size)
     }
 
     /// Selects the highest-ranked presentation adapter accepted by the program.
+    #[deprecated(note = "use RendererOptions::adapter_filter(...).open(...)")]
     pub fn new_with_adapter_filter(
         window: impl Window,
         size: [u32; 2],
         accepts: fn(&PhysicalDeviceProperties) -> bool,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
-        Self::for_window(window, size, accepts, None)
+        RendererOptions::default().adapter_filter(accepts).open(window, size)
     }
 
     /// Creates a renderer with an application-specific Vulkan pipeline cache.
+    #[deprecated(note = "use RendererOptions::pipeline_cache_path(...).open(...)")]
     pub fn new_with_pipeline_cache(
         window: impl Window,
         size: [u32; 2],
         cache: PathBuf,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
-        Self::for_window(window, size, |_| true, Some(cache))
+        RendererOptions::default().pipeline_cache_path(Some(cache)).open(window, size)
     }
 
     fn for_window(
         window: impl Window,
         size: [u32; 2],
-        accepts: fn(&PhysicalDeviceProperties) -> bool,
-        pipeline_cache: Option<PathBuf>,
+        options: RendererOptions,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
         let vulkan = Vulkan::new(Some(&window))?;
         let surface = vulkan.create_surface(window)?;
-        let device = Device::new(Rc::clone(&surface.vulkan), Some(surface.raw), P::max_images(), accepts)?;
+        let device = Device::new(Rc::clone(&surface.vulkan), Some(surface.raw), P::max_images(), options.adapter())?;
         let (format, native_format) = surface_format(&device, &surface, None)?;
-        let gpu = Gpu::new::<P>(device, format, pipeline_cache.as_deref())?;
-        let mut renderer = Self::with_gpu(gpu, accepts, pipeline_cache);
-        let handle = renderer.surfaces.insert(SurfaceTarget::new(Target::Window(WindowTarget::new(
-            surface,
-            size,
-            native_format,
-        ))));
+        let gpu = Gpu::new::<P>(device, format, options.pipeline_cache.as_deref())?;
+        let mut renderer = Self::with_gpu(gpu, options);
+        let handle = renderer.insert(Target::Window(WindowTarget::new(surface, size, native_format)));
         Ok((renderer, handle))
     }
 
-    fn with_gpu(gpu: Gpu, accepts: fn(&PhysicalDeviceProperties) -> bool, pipeline_cache: Option<PathBuf>) -> Self {
+    fn with_gpu(gpu: Gpu, options: RendererOptions) -> Self {
         Self {
             surfaces: SlotMap::with_key(),
             gpu,
             program: PhantomData,
-            accepts,
-            pipeline_cache,
+            options,
             started: Instant::now(),
             last_frame: 0.0,
             order: SmallVec::new(),
@@ -151,8 +180,8 @@ impl<P: Program> Renderer<P> {
             Target::Window(window) => Some(window.surface.raw),
             Target::Image(_) => None,
         });
-        let device = Device::new(Rc::clone(&self.gpu.device.vulkan), surface, P::max_images(), self.accepts)?;
-        let mut gpu = Gpu::new::<P>(device, self.gpu.format, self.pipeline_cache.as_deref())?;
+        let device = Device::new(Rc::clone(&self.gpu.device.vulkan), surface, P::max_images(), self.options.adapter())?;
+        let mut gpu = Gpu::new::<P>(device, self.gpu.format, self.options.pipeline_cache.as_deref())?;
         self.gpu.resident.borrow_mut().invalidate();
         gpu.resident = Rc::clone(&self.gpu.resident);
         let mut formats = SmallVec::<[_; 4]>::new();
@@ -176,8 +205,9 @@ impl<P: Program> Renderer<P> {
 
     /// Creates a renderer without a window for offscreen rendering and GPU tests.
     pub fn headless(format: TextureFormat) -> Result<Self, SetupError> {
-        let device = Device::new(Vulkan::new(None)?, None, P::max_images(), |_| true)?;
-        Ok(Self::with_gpu(Gpu::new::<P>(device, format, None)?, |_| true, None))
+        let options = RendererOptions::default();
+        let device = Device::new(Vulkan::new(None)?, None, P::max_images(), options.adapter())?;
+        Ok(Self::with_gpu(Gpu::new::<P>(device, format, None)?, options))
     }
 
     /// Describes the selected Vulkan device.
@@ -213,27 +243,80 @@ impl<P: Program> Renderer<P> {
     /// Adds another recording target sharing the same offscreen image.
     pub fn alias_image(&mut self, source: SurfaceHandle) -> Option<SurfaceHandle> {
         let Target::Image(image) = &self.surfaces.get(source)?.target else { return None };
-        Some(self.surfaces.insert(SurfaceTarget::new(Target::Image(image.clone()))))
+        Some(self.insert(Target::Image(image.clone())))
     }
 
     /// Adds a persistent offscreen target with an explicit filterable color format.
     pub fn add_image_format(&mut self, size: [u32; 2], format: TextureFormat) -> (SurfaceHandle, Image) {
         let image = Image { size, pixels: [].into(), format };
         self.gpu.images.register(&image, format);
-        let handle = self.surfaces.insert(SurfaceTarget::new(Target::Image(image.clone())));
+        let handle = self.insert(Target::Image(image.clone()));
         (handle, image)
     }
 
+    /// Creates the renderer on the first configured window, attaches a new window to an existing
+    /// renderer, or resizes an existing attachment. `window` is only evaluated if an attachment is needed.
+    ///
+    /// Keep each handle with its owning renderer; clear a handle when removing its window.
+    pub fn configure_window<W: Window>(
+        renderer: &mut Option<Self>,
+        handle: &mut Option<SurfaceHandle>,
+        size: [u32; 2],
+        window: impl FnOnce() -> W,
+    ) -> Result<SurfaceHandle, SetupError> {
+        let attached = if let Some(renderer) = renderer {
+            if let Some(attached) = *handle
+                && let Some(target) = renderer.window_target(attached)
+            {
+                target.resize(size);
+                return Ok(attached);
+            }
+            renderer.add_surface(window(), size)?
+        } else {
+            let (opened, attached) = Self::new(window(), size)?;
+            *renderer = Some(opened);
+            attached
+        };
+        *handle = Some(attached);
+        Ok(attached)
+    }
+
+    /// Releases a lost presentation surface before re-attaching its native window.
+    ///
+    /// If reattachment fails, the old surface has already been released and the handle is stale.
+    pub fn replace_window(
+        &mut self,
+        handle: &mut SurfaceHandle,
+        window: impl Window,
+        size: [u32; 2],
+    ) -> Result<(), SetupError> {
+        if self.window_target(*handle).is_none() {
+            return Err(SetupError::UnsupportedSurface);
+        }
+        self.remove_surface(*handle);
+        *handle = self.add_surface(window, size)?;
+        Ok(())
+    }
+
     pub fn resize(&mut self, surface: SurfaceHandle, size: [u32; 2]) {
-        if let Some(SurfaceTarget { target: Target::Window(window), .. }) = self.surfaces.get_mut(surface) {
+        if let Some(window) = self.window_target(surface) {
             window.resize(size);
         }
+    }
+
+    fn window_target(&mut self, surface: SurfaceHandle) -> Option<&mut WindowTarget> {
+        let Target::Window(window) = &mut self.surfaces.get_mut(surface)?.target else { return None };
+        Some(window)
+    }
+
+    fn insert(&mut self, target: Target) -> SurfaceHandle {
+        self.surfaces.insert(SurfaceTarget::new(target))
     }
 
     pub fn add_surface(&mut self, window: impl Window, size: [u32; 2]) -> Result<SurfaceHandle, SetupError> {
         let surface = self.gpu.device.vulkan.create_surface(window)?;
         let (_, native_format) = surface_format(&self.gpu.device, &surface, Some(self.gpu.format))?;
-        Ok(self.surfaces.insert(SurfaceTarget::new(Target::Window(WindowTarget::new(surface, size, native_format)))))
+        Ok(self.insert(Target::Window(WindowTarget::new(surface, size, native_format))))
     }
 
     pub fn remove_surface(&mut self, surface: SurfaceHandle) {

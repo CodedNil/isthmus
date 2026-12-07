@@ -3,7 +3,7 @@ use super::{
     landscape::{river, water_mask},
     noise, over, pigment, recede, scene_point, screen_point, undergrowth, wash,
 };
-use isthmus::{prelude::*, spirv_std::arch::kill};
+use isthmus::spirv_std::arch::kill;
 use isthmus_2d::prelude::*;
 
 pub(super) fn rocks(frame: &mut Frame<'_>, root: Vec2, depth: f32, seed: f32) {

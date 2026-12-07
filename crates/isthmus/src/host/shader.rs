@@ -156,8 +156,20 @@ pub struct Shaped<'draw, P: Program, S> {
 }
 
 impl<P: Program, S: Primitive> Shaped<'_, P, S> {
+    /// Fills with one straight RGBA colour evaluated on the host, without a per-fragment closure.
+    /// The colour is uploaded automatically; do not list it in `with` unless the shape also uses it.
+    /// Depth-tested draws must use `paint` and return their depth.
+    pub fn fill(mut self, color: Vec4) {
+        self.shader.record.push(color);
+        self.record();
+    }
+
     /// The colour of each pixel the shape covers. The GPU runs this once per pixel; the CPU only checks it.
     pub fn paint<O: PaintOutput>(self, _: impl FnOnce(ShaderFrame<P>, Fragment<S::Sample>) -> O) {
+        self.record();
+    }
+
+    fn record(self) {
         let Shader { surface, name, blend, format, depth, near, mut record, .. } = self.shader;
         let Some(region) = self.region else {
             record.gpu.scratch = record.payload;

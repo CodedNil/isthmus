@@ -1,5 +1,6 @@
 //! Floors and walls cut directly in the plan plane.
 use crate::{
+    floor_plan,
     home::{Kind, Material, Object, Room, Walls},
     render::{EXTERIOR_WALL_THICKNESS, WALL_HEIGHT, WALL_THICKNESS},
 };
@@ -7,10 +8,9 @@ use isthmus::glam::{Vec2, Vec3, Vec4, vec2};
 use isthmus_2d::Rect;
 
 pub fn origin(rooms: &[Room]) -> Vec2 {
-    let vertices = rooms.iter().flat_map(|r| r.outline.iter().map(|p| r.position + *p));
-    let (min, max) =
-        vertices.fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(min, max), p| (min.min(p), max.max(p)));
-    if min.x <= max.x { (min + max) * 0.5 } else { Vec2::ZERO }
+    Vec2::from_array(floor_plan::origin(
+        rooms.iter().flat_map(|r| r.outline.iter().map(|p| (r.position + *p).to_array())),
+    ))
 }
 
 pub fn world(point: Vec2, origin: Vec2) -> Vec2 {
@@ -262,7 +262,7 @@ fn contains(room: &Room, point: Vec2) -> bool {
 }
 
 pub fn contains_outline(outline: &[Vec2], point: Vec2) -> bool {
-    crossings(outline, point.y).filter(|&x| x > point.x).count() % 2 != 0
+    floor_plan::contains(outline.iter().map(|point| point.to_array()), point.to_array())
 }
 
 /// Which side of its room an axis-aligned edge walls, numbered as in `Walls`.
@@ -289,7 +289,7 @@ mod tests {
         home,
         render::{
             WINDOW_HEAD,
-            style::{FURNITURE, HEIGHT_SCALE, Mark},
+            surface::{FURNITURE, HEIGHT_SCALE, Mark},
         },
     };
     use isthmus_2d::{Quad, Rect, Sdf as _, Shape};

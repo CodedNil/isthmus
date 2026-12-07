@@ -6,7 +6,7 @@ use super::{
 use crate::{cargo::directive, diagnostics::origin};
 use isthmus_syntax::{
     program::Declaration,
-    shader::{Chain, Shader, SliceIndices},
+    shader::{Chain, Paint, Shader, SliceIndices},
 };
 use proc_macro2::TokenStream;
 use quote::{ToTokens as _, quote};
@@ -89,8 +89,12 @@ impl Graph {
             for Draw { chain, position: (line, column), locals } in shaders.draws {
                 let captures = chain.with.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                 let paint = chain.paint.span().start();
+                let painter = match &chain.paint {
+                    Paint::Fragment(_) => "paint closure",
+                    Paint::Fill(_) => "fill colour",
+                };
                 let shape_span = chain.shape.span();
-                let shader = match shader_for(chain, &locals, &entries) {
+                let shader = match shader_for(chain, &locals, &entries, &self.isthmus) {
                     Ok(shader) => shader,
                     Err(message) => {
                         errors.push(format!("error: {message}\n  --> {file}:{line}:{column}"));
@@ -101,9 +105,9 @@ impl Graph {
                 refs.visit_expr_closure(&shader.declaration(&program));
                 self.follow(scope, refs);
                 let mut label = if captures.is_empty() {
-                    format!("shader {:?} paint closure", shader.name)
+                    format!("shader {:?} {painter}", shader.name)
                 } else {
-                    format!("shader {:?} paint closure, captures: {captures}", shader.name)
+                    format!("shader {:?} {painter}, captures: {captures}", shader.name)
                 };
                 if !shape_span.byte_range().is_empty() {
                     use std::fmt::Write as _;
@@ -384,10 +388,12 @@ fn rewrite_slices(signature: &mut syn::Signature, block: &mut syn::Block) {
 }
 
 /// Extracts a uniquely named shader with explicitly typed captures.
-fn shader_for(chain: Chain, locals: &[Local], entries: &[Shader]) -> Result<Shader, String> {
+fn shader_for(chain: Chain, locals: &[Local], entries: &[Shader], isthmus: &TokenStream) -> Result<Shader, String> {
     let mut used = References::default();
     used.visit_expr_closure(&chain.shape);
-    used.visit_expr_closure(&chain.paint);
+    if let Paint::Fragment(paint) = &chain.paint {
+        used.visit_expr_closure(paint);
+    }
     let is_local = |name: &str| locals.iter().any(|(local, _)| local == name);
     let used: Vec<String> = used
         .paths
@@ -414,7 +420,7 @@ fn shader_for(chain: Chain, locals: &[Local], entries: &[Shader]) -> Result<Shad
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let shader = Shader::new(chain, types).map_err(|error| error.to_string())?;
+    let shader = Shader::new(chain, types, isthmus).map_err(|error| error.to_string())?;
     if entries.iter().any(|other| other.fragment_entry() == shader.fragment_entry()) {
         return Err(format!("shader name {:?} is already used; names must be unique within a crate", shader.name));
     }

@@ -3,7 +3,7 @@ pub use arena::Arena;
 pub use error::{RenderError, SetupError};
 pub use frame::Frame;
 pub use images::TextureFormat;
-pub use renderer::{Render, Renderer};
+pub use renderer::{Render, Renderer, RendererOptions};
 pub use resident::Resident;
 pub use setup::Window;
 pub use shader::{PaintOutput, Record, Shader, Shaped, Upload};
