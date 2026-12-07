@@ -1,11 +1,13 @@
 //! Animated plumes from the heater and purifiers.
-use super::{
-    Frame, Perspective, Scene,
-    style::{FURNITURE, HEIGHT_SCALE, Mark},
+use super::Frame;
+use crate::{
+    home::Kind,
+    render::{
+        Perspective, Scene,
+        surface::{FURNITURE, HEIGHT_SCALE, Mark},
+    },
 };
-use crate::home::Kind;
-use isthmus::prelude::*;
-use isthmus_2d::Rect;
+use isthmus_2d::prelude::*;
 
 struct Jet {
     mouth: Vec2,
@@ -44,7 +46,7 @@ fn jets(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> imp
     })
 }
 
-pub(super) fn draw(
+pub(in crate::render) fn draw(
     frame: &mut Frame<'_>,
     scene: &Scene,
     camera: Perspective,
@@ -88,9 +90,8 @@ pub(super) fn draw(
 }
 
 pub fn visible_levels(scene: &Scene, camera: Perspective, viewport: Vec2, levels: Vec3) -> Vec3 {
-    let mut visible = Vec3::ZERO;
-    for (index, jet) in jets(scene, camera, viewport, levels) {
+    jets(scene, camera, viewport, levels).fold(Vec3::ZERO, |mut visible, (index, jet)| {
         visible[index] = jet.strength;
-    }
-    visible
+        visible
+    })
 }

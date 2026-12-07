@@ -12,7 +12,7 @@ use core::{
     f32::consts::{FRAC_PI_2, PI, TAU},
     f64,
 };
-use isthmus::{prelude::*, spirv_std::arch::kill};
+use isthmus::spirv_std::arch::kill;
 use isthmus_2d::prelude::*;
 use serde::Deserialize;
 use smallvec::SmallVec;

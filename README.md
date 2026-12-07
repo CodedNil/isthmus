@@ -52,11 +52,9 @@ When Rust-GPU reports an error in generated code, Isthmus adds the original clos
 
 ## Text uses the same drawing tools
 
-Install fonts once with `install_fonts`. A `Line` is shaped text, cached and independent of any renderer, and `at` places it. Send the result like any other value:
-
 ```rust
 let line = Line::new("Hello, GPU", 28.0, 700.0);
-let title: Text = line.at(Vec2::ZERO).centered(frame.screen_size * 0.5);
+let title: Text = line.centered(frame.screen_size * 0.5);
 
 frame.shader("title").with(title).shape(|_| title.outlined(2.0)).paint(|frame, fragment| {
     let t = (fragment.pixel.x * 0.02 - frame.time).sin() * 0.5 + 0.5;

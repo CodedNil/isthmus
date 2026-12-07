@@ -12,7 +12,6 @@ use crate::{
 };
 use arrayvec::ArrayString;
 use core::f32::consts::{FRAC_1_SQRT_2, TAU};
-use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
 use std::{
     fmt::Write,

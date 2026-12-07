@@ -1,15 +1,24 @@
 //! Recessed bowls and the details on kitchen appliance cases.
-use super::style::{Mark, band, coverage, grain};
+use super::{Mark, band, coverage, grain, inset};
 use crate::home::Kind;
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Sdf as _, Shape};
+use isthmus_2d::prelude::*;
 
 fn rounded(p: Vec2, size: Vec2, radius: f32) -> f32 {
     Shape::rounded_rect(Quad::new(Vec2::ZERO, size, Vec2::X), radius).distance_at(p)
 }
 
-fn mask(p: Vec2, size: Vec2, radius: f32, pixel: f32) -> f32 {
-    coverage(rounded(p, size, radius), pixel)
+/// Paint ordered, antialiased color layers defined by their local masks and tints.
+#[expect(clippy::needless_range_loop, reason = "shaders index arrays directly rather than through iterators")]
+pub(super) fn coat<const N: usize>(mut base: Vec3, layers: [(f32, Vec3); N]) -> Vec3 {
+    for index in 0..N {
+        let (mask, tint) = layers[index];
+        base = base.lerp(tint, mask);
+    }
+    base
+}
+
+pub(super) const fn is_appliance(kind: Kind) -> bool {
+    matches!(kind, Kind::AirFryer | Kind::Kettle | Kind::Microwave | Kind::Toaster)
 }
 
 pub fn purifier_vents(color: Vec3, along: f32, band_height: f32, pixel: f32) -> Vec3 {
@@ -59,7 +68,7 @@ pub fn ceramic(mark: Mark, p: Vec2, distance: f32, lean: Vec2, pixel: f32) -> (V
     let porcelain = mark.color * (0.99 + rim_light * 0.11);
     let interior = porcelain * (0.80 - 0.24 * wall + slope_normal.dot(vec2(-0.14, 0.19)));
     let color = if mark.kind == Kind::Toilet {
-        let depth = mask(floor - Vec2::Y * 0.018, size * vec2(0.59, 0.64), size.x * 0.28, pixel);
+        let depth = inset(floor, Vec2::Y * 0.018, size * vec2(0.59, 0.64), size.x * 0.28, pixel);
         let water = vec3(0.29, 0.42, 0.43) * (0.86 + 0.18 * (floor.y / size.y));
         porcelain.lerp(interior.lerp(water, depth), opening)
     } else {
@@ -90,7 +99,7 @@ pub fn stainless(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4
 
     let steel = vec3(0.38, 0.41, 0.42);
     let brushing = grain(p * vec2(1.0, 5.0), 33.0, pixel * 5.0);
-    let drainer = mask(p - vec2(-0.237, 0.058), vec2(0.366, 0.27), 0.032, pixel);
+    let drainer = inset(p, vec2(-0.237, 0.058), vec2(0.366, 0.27), 0.032, pixel);
     let groove = ((p.y / 0.044 + 0.5).fract_gl() - 0.5) * 0.044;
     let ridge = band(groove, 0.005, pixel);
     let glimmer = band(groove + 0.007, 0.0024, pixel);
@@ -116,50 +125,45 @@ pub fn stainless(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> (Vec3, Vec4
 }
 
 pub fn appliance_cap(mark: Mark, p: Vec2, distance: f32, pixel: f32) -> (Vec3, Vec4) {
-    let q = mark.quad;
+    let size = mark.quad.size;
     let edge = band(distance + 0.005, 0.002, pixel);
     let brushed = grain(p * vec2(1.0, 3.5), 42.0, pixel * 3.5);
-    let mut color = mark.color * (0.89 + 0.16 * edge + 0.14 * brushed - 0.11 * p.y / q.size.y);
-    match mark.kind {
+    let base = mark.color * (0.89 + 0.16 * edge + 0.14 * brushed - 0.11 * p.y / size.y);
+    let rect = |x, y, w, h, r| inset(p, vec2(x, y), vec2(w, h), r, pixel);
+    let color = match mark.kind {
         Kind::AirFryer => {
-            let panel = mask(p - vec2(0.0, 0.080), vec2(0.34, 0.068), 0.023, pixel);
-            let display = mask(p - vec2(0.0, 0.086), vec2(0.107, 0.026), 0.006, pixel);
-            let copper = band(distance + 0.004, 0.0018, pixel);
-            let pull = mask(p - vec2(-0.060, 0.121), vec2(0.025, 0.022), 0.005, pixel);
-            color = color
-                .lerp(vec3(0.025, 0.030, 0.034), panel)
-                .lerp(vec3(0.115, 0.144, 0.153), display)
-                .lerp(vec3(0.54, 0.33, 0.17), copper * 0.72 + pull * (1.0 - copper * 0.72));
+            let copper = band(distance + 0.004, 0.0018, pixel) * 0.72;
+            coat(base, [
+                (rect(0.0, 0.080, 0.34, 0.068, 0.023), vec3(0.025, 0.030, 0.034)),
+                (rect(0.0, 0.086, 0.107, 0.026, 0.006), vec3(0.115, 0.144, 0.153)),
+                (copper + rect(-0.060, 0.121, 0.025, 0.022, 0.005) * (1.0 - copper), vec3(0.54, 0.33, 0.17)),
+            ])
         }
         Kind::Kettle => {
             let r = (p + vec2(0.0, 0.005)).length();
             let body = 0.92 + 0.15 * (1.0 - p.length() / 0.16).clamp(0.0, 1.0);
-            let lid = coverage(r - 0.071, pixel);
-            let inset = coverage(r - 0.065, pixel);
-            let knob = coverage(r - 0.017, pixel);
             let spout = Shape::segment(vec2(0.0, 0.082), vec2(0.0, 0.108), 0.012).distance_at(p);
-            color = (color * body)
-                .lerp(vec3(0.28, 0.26, 0.23), lid)
-                .lerp(mark.color * 1.08, inset)
-                .lerp(vec3(0.29, 0.31, 0.30), coverage(spout, pixel))
-                .lerp(vec3(0.17, 0.16, 0.14), knob);
+            coat(base * body, [
+                (coverage(r - 0.071, pixel), vec3(0.28, 0.26, 0.23)),
+                (coverage(r - 0.065, pixel), mark.color * 1.08),
+                (coverage(spout, pixel), vec3(0.29, 0.31, 0.30)),
+                (coverage(r - 0.017, pixel), vec3(0.17, 0.16, 0.14)),
+            ])
         }
         Kind::Toaster => {
-            let trim = mask(p, vec2(0.244, 0.134), 0.024, pixel);
-            let slot_point = vec2(p.x, p.y.abs() - 0.032);
-            let slots = mask(slot_point, vec2(0.195, 0.030), 0.014, pixel);
-            let inner = mask(slot_point - vec2(0.0, 0.002), vec2(0.181, 0.020), 0.009, pixel);
-            color = color
-                .lerp(vec3(0.24, 0.27, 0.28), trim)
-                .lerp(vec3(0.095, 0.10, 0.105), slots)
-                .lerp(vec3(0.022, 0.024, 0.028), inner);
+            let slot = vec2(p.x, p.y.abs() - 0.032);
+            coat(base, [
+                (rect(0.0, 0.0, 0.244, 0.134, 0.024), vec3(0.24, 0.27, 0.28)),
+                (inset(slot, Vec2::ZERO, vec2(0.195, 0.030), 0.014, pixel), vec3(0.095, 0.10, 0.105)),
+                (inset(slot, vec2(0.0, 0.002), vec2(0.181, 0.020), 0.009, pixel), vec3(0.022, 0.024, 0.028)),
+            ])
         }
         _ => {
-            let metal = mask(p + vec2(0.0, 0.013), q.size - vec2(0.022, 0.054), 0.010, pixel);
-            let front = coverage((q.size.y * 0.44 - p.y) - 0.013, pixel);
-            color = vec3(0.27, 0.30, 0.32).lerp(color, metal).lerp(vec3(0.07, 0.084, 0.09), front * 0.76);
+            let metal = inset(p, vec2(0.0, -0.013), size - vec2(0.022, 0.054), 0.010, pixel);
+            let front = coverage((size.y * 0.44 - p.y) - 0.013, pixel);
+            vec3(0.27, 0.30, 0.32).lerp(base, metal).lerp(vec3(0.07, 0.084, 0.09), front * 0.76)
         }
-    }
+    };
     (color, vec4(0.0, 0.0, 1.0, 0.49))
 }
 
@@ -168,38 +172,33 @@ pub fn appliance_side(mark: Mark, foot: Vec2, normal: Vec2, height: f32, pixel: 
     let span = mark.top - mark.base;
     let p = vec2(q.local(foot).x, height * span);
     let front = coverage((0.72 - normal.dot(q.axis.perp())) * 0.06, pixel);
+    let rect = |x, y, w, h, r| inset(p, vec2(x, span * y), vec2(w, span * h), r, pixel) * front;
+    let base = coverage((height - 0.17) * span, pixel);
     match mark.kind {
-        Kind::AirFryer => {
-            let drawer = mask(p - vec2(0.0, span * 0.38), vec2(0.331, span * 0.63), 0.009, pixel);
-            let pull = mask(p - vec2(-0.060, span * 0.36), vec2(0.019, span * 0.54), 0.004, pixel);
-            let copper = band(p.y - span * 0.94, 0.0015, pixel);
-            mark.color
-                .lerp(vec3(0.034, 0.040, 0.044), front)
-                .lerp(vec3(0.115, 0.12, 0.125), drawer * front)
-                .lerp(vec3(0.61, 0.36, 0.17), copper.max(pull * front))
-        }
+        Kind::AirFryer => coat(mark.color, [
+            (front, vec3(0.034, 0.040, 0.044)),
+            (rect(0.0, 0.38, 0.331, 0.63, 0.009), vec3(0.115, 0.12, 0.125)),
+            (
+                band(p.y - span * 0.94, 0.0015, pixel).max(rect(-0.060, 0.36, 0.019, 0.54, 0.004)),
+                vec3(0.61, 0.36, 0.17),
+            ),
+        ]),
         Kind::Microwave => {
-            let glass = mask(p - vec2(-0.046, span * 0.50), vec2(0.30, span * 0.78), 0.008, pixel);
-            let handle = mask(p - vec2(0.086, span * 0.52), vec2(0.014, span * 0.63), 0.005, pixel);
-            let pad = mask(p - vec2(0.162, span * 0.50), vec2(0.082, span * 0.76), 0.006, pixel);
-            let keys = mask(p - vec2(0.162, span * 0.38), vec2(0.052, span * 0.26), 0.002, pixel);
-            let display = mask(p - vec2(0.162, span * 0.72), vec2(0.046, span * 0.11), 0.0015, pixel);
             let reflection = (0.85 + p.y / span * 0.62 - p.x * 0.72).clamp(0.0, 1.5);
-            mark.color
-                .lerp(vec3(0.088, 0.11, 0.13) * reflection, glass * front)
-                .lerp(vec3(0.60, 0.63, 0.63), handle * front)
-                .lerp(vec3(0.055, 0.065, 0.069), pad * front)
-                .lerp(vec3(0.18, 0.20, 0.20), keys * front)
-                .lerp(vec3(0.19, 0.39, 0.33), display * front)
+            coat(mark.color, [
+                (rect(-0.046, 0.50, 0.30, 0.78, 0.008), vec3(0.088, 0.11, 0.13) * reflection),
+                (rect(0.086, 0.52, 0.014, 0.63, 0.005), vec3(0.60, 0.63, 0.63)),
+                (rect(0.162, 0.50, 0.082, 0.76, 0.006), vec3(0.055, 0.065, 0.069)),
+                (rect(0.162, 0.38, 0.052, 0.26, 0.002), vec3(0.18, 0.20, 0.20)),
+                (rect(0.162, 0.72, 0.046, 0.11, 0.0015), vec3(0.19, 0.39, 0.33)),
+            ])
         }
         Kind::Kettle => {
-            let base = coverage((height - 0.17) * span, pixel);
             let shoulder = 0.92 + 0.13 * normal.dot(vec2(-0.6, -0.8));
             mark.color.lerp(vec3(0.105, 0.11, 0.11), base) * shoulder
         }
         _ => {
-            let base = coverage((height - 0.17) * span, pixel);
-            let lever = mask(p - vec2(0.091, span * 0.67), vec2(0.029, span * 0.17), 0.003, pixel);
+            let lever = inset(p, vec2(0.091, span * 0.67), vec2(0.029, span * 0.17), 0.003, pixel);
             let dial = coverage((p - vec2(0.091, span * 0.35)).length() - 0.006, pixel);
             mark.color.lerp(vec3(0.10, 0.11, 0.12), base.max(lever.max(dial) * front))
         }

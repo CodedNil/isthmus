@@ -2,11 +2,12 @@
 use super::{layout, motion::Mover};
 use crate::{
     home::{Kind, Object, Room},
-    net::{BinDays, EnergyReadings, Heater, Particulates, Purifier, SensorReading, Snapshot, outdoor::Forecast},
+    net::{BinDays, EnergyReadings, Heater, Purifier, Snapshot, outdoor::Forecast},
     render::{
-        Perspective, Sun, SunSettings, history,
+        Perspective, Sun, SunSettings,
         light::photometry,
-        style::{FURNITURE, Mark},
+        overlay::history::Series,
+        surface::{FURNITURE, Mark},
     },
 };
 use isthmus::glam::{FloatExt as _, Vec2, Vec3};
@@ -37,10 +38,10 @@ pub struct Scene {
     pub(crate) purifiers: [Option<usize>; 2],
     purifier_levels: [Option<f32>; 2],
     purifier_auto: [bool; 2],
-    pub(crate) particulates: [Particulates; 2],
+    pub(in crate::render) particulates: [Series; 2],
+    pub(in crate::render) replace_filter: [bool; 2],
     pub(crate) air_monitor: Option<usize>,
-    pub(crate) bedroom_air: [SensorReading; 4],
-    pub(crate) bedroom_air_curves: [Vec<Vec2>; 4],
+    pub(in crate::render) bedroom_air: [Series; 4],
     pub(crate) bin_days: BinDays,
     pub(crate) power_meter: Option<(Vec2, usize)>,
     pub energy: EnergyReadings,
@@ -91,12 +92,7 @@ impl Scene {
             .map(|room| {
                 let outline: Vec<_> =
                     room.outline.iter().map(|&point| layout::world(room.position + point, origin)).collect();
-                let bounds = outline
-                    .iter()
-                    .copied()
-                    .fold(Rect::new(Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |bounds, point| {
-                        Rect::new(bounds.min.min(point), bounds.max.max(point))
-                    });
+                let bounds = outline.iter().fold(Rect::EMPTY, |bounds, &point| bounds.union(Rect::new(point, point)));
                 RoomRegion { outline, bounds, glow: 0.0 }
             })
             .collect();
@@ -115,17 +111,19 @@ impl Scene {
                 let index = first + motion.furniture;
                 movers.push(Mover::new(index, &objects[index], motion));
             }
+            let mut swing = |index, door, direction: f32| {
+                movers.push(Mover::door(index, door, direction * layout::inward_turn(room, door, origin)));
+            };
             for (offset, &door) in objects[first..].iter().enumerate() {
                 if matches!(door.kind, Kind::Door | Kind::EntryDoor)
                     && !room.motions.iter().any(|m| m.furniture == offset)
                 {
-                    movers.push(Mover::door(first + offset, door, layout::inward_turn(room, door, origin)));
+                    swing(first + offset, door, 1.0);
                 }
             }
             for door in &room.doors {
                 let leaf = layout::place(room, door.leaf, origin);
-                let turn = layout::inward_turn(room, leaf, origin);
-                movers.push(Mover::door(objects.len(), leaf, if door.outward { -turn } else { turn }));
+                swing(objects.len(), leaf, if door.outward { -1.0 } else { 1.0 });
                 objects.push(leaf);
             }
             for light in &room.lights {
@@ -147,11 +145,10 @@ impl Scene {
                 let (p, r) = (item.pos.truncate(), item.size.truncate() * 0.5);
                 (a.min(p - r), b.max(p + r))
             });
-        let entrance = objects.iter().find(|item| item.kind == Kind::EntryDoor).map(|item| item.pos.truncate());
-        let heater = objects.iter().position(|item| item.kind == Kind::DeskHeater);
-        let air_monitor = objects.iter().position(|item| item.kind == Kind::AirMonitor);
-        let purifiers =
-            [Kind::PurifierTable, Kind::StandingPurifier].map(|kind| objects.iter().position(|item| item.kind == kind));
+        let locate = |kind| objects.iter().position(|item| item.kind == kind);
+        let entrance = locate(Kind::EntryDoor).map(|index| objects[index].pos.truncate());
+        let [heater, air_monitor] = [Kind::DeskHeater, Kind::AirMonitor].map(locate);
+        let purifiers = [Kind::PurifierTable, Kind::StandingPurifier].map(locate);
         let power_meter = rooms.iter().find(|room| room.power_meter).and_then(|room| {
             let anchor = layout::world(room.position, origin);
             room_regions.iter().position(|room| room.contains(anchor)).map(|index| (anchor, index))
@@ -167,9 +164,9 @@ impl Scene {
             purifier_levels: [None; 2],
             purifier_auto: [false; 2],
             particulates: Default::default(),
+            replace_filter: [false; 2],
             air_monitor,
             bedroom_air: Default::default(),
-            bedroom_air_curves: Default::default(),
             bin_days: BinDays::default(),
             floors,
             walls,
@@ -300,21 +297,12 @@ impl Scene {
         self.heater_state = snapshot.connected.then_some(snapshot.heater);
         self.purifier_levels = if snapshot.connected { snapshot.purifiers } else { [None; 2] };
         self.purifier_auto = if snapshot.connected { snapshot.purifier_auto } else { [false; 2] };
-        for (reading, next) in self.particulates.iter_mut().zip(&snapshot.particulates) {
-            reading.current = next.current;
-            reading.replace_filter = next.replace_filter;
-            if reading.history != next.history {
-                reading.history.clone_from(&next.history);
-            }
+        for (index, next) in snapshot.particulates.iter().enumerate() {
+            self.particulates[index].sync(next.current, next.history.as_deref());
+            self.replace_filter[index] = next.replace_filter;
         }
-        for ((reading, curve), next) in
-            self.bedroom_air.iter_mut().zip(&mut self.bedroom_air_curves).zip(&snapshot.bedroom_air)
-        {
-            reading.current = next.current;
-            if reading.history != next.history {
-                reading.history.clone_from(&next.history);
-                *curve = history::curve(next.history.as_deref().unwrap_or_default());
-            }
+        for (reading, next) in self.bedroom_air.iter_mut().zip(&snapshot.bedroom_air) {
+            reading.sync(next.current, next.history.as_deref());
         }
         self.bin_days = snapshot.bin_days;
         self.energy = snapshot.energy;

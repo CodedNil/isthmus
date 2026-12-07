@@ -2,7 +2,7 @@
 use crate::{
     home::{Motion, Object, Trigger},
     presence::Presence,
-    render::style::{FURNITURE, Mark},
+    render::surface::{FURNITURE, Mark},
 };
 use core::f32::consts::{PI, TAU};
 use isthmus::glam::{Vec2, Vec3, vec2, vec3};

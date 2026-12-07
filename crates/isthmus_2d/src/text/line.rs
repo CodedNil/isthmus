@@ -133,6 +133,16 @@ impl Line {
         Text::of(self, self.text).translated(position)
     }
 
+    /// Places the center of the line advance and its vertical center at `position`.
+    pub fn centered(&self, position: Vec2) -> Text<'_> {
+        self.at(Vec2::ZERO).centered(position)
+    }
+
+    /// Places the right edge of the line advance and its vertical center at `position`.
+    pub fn right(&self, position: Vec2) -> Text<'_> {
+        self.at(Vec2::ZERO).right(position)
+    }
+
     /// Writes the glyphs to `arena` and returns the placement to read back with [`Text::on`], as the GPU would.
     pub fn placed(&self, arena: &mut Arena, position: Vec2) -> TextRecord {
         let first = self.place(arena);
@@ -292,5 +302,25 @@ impl Shaper {
             glyphs: glyphs.into(),
             field: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn aligned_line_uses_advance_for_the_horizontal_anchor() {
+        let line = Line {
+            text: TextRecord { min: vec2(1.0, -2.0), max: vec2(7.0, 3.0), width: 8.0, ..TextRecord::default() },
+            ..Line::default()
+        };
+        let anchor = vec2(20.0, 10.0);
+        let center = line.centered(anchor);
+        let right = line.right(anchor);
+        assert_eq!(center.origin, vec2(16.0, 10.0));
+        assert_eq!(center.min, vec2(17.0, 8.0));
+        assert_eq!(right.origin, vec2(12.0, 10.0));
+        assert_eq!(right.max, vec2(19.0, 13.0));
     }
 }

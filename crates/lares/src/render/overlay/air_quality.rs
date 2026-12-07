@@ -1,8 +1,14 @@
 //! Hover history for the STARKVIND particle sensors.
-use super::{Frame, Globals, Perspective, PowerGraph, Scene, draw_text, fit_line, history};
-use crate::net::Purifier;
-use isthmus::prelude::*;
-use isthmus_2d::Rect;
+use super::{
+    Frame, draw_text, fit_line,
+    history::{self, Panel},
+    smooth,
+};
+use crate::{
+    net::Purifier,
+    render::{Globals, Perspective, Scene},
+};
+use isthmus_2d::prelude::*;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderData)]
 pub struct Hover {
@@ -16,16 +22,16 @@ fn anchor(scene: &Scene, fan: Purifier, camera: Perspective, size: Vec2) -> Opti
     Some((center + size * 0.5, radius.max(13.0)))
 }
 
-fn layout(center: Vec2, radius: f32, size: Vec2, opacity: f32) -> Option<PowerGraph> {
+fn layout(center: Vec2, radius: f32, size: Vec2, opacity: f32) -> Option<Panel> {
     let width = (size.x - 18.0).min(328.0);
     let side = if center.x <= size.x * 0.5 { 1.0 } else { -1.0 };
     let center = center + Vec2::X * side * (radius + width * 0.5 + 7.0);
-    PowerGraph::new(Rect::from_center_size(center, Vec2::ZERO), size, opacity)
+    Panel::new(Rect::from_center_size(center, Vec2::ZERO), size, opacity)
 }
 
 impl Hover {
     fn opacity(self) -> f32 {
-        self.amount * self.amount * (3.0 - 2.0 * self.amount)
+        smooth(self.amount)
     }
 
     pub(crate) fn advance(&mut self, scene: &Scene, camera: Perspective, size: Vec2, pointer: Option<Vec2>, dt: f32) {
@@ -61,7 +67,7 @@ fn reading_text(value: f32) -> String {
     format!("{value:.0} µg/m³")
 }
 
-pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size: Vec2) {
+pub(in crate::render) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size: Vec2) {
     let hover = globals.air_quality;
     let opacity: f32 = hover.opacity();
     if opacity <= 0.0 {
@@ -70,7 +76,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
     let fan = Purifier::ALL[hover.slot as usize];
     let Some((center, radius)) = anchor(scene, fan, globals.camera, size) else { return };
     let Some(graph) = layout(center, radius, size, opacity) else { return };
-    graph.draw_panel(frame, opacity);
+    history::panel(frame, graph.panel, opacity);
 
     let reading = &scene.particulates[fan as usize];
     let extent = graph.panel.size();
@@ -92,19 +98,18 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
     let title = fit_line(title, title_size, 690.0, half_width);
     let current = fit_line(&current, title_size, 750.0, half_width);
     draw_text(frame, title.at(vec2(left, title_y)), ink);
-    draw_text(frame, current.at(Vec2::ZERO).right(vec2(right, title_y)), accent);
+    draw_text(frame, current.right(vec2(right, title_y)), accent);
 
     let common_max = scene
         .particulates
         .iter()
         .flat_map(|reading| {
-            reading.current.into_iter().chain(reading.history.iter().flatten().filter_map(|sample| sample.value))
+            reading.current.into_iter().chain(reading.samples().iter().filter_map(|sample| sample.value))
         })
         .fold(15.0f32, f32::max);
     let ceiling: f32 = (common_max / 5.0).ceil() * 5.0;
-    let history = reading.history.as_deref().unwrap_or_default();
-    let curve = history::curve(history);
-    history::draw(frame, &curve, graph.plot, vec2(0.0, ceiling), vec3(0.48, 0.87, 0.94), opacity, hover.probe);
+    let history = reading.samples();
+    history::draw(frame, &reading.curve, graph.plot, vec2(0.0, ceiling), vec3(0.48, 0.87, 0.94), opacity, hover.probe);
 
     let inspected = (hover.probe >= 0.0).then(|| {
         let value = history::reading_at(history, hover.probe).map_or_else(|| "No reading".into(), reading_text);
@@ -121,22 +126,21 @@ pub(super) fn draw(frame: &mut Frame<'_>, scene: &Scene, globals: Globals, size:
     let scale = format!("0–{ceiling:.0}");
     let scale = fit_line(&scale, label_size, 570.0, graph.plot.size().x * 0.22);
     draw_text(frame, caption.at(vec2(left, caption_y)), ink);
-    draw_text(frame, scale.at(Vec2::ZERO).right(vec2(right, caption_y)), ink);
+    draw_text(frame, scale.right(vec2(right, caption_y)), ink);
 
-    let speed = scene.purifier_speed(fan);
-    let fan_status = match (scene.purifier_in_auto(fan), speed) {
-        (true, Some(level)) => format!("Auto · {:.0}%", level * 100.0),
-        (true, None) => "Auto · speed unavailable".into(),
-        (false, Some(level)) if level > 0.0 => format!("Fan · {:.0}%", level * 100.0),
-        (false, Some(_)) => "Fan off".into(),
-        (false, None) => "Fan unavailable".into(),
+    let auto = scene.purifier_in_auto(fan);
+    let fan_status = match scene.purifier_speed(fan) {
+        Some(level) if auto || level > 0.0 => format!("{} · {:.0}%", if auto { "Auto" } else { "Fan" }, level * 100.0),
+        Some(_) => "Fan off".into(),
+        None if auto => "Auto · speed unavailable".into(),
+        None => "Fan unavailable".into(),
     };
     let footer = top + extent.y * 0.935;
     let status = fit_line(&fan_status, label_size, 570.0, half_width);
     draw_text(frame, status.at(vec2(left, footer)), ink);
-    if reading.replace_filter {
+    if scene.replace_filter[fan as usize] {
         let filter = fit_line("Replace filter", label_size, 630.0, half_width);
-        draw_text(frame, filter.at(Vec2::ZERO).right(vec2(right, footer)), vec4(1.0, 0.76, 0.47, opacity));
+        draw_text(frame, filter.right(vec2(right, footer)), vec4(1.0, 0.76, 0.47, opacity));
     }
 }
 

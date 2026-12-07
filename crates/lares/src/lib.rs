@@ -24,3 +24,6 @@ pub mod presence;
 
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod net;
+
+#[cfg(any(feature = "client", feature = "server"))]
+mod floor_plan;

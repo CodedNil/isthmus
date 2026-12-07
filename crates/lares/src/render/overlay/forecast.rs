@@ -1,12 +1,14 @@
 //! Two map-anchored forecast rows above the entry.
-use super::{
-    Frame, Globals, Scene, draw_text, fit_line,
-    style::WALL_TOP,
-    weather::{self, WeatherCondition},
+use super::{Frame, draw_text, fit_line};
+use crate::{
+    net::outdoor::{ForecastSlot, WEEK_SLOTS},
+    render::{
+        Globals, Scene,
+        surface::WALL_TOP,
+        weather::{self, WeatherCondition},
+    },
 };
-use crate::net::outdoor::{ForecastSlot, WEEK_SLOTS};
-use isthmus::prelude::*;
-use isthmus_2d::{Rect, Shape};
+use isthmus_2d::prelude::*;
 use std::array;
 
 pub fn draw(frame: &mut Frame<'_>, globals: Globals, scene: &Scene, viewport: Vec2) {
@@ -57,8 +59,8 @@ fn draw_row(frame: &mut Frame<'_>, pill: Rect, slots: &[ForecastSlot]) {
         ] {
             let line = fit_line(label, font_size, weight, step * 0.86);
             let center = vec2(x, pill.min.y + size.y * y);
-            draw_text(frame, line.at(Vec2::ZERO).centered(center + Vec2::Y), vec4(0.0, 0.0, 0.0, 0.75));
-            draw_text(frame, line.at(Vec2::ZERO).centered(center), color);
+            draw_text(frame, line.centered(center + Vec2::Y), vec4(0.0, 0.0, 0.0, 0.75));
+            draw_text(frame, line.centered(center), color);
         }
     }
 }

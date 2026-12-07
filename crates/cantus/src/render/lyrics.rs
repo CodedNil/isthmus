@@ -6,7 +6,6 @@ use crate::{
     },
     render::{BarLayout, PANEL_START, TEXT_SHADOW, UiContext},
 };
-use isthmus::prelude::*;
 use isthmus_2d::{prelude::*, text::TextRecord};
 use std::{collections::BTreeMap, ops::Range};
 

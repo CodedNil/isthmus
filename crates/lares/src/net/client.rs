@@ -29,8 +29,7 @@ struct Endpoint {
 
 impl Endpoint {
     fn load() -> io::Result<Self> {
-        let address = server_address();
-        let mut endpoint = Self::parse(&address)?;
+        let mut endpoint = Self::parse(&server_address())?;
         endpoint.token = access_token().map_err(|error| {
             io::Error::new(error.kind(), format!("could not load the Lares access token ({error})"))
         })?;
@@ -65,10 +64,9 @@ impl Endpoint {
 
     async fn connect(&self) -> io::Result<Socket> {
         let token = self.token.as_deref();
-        if let Some(host) = &self.tls_host {
-            Socket::connect_tls(&self.authority, host, "/", token).await
-        } else {
-            Socket::connect_at(&self.authority, "/", token).await
+        match self.tls_host.as_deref() {
+            Some(host) => Socket::connect_tls(&self.authority, host, "/", token).await,
+            None => Socket::connect_at(&self.authority, "/", token).await,
         }
     }
 }
@@ -78,33 +76,26 @@ pub(crate) fn subscribe() -> Connection {
     let (tracks, track_updates) = watch::channel(Vec::new());
     let (commands, mut incoming) = mpsc::channel(16);
     tokio::spawn(async move {
-        let endpoint = match Endpoint::load() {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                warn!(%error, "could not configure the Lares server connection");
-                return;
+        let Ok(endpoint) =
+            Endpoint::load().inspect_err(|error| warn!(%error, "could not configure the Lares server connection"))
+        else {
+            return;
+        };
+        let reconnect = async {
+            let mut last_failure = None;
+            loop {
+                let failure =
+                    follow(&endpoint, &lights, &tracks, &mut incoming).await.err().map(|error| error.to_string());
+                if let Some(error) = failure.as_ref().filter(|_| failure != last_failure) {
+                    warn!(server = %endpoint.authority, %error, "Lares server connection failed");
+                }
+                last_failure = failure;
+                lights.send_replace(Snapshot::default());
+                tracks.send_replace(Vec::new());
+                sleep(Duration::from_secs(2)).await;
             }
         };
-        let mut last_failure = None;
-        while !lights.is_closed() {
-            let result = tokio::select! {
-                () = lights.closed() => return,
-                result = follow(&endpoint, &lights, &tracks, &mut incoming) => result,
-            };
-            let failure = result.err().map(|error| error.to_string());
-            if failure != last_failure
-                && let Some(error) = &failure
-            {
-                warn!(server = %endpoint.authority, %error, "Lares server connection failed");
-            }
-            last_failure = failure;
-            lights.send_replace(Snapshot::default());
-            tracks.send_replace(Vec::new());
-            tokio::select! {
-                () = lights.closed() => return,
-                () = sleep(Duration::from_secs(2)) => {}
-            }
-        }
+        tokio::select! { () = lights.closed() => {}, () = reconnect => {} }
     });
     Connection { lights: light_updates, tracks: track_updates, commands }
 }
@@ -115,18 +106,18 @@ async fn follow(
     tracks: &watch::Sender<Vec<Track>>,
     incoming: &mut mpsc::Receiver<Command>,
 ) -> io::Result<()> {
-    let Socket { mut reader, mut writer } = timeout(Duration::from_secs(5), endpoint.connect()).await??;
+    let mut socket = timeout(Duration::from_secs(5), endpoint.connect()).await??;
     while incoming.try_recv().is_ok() {}
     loop {
         let packet = tokio::select! {
-            message = reader.message() => message?,
+            message = socket.message() => message?,
             Some(command) = incoming.recv() => {
                 let known = match &command {
                     Command::LevelCommand(device) => lights.borrow().adjustable(&device.group),
                     Command::StopHeater => lights.borrow().heater.heating(),
                 };
                 if known {
-                    writer.json(&command).await?;
+                    socket.json(&command).await?;
                 }
                 continue;
             }
@@ -140,29 +131,24 @@ async fn follow(
                     tracks.send_replace(current);
                 }
             },
-            Message::Ping(data) => writer.frame(10, &data).await?,
+            Message::Ping => socket.flush().await?,
             Message::Pong => {}
-            Message::Close(data) => return writer.frame(8, &data).await,
+            Message::Close => return socket.flush().await,
         }
     }
 }
 
 pub async fn list_lights() -> io::Result<()> {
-    let Connection { lights: mut state, .. } = subscribe();
-    timeout(Duration::from_secs(20), async {
-        loop {
-            state.changed().await.map_err(io::Error::other)?;
-            let snapshot = state.borrow_and_update().clone();
-            if snapshot.connected {
-                let mut output = io::stdout().lock();
-                for (id, light) in &snapshot.lights {
-                    writeln!(output, "{id}\t{}", light.name.as_deref().unwrap_or_default())?;
-                }
-                return Ok(());
-            }
-        }
-    })
-    .await?
+    let mut state = subscribe().lights;
+    let snapshot = timeout(Duration::from_secs(20), state.wait_for(|snapshot| snapshot.connected))
+        .await?
+        .map_err(io::Error::other)?;
+    let mut output = io::stdout().lock();
+    for (id, light) in &snapshot.lights {
+        writeln!(output, "{id}\t{}", light.name.as_deref().unwrap_or_default())?;
+    }
+    drop(snapshot);
+    Ok(())
 }
 
 #[cfg(test)]

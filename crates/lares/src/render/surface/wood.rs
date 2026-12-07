@@ -1,5 +1,5 @@
 //! Wood figure sampled in metres on the plan and in each piece's local coordinates.
-use super::style::{coverage, grain, hash};
+use super::{coverage, grain, hash};
 use core::f32::consts::TAU;
 use isthmus::prelude::*;
 

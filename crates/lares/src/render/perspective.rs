@@ -1,5 +1,5 @@
 //! A perspective camera pointed straight down at the floor plan.
-use isthmus::prelude::*;
+use isthmus_2d::prelude::*;
 
 const FOCAL_FACTOR: f32 = 1.35;
 
@@ -24,6 +24,10 @@ impl Perspective {
 
     pub fn project(self, point: Vec2) -> (Vec2, f32) {
         self.project_at(point, 0.0)
+    }
+
+    pub(super) fn project_rect(self, rect: Rect, size: Vec2) -> Rect {
+        Rect::new(size * 0.5 + self.project(rect.min).0, size * 0.5 + self.project(rect.max).0)
     }
 
     pub fn project_at(self, point: Vec2, height: f32) -> (Vec2, f32) {

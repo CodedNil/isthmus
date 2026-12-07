@@ -91,12 +91,6 @@ in
       description = "Lares server host and port or ws:// or wss:// URL.";
     };
 
-    autoStart = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Start the Lares client in graphical user sessions.";
-    };
-
     inherit accessTokenFile;
   };
 
@@ -118,6 +112,7 @@ in
         after = [ "network-online.target" ];
         environment = {
           LARES_LISTEN_ADDR = server.listenAddress;
+          TZDIR = "${pkgs.tzdata}/share/zoneinfo";
         }
         // lib.mapAttrs' (name: _: lib.nameValuePair "${name}_FILE" "%d/${name}") credentials;
         serviceConfig = {
@@ -134,18 +129,6 @@ in
 
     (lib.mkIf desktop.enable {
       environment.systemPackages = [ desktopLauncher ];
-
-      systemd.user.services.lares = lib.mkIf desktop.autoStart {
-        description = "Lares Wayland client";
-        wantedBy = [ "graphical-session.target" ];
-        partOf = [ "graphical-session.target" ];
-        after = [ "graphical-session-pre.target" ];
-        serviceConfig = {
-          ExecStart = "${lib.escapeShellArg (lib.getExe desktopLauncher)} --client";
-          Restart = "on-failure";
-          NoNewPrivileges = true;
-        };
-      };
     })
   ];
 }

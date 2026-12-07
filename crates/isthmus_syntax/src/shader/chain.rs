@@ -1,5 +1,6 @@
 //! Recognizes a shader draw in source: `frame.shader("name").with((a, b)).shape(|frame| ..).paint(|frame, fragment| ..)`.
-use syn::{Expr, ExprClosure, ExprMethodCall, Ident, Lit, Stmt, parse_quote};
+use proc_macro2::Span;
+use syn::{Expr, ExprClosure, ExprMethodCall, Ident, Lit, Stmt, parse_quote, spanned::Spanned as _};
 
 /// A shader draw as written: its name, the variables it sends, its closures and its pipeline options.
 pub struct Chain {
@@ -7,24 +8,45 @@ pub struct Chain {
     /// The variables listed in `.with(..)`, in order.
     pub with: Vec<Ident>,
     pub shape: ExprClosure,
-    pub paint: ExprClosure,
+    pub paint: Paint,
     pub blend: Ident,
     pub format: Option<Ident>,
     /// Whether `.depth()` asked for depth testing, with the paint returning its depth too.
     pub depth: bool,
 }
 
+/// The per-fragment closure or a uniform host colour uploaded as the last value.
+pub enum Paint {
+    Fragment(Box<ExprClosure>),
+    Fill(Span),
+}
+
+impl Paint {
+    /// The source location to report if GPU compilation fails.
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Fragment(closure) => closure.span(),
+            Self::Fill(span) => *span,
+        }
+    }
+}
+
 /// The shader painted by `statement`, if that statement is a complete shader draw.
 pub fn parse(statement: &Stmt) -> syn::Result<Option<Chain>> {
     let Stmt::Expr(expr, _) = statement else { return Ok(None) };
-    let Some(paint) = method(expr, "paint") else { return Ok(None) };
-    let Some(geometry) = method(&paint.receiver, "shape").or_else(|| method(&paint.receiver, "bounds")) else {
+    let Some(painter) = method(expr, "paint").or_else(|| method(expr, "fill")) else { return Ok(None) };
+    let Some(geometry) = method(&painter.receiver, "shape").or_else(|| method(&painter.receiver, "bounds")) else {
         return Ok(None);
     };
-    if geometry.args.len() != 1 || paint.args.len() != 1 {
+    let (Some(geometry_arg), Some(paint_arg)) = (geometry.args.first(), painter.args.first()) else { return Ok(None) };
+    if geometry.args.len() != 1 || painter.args.len() != 1 {
         return Ok(None);
     }
-    let (Some(geometry_arg), Some(Expr::Closure(paint_closure))) = (geometry.args.first(), paint.args.first()) else {
+    let paint = if painter.method == "fill" {
+        Paint::Fill(paint_arg.span())
+    } else if let Expr::Closure(closure) = paint_arg {
+        Paint::Fragment(Box::new(closure.clone()))
+    } else {
         return Ok(None);
     };
     let shape = if geometry.method == "bounds" {
@@ -35,7 +57,7 @@ pub fn parse(statement: &Stmt) -> syn::Result<Option<Chain>> {
         return Ok(None);
     };
     let Some((name, with, blend, format, depth)) = start(&geometry.receiver)? else { return Ok(None) };
-    Ok(Some(Chain { name, with, shape, paint: paint_closure.clone(), blend, format, depth }))
+    Ok(Some(Chain { name, with, shape, paint, blend, format, depth }))
 }
 
 fn method<'expr>(expr: &'expr Expr, name: &str) -> Option<&'expr ExprMethodCall> {

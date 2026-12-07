@@ -21,12 +21,8 @@ pub struct RadarTrack {
 
 #[cfg(any(feature = "server", test))]
 impl RadarTrack {
-    fn in_range(&self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && self.z.is_finite()
-            && self.x.abs() <= 20.0
-            && (0.0..=20.0).contains(&self.y)
+    pub(super) fn in_range(&self) -> bool {
+        (-20.0..=20.0).contains(&self.x) && (0.0..=20.0).contains(&self.y) && self.z.is_finite()
     }
 
     /// The sensor's reported height range in metres.
@@ -69,11 +65,11 @@ impl Sensor {
     const BEDROOM_MOUNT: [f32; 2] = [5.67, 0.51];
 
     #[cfg(feature = "server")]
-    pub const fn authority(self) -> &'static str {
+    pub const fn endpoint(self) -> (&'static str, &'static str) {
         match self {
-            Self::Kitchen => "192.168.0.133:80",
-            Self::Lounge => "192.168.0.145:80",
-            Self::Bedroom => "192.168.0.234:80",
+            Self::Kitchen => ("LARES_RADAR_KITCHEN_ADDR", "192.168.0.133:80"),
+            Self::Lounge => ("LARES_RADAR_LOUNGE_ADDR", "192.168.0.145:80"),
+            Self::Bedroom => ("LARES_RADAR_BEDROOM_ADDR", "192.168.0.234:80"),
         }
     }
 
@@ -110,56 +106,52 @@ impl Sensor {
 }
 
 #[cfg(any(feature = "server", test))]
-pub fn fuse(frames: [&[RadarTrack]; 3]) -> Vec<Track> {
+pub fn fuse_timed<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, T)> {
     let mut tracks = Vec::new();
-    for ((sensor, source), ids) in Sensor::ALL.into_iter().zip(frames).zip([0, 1 << 31, 1 << 30]) {
-        let incoming = source
-            .iter()
-            .filter(|track| track.in_range())
-            .map(|track| Track {
-                position: sensor.to_plan(track.x, track.y),
-                id: (track.id & 0x3fff_ffff) | ids,
-                height: track.height_bounds(),
-            })
-            .collect::<Vec<_>>();
-        merge(&mut tracks, incoming);
+    for ((sensor, (source, seen)), ids) in Sensor::ALL.into_iter().zip(frames).zip([0, 1 << 31, 1 << 30]) {
+        let incoming = source.iter().filter(|track| track.in_range()).map(|track| {
+            let position = sensor.to_plan(track.x, track.y);
+            let id = (track.id & 0x3fff_ffff) | ids;
+            (Track { position, id, height: track.height_bounds() }, seen)
+        });
+        merge(&mut tracks, incoming.collect());
     }
     tracks
 }
 
 #[cfg(any(feature = "server", test))]
-fn merge(tracks: &mut Vec<Track>, incoming: Vec<Track>) {
+fn merge<T: Copy + Ord>(tracks: &mut Vec<(Track, T)>, incoming: Vec<(Track, T)>) {
     let mut pairs = Vec::new();
-    for (i, a) in tracks.iter().enumerate() {
-        let [ax, ay] = a.position;
-        for (j, b) in incoming.iter().enumerate() {
-            let [bx, by] = b.position;
-            let distance = (ax - bx).powi(2) + (ay - by).powi(2);
+    for (i, (a, _)) in tracks.iter().enumerate() {
+        for (j, (b, _)) in incoming.iter().enumerate() {
+            let [dx, dy] = [a.position[0] - b.position[0], a.position[1] - b.position[1]];
+            let distance = dx.powi(2) + dy.powi(2);
             if distance <= 0.75 * 0.75 {
                 pairs.push((distance, i, j));
             }
         }
     }
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut matched_first = vec![false; tracks.len()];
-    let mut matched_incoming = vec![false; incoming.len()];
+    let mut matched = vec![false; tracks.len()];
+    let mut incoming: Vec<_> = incoming.into_iter().map(Some).collect();
     for (_, i, j) in pairs {
-        if matched_first[i] || matched_incoming[j] {
+        if matched[i] {
             continue;
         }
-        matched_first[i] = true;
-        matched_incoming[j] = true;
-        let track = &mut tracks[i];
-        let a = track.position;
-        let b = incoming[j].position;
-        track.position = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
-        if let Some([min, max]) = incoming[j].height {
-            track.height = Some(track.height.map_or([min, max], |[low, high]| [low.min(min), high.max(max)]));
+        if let Some((other, other_seen)) = incoming[j].take() {
+            matched[i] = true;
+            let (track, seen) = &mut tracks[i];
+            *seen = (*seen).max(other_seen);
+            track.position = [0, 1].map(|axis| track.position[axis].midpoint(other.position[axis]));
+            if let Some([min, max]) = other.height {
+                track.height = Some(track.height.map_or([min, max], |[low, high]| [low.min(min), high.max(max)]));
+            }
         }
     }
-    for (track, matched) in incoming.into_iter().zip(matched_incoming) {
-        if !matched {
-            tracks.push(track);
-        }
-    }
+    tracks.extend(incoming.into_iter().flatten());
+}
+
+#[cfg(all(test, feature = "client"))]
+pub fn fuse(frames: [&[RadarTrack]; 3]) -> Vec<Track> {
+    fuse_timed(frames.map(|tracks| (tracks, ()))).into_iter().map(|(track, ())| track).collect()
 }

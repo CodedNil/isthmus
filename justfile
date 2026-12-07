@@ -1,4 +1,10 @@
+alias u := update
+
 default: cantus
+
+update:
+    cargo update
+    crate2nix generate
 
 cantus:
     cargo run -p cantus -- --generate-nix-options

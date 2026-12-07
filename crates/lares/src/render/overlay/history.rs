@@ -1,10 +1,55 @@
 //! Render and inspect time-stamped readings without filling unavailable intervals.
-use super::{Frame, style};
-use crate::net::HistorySample;
-use isthmus::prelude::*;
-use isthmus_2d::{Quad, Rect, Shape};
+use super::Frame;
+use crate::{net::HistorySample, render::surface::coverage};
+use isthmus_2d::prelude::*;
 
 const MISSING: f32 = f32::MIN;
+
+/// Current sensor reading and its lazily refreshed plot points.
+#[derive(Default)]
+pub(in crate::render) struct Series {
+    pub current: Option<f32>,
+    pub history: Option<Vec<HistorySample>>,
+    pub curve: Vec<Vec2>,
+}
+
+impl Series {
+    pub(in crate::render) fn sync(&mut self, current: Option<f32>, history: Option<&[HistorySample]>) {
+        self.current = current;
+        if self.history.as_deref() != history {
+            self.history = history.map(<[_]>::to_vec);
+            self.curve = curve(history.unwrap_or_default());
+        }
+    }
+
+    pub(in crate::render) fn samples(&self) -> &[HistorySample] {
+        self.history.as_deref().unwrap_or_default()
+    }
+}
+
+pub struct Panel {
+    pub panel: Rect,
+    pub plot: Rect,
+}
+
+impl Panel {
+    pub fn new(floor: Rect, viewport: Vec2, progress: f32) -> Option<Self> {
+        if viewport.x < 160.0 || viewport.y < 120.0 {
+            return None;
+        }
+        let extent = floor.size().max(vec2(328.0, 208.0)).min(viewport - 18.0);
+        let half = extent * 0.5;
+        let center = floor.center().clamp(half + 8.0, viewport - half - 8.0);
+        let panel = Rect::from_center_size(center, extent * (0.965 + 0.035 * progress));
+        let plot =
+            Rect::new(panel.min + panel.size() * vec2(0.065, 0.265), panel.min + panel.size() * vec2(0.935, 0.86));
+        Some(Self { panel, plot })
+    }
+
+    pub fn time_at(&self, point: Vec2) -> f32 {
+        ((point.x - self.plot.min.x) / self.plot.size().x).clamp(0.0, 1.0)
+    }
+}
 
 fn sample_end(samples: &[Vec2], time: f32) -> usize {
     let (mut start, mut end) = (0, samples.len());
@@ -54,22 +99,33 @@ fn smooth_samples(samples: &[Vec2]) -> Vec<Vec2> {
     curve
 }
 
-pub(super) fn curve(history: &[HistorySample]) -> Vec<Vec2> {
+fn curve(history: &[HistorySample]) -> Vec<Vec2> {
     let samples: Vec<_> = history.iter().map(|sample| vec2(sample.time, sample.value.unwrap_or(MISSING))).collect();
     smooth_samples(&samples)
 }
 
-pub(super) fn reading_at(history: &[HistorySample], time: f32) -> Option<f32> {
+pub(in crate::render) fn reading_at(history: &[HistorySample], time: f32) -> Option<f32> {
     let end = history.partition_point(|sample| sample.time <= time);
     end.checked_sub(1).and_then(|index| history[index].value)
 }
 
-pub(super) fn time_label(time: f32) -> String {
+pub(in crate::render) fn time_label(time: f32) -> String {
     let minutes = ((1.0 - time) * 1440.0).round() as u32;
     if minutes == 0 { "Now".into() } else { format!("{}h {:02}m ago", minutes / 60, minutes % 60) }
 }
 
-pub(super) fn draw(
+/// Shared stroke and underfill for both regular power buckets and sparse air readings.
+pub(super) fn trace_ink(uv_y: f32, height: f32, y: f32, slope: f32, half_width: f32, fill: f32) -> f32 {
+    let distance = (uv_y - y) * height;
+    let line = coverage(distance.abs() / (1.0 + slope * slope).sqrt() - half_width, 1.0);
+    line.max(coverage(-distance, 1.0) * (1.0 - uv_y) * fill)
+}
+
+pub(super) fn cursor(x: f32, width: f32, probe: f32) -> f32 {
+    if probe >= 0.0 { coverage((x - probe).abs() * width - 0.55, 1.0) } else { 0.0 }
+}
+
+pub(in crate::render) fn draw(
     frame: &mut Frame<'_>,
     curve: &[Vec2],
     chart: Rect,
@@ -95,20 +151,16 @@ pub(super) fn draw(
                 (value, 0.0)
             };
             let grid_y = ((uv.y - 0.04) * 2.17).round().clamp(0.0, 2.0) / 2.17 + 0.04;
-            let grid = style::coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.22;
-            let cursor =
-                if probe >= 0.0 { style::coverage((time - probe).abs() * size.x - 0.55, 1.0) * 0.60 } else { 0.0 };
+            let grid = coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.22;
+            let cursor = cursor(time, size.x, probe) * 0.60;
             let y = 0.96 - (value - range.x) / span * 0.92;
-            let distance = (uv.y - y).abs() * size.y / (1.0 + slope * slope).sqrt();
-            let line = if value > MISSING { style::coverage(distance - 0.75, 1.0) } else { 0.0 };
-            let fill =
-                if value > MISSING { style::coverage((y - uv.y) * size.y, 1.0) * (1.0 - uv.y) * 0.40 } else { 0.0 };
-            tint.extend(grid.max(cursor).max(line).max(fill) * opacity)
+            let trace = if value > MISSING { trace_ink(uv.y, size.y, y, slope, 0.75, 0.40) } else { 0.0 };
+            tint.extend(grid.max(cursor).max(trace) * opacity)
         },
     );
 }
 
-pub(super) fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
+pub(in crate::render) fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
     let panel: Quad = Quad::new(rect.center(), rect.size(), Vec2::X);
     let height = rect.size().y;
     let corner: f32 = if height < 80.0 { 8.0 } else { (height * 0.045).clamp(2.5, 17.0) };

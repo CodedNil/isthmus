@@ -3,7 +3,7 @@ use super::{
     landscape::{reflected_point, water_mask},
     noise, over, pigment, recede, scene_point, screen_point, undergrowth, wash, wind,
 };
-use isthmus::{prelude::*, spirv_std::arch::kill};
+use isthmus::spirv_std::arch::kill;
 use isthmus_2d::prelude::*;
 
 pub(super) fn draw(frame: &mut Frame<'_>, plant: Placement, reflected: bool) {

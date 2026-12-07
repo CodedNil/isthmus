@@ -5,6 +5,7 @@ use isthmus::{
     ShaderData,
     glam::{FloatExt, Vec3, vec3},
 };
+use jiff::{Timestamp, tz::TimeZone};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, ShaderData)]
@@ -33,19 +34,11 @@ impl Sun {
     pub fn at_utc(unix_seconds: f64, settings: SunSettings) -> Self {
         let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
         let unix_seconds = finite(unix_seconds);
-        let mut day = (unix_seconds / 86_400.0).floor() as i64;
+        let timestamp = Timestamp::from_second(unix_seconds.floor() as i64).unwrap_or(Timestamp::UNIX_EPOCH);
+        let date = TimeZone::UTC.to_datetime(timestamp).date();
+        let day = date.day_of_year() - 1;
         let hour = unix_seconds.rem_euclid(86_400.0) / 3600.0;
-        let mut year = 1970;
-        let year_days = |year: i32| if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 366 } else { 365 };
-        while day < 0 {
-            year -= 1;
-            day += year_days(year);
-        }
-        while day >= year_days(year) {
-            day -= year_days(year);
-            year += 1;
-        }
-        let gamma = TAU / year_days(year) as f64 * (day as f64 + (hour - 12.0) / 24.0);
+        let gamma = TAU / f64::from(date.days_in_year()) * (f64::from(day) + (hour - 12.0) / 24.0);
         let (sin, cos) = gamma.sin_cos();
         let (sin2, cos2) = (gamma * 2.0).sin_cos();
         let (sin3, cos3) = (gamma * 3.0).sin_cos();
@@ -69,7 +62,7 @@ impl Sun {
                 .normalize();
         let elevation = direction.z;
         let daylight = (elevation + 0.10).smoothstep(0.0, 0.55);
-        let (beam_lux, diffuse_lux) = photometry::clear_sky(elevation, day as f32);
+        let (beam_lux, diffuse_lux) = photometry::clear_sky(elevation, f32::from(day));
         // Direct sun is near-white at midday and warms with air mass; blue comes from the sky.
         let warmth = elevation.smoothstep(0.0, 0.60);
         let direct_white = if warmth < 0.4 {

@@ -12,7 +12,6 @@ use crate::{
 };
 use arrayvec::{ArrayString, ArrayVec};
 use core::{array::from_fn, f32::consts::PI, fmt::Write};
-use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
 use jiff::{
     Span, Timestamp, ZonedDateTime,
@@ -621,7 +620,7 @@ impl WeatherLayout {
     /// Paints a centred label, clipped to the panel's fill.
     fn label(&self, context: &mut UiContext, text: &str, size: f32, weight: f32, center: Vec2, color: Vec4) {
         let line = Line::new(text, size, weight);
-        self.paint_text(context, line.at(Vec2::ZERO).centered(center), color, true);
+        self.paint_text(context, line.centered(center), color, true);
     }
 
     fn pair(&self, context: &mut UiContext, labels: [&str; 2], size: f32, center: Vec2, spacing: f32, alpha: f32) {
@@ -713,7 +712,7 @@ impl WeatherPanel {
                 glass(surface, color)
             });
         let line = Line::new(&readout.label, TEXT_DISPLAY, 600.0);
-        let label = line.at(Vec2::ZERO).centered(vec2(pill.center().x, PANEL_START + context.config.height * 0.46));
+        let label = line.centered(vec2(pill.center().x, PANEL_START + context.config.height * 0.46));
         layout.paint_text(context, label, TEXT_COLOR.extend(1.0), false);
         if presence > 0.0 {
             // Quantized so the shaped text is reused.

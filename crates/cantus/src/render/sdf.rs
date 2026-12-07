@@ -1,5 +1,4 @@
 use crate::render::{Program, RipplePulse};
-use isthmus::prelude::*;
 use isthmus_2d::prelude::*;
 
 const SHADOW_OPACITY: f32 = 0.16;

@@ -1,8 +1,12 @@
 //! Diffuse lighting through the extruded floor plan.
-use super::{Sun, WALL_HEIGHT, shadows};
+use super::shadows::Lights;
+use crate::render::{
+    WALL_HEIGHT,
+    geometry::rays::{rounded_span, slab, slabs, span_intersection},
+    surface,
+};
 use core::f32::consts::TAU;
-use isthmus::prelude::*;
-use isthmus_2d::Quad;
+use isthmus_2d::prelude::*;
 
 pub const TEXEL: f32 = 0.085;
 pub const TILE: f32 = 0.48;
@@ -35,17 +39,68 @@ impl Map {
         }
     }
 
-    pub fn indices(self, bins: &[UVec2], point: Vec2) -> UVec2 {
-        let tile = self.tile(point);
-        if tile == u32::MAX { UVec2::ZERO } else { bins[tile as usize] }
-    }
-
     fn probe_height(self, heights: &Image, point: Vec2) -> f32 {
         let cell = ((point - self.origin) / TEXEL).floor().as_ivec2();
         if cell.cmpge(IVec2::ZERO).all() && cell.cmplt(self.probes.as_ivec2()).all() {
             heights.texel(cell).x
         } else {
             0.0
+        }
+    }
+}
+
+// GPU builds select the last alias as the shader extractor walks this module.
+#[cfg(not(target_arch = "spirv"))]
+pub(super) type Slice<'data, T> = &'data [T];
+#[cfg(target_arch = "spirv")]
+pub(super) type Slice<'data, T> = isthmus::__private::ShaderSlice<'data, T>;
+
+#[expect(clippy::missing_const_for_fn, reason = "shader slice loads are runtime operations")]
+pub(super) fn load<T: ShaderData>(slice: Slice<'_, T>, index: usize) -> T {
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        slice[index]
+    }
+    #[cfg(target_arch = "spirv")]
+    {
+        slice.load(index)
+    }
+}
+
+/// The packed tile ranges and item index shared by floor, mark and blocker queries.
+#[derive(Clone, Copy)]
+pub struct Grid<'data, T: ShaderData> {
+    pub(super) items: Slice<'data, T>,
+    tiles: Slice<'data, u32>,
+}
+
+impl<'data, T: ShaderData> Grid<'data, T> {
+    pub const fn new(items: Slice<'data, T>, tiles: Slice<'data, u32>) -> Self {
+        Self { items, tiles }
+    }
+
+    pub fn index(self, slot: u32) -> u32 {
+        load(self.tiles, slot as usize)
+    }
+
+    pub fn get(self, index: u32) -> T {
+        load(self.items, index as usize)
+    }
+
+    pub fn item(self, slot: u32) -> T {
+        self.get(self.index(slot))
+    }
+
+    const fn len(self) -> usize {
+        self.items.len()
+    }
+
+    pub fn range(self, tile: u32) -> UVec2 {
+        if tile == u32::MAX {
+            UVec2::ZERO
+        } else {
+            let header = tile as usize * 2;
+            uvec2(load(self.tiles, header), load(self.tiles, header + 1))
         }
     }
 }
@@ -76,64 +131,16 @@ pub fn reflectance(color: Vec3) -> Vec3 {
     color.lerp(color.sqrt(), 0.45)
 }
 
-pub fn slab(point: f32, ray: f32, low: f32, high: f32) -> Vec2 {
-    if ray.abs() < 0.000_001 {
-        return if point >= low && point <= high { vec2(f32::MIN, f32::MAX) } else { vec2(f32::MAX, f32::MIN) };
-    }
-    let a = (low - point) / ray;
-    let b = (high - point) / ray;
-    vec2(a.min(b), a.max(b))
-}
-
-/// Interval cut from the line `point - direction * t` by a box about the origin.
-fn box_span(point: Vec2, direction: Vec2, half: Vec2) -> Vec2 {
-    let signs = vec2(if direction.x < 0.0 { -1.0 } else { 1.0 }, if direction.y < 0.0 { -1.0 } else { 1.0 });
-    let axis = direction.abs().max(Vec2::splat(0.000_001)) * signs;
-    let a = (point - half) / axis;
-    let b = (point + half) / axis;
-    let low = a.min(b).max_element();
-    let high = a.max(b).min_element();
-    if low <= high { vec2(low, high) } else { vec2(f32::MAX, f32::MIN) }
-}
-
-fn circle_span(point: Vec2, direction: Vec2, radius: f32) -> Vec2 {
-    let across = point.perp_dot(direction);
-    let remainder = radius * radius - across * across;
-    if remainder < 0.0 {
-        return vec2(f32::MAX, f32::MIN);
-    }
-    let center = point.dot(direction);
-    let reach = remainder.sqrt();
-    vec2(center - reach, center + reach)
-}
-
-pub(super) fn rounded_span(point: Vec2, direction: Vec2, core: Vec2, radius: f32) -> Vec2 {
-    if core == Vec2::ZERO {
-        return circle_span(point, direction, radius);
-    }
-    // A round rectangle is the union of two crossed strips and four corner circles.
-    let x = box_span(point, direction, core + Vec2::X * radius);
-    let y = box_span(point, direction, core + Vec2::Y * radius);
-    let mut span = vec2(x.x.min(y.x), x.y.max(y.y));
-    for i in 0..4 {
-        let corner = core * vec2((i & 1) as f32, (i >> 1) as f32).mul_add(Vec2::splat(2.0), Vec2::NEG_ONE);
-        let arc = circle_span(point - corner, direction, radius);
-        span = vec2(span.x.min(arc.x), span.y.max(arc.y));
-    }
-    span
-}
-
-pub(super) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
+pub(in crate::render) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) -> (f32, Vec3) {
     let q = blocker.quad;
     let point = q.local(start.truncate());
     let xy = vec2(ray.truncate().dot(q.axis), ray.truncate().dot(q.axis.perp()));
     let half = q.size * 0.5;
     let radius = blocker.radius;
     let core = half - radius;
-    let x = slab(point.x, xy.x, -half.x, half.x);
-    let y = slab(point.y, xy.y, -half.y, half.y);
+    let (x, y) = slabs(point, xy, half);
     let z = slab(start.z, ray.z, blocker.heights.x, blocker.heights.y);
-    let mut span = vec2(x.x.max(y.x), x.y.min(y.y));
+    let mut span = span_intersection(x, y);
     if span.x.max(z.x) >= span.y.min(z.y) {
         return (f32::MAX, Vec3::ZERO);
     }
@@ -170,9 +177,7 @@ pub(super) fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray:
 /// Traverse tiles in ray order and stop as soon as the closest prism is resolved.
 fn trace<const ANY_HIT: bool>(
     map: Map,
-    blockers: &[Blocker],
-    bins: &[UVec2],
-    indices: &[u32],
+    grid: Grid<'_, Blocker>,
     start: Vec3,
     ray: Vec3,
     limit: f32,
@@ -189,9 +194,9 @@ fn trace<const ANY_HIT: bool>(
         let point = start.truncate() + xy * (travel + 0.000_2);
         let cell = ((point - map.origin) / TILE).floor();
         let tile = map.tile_at(cell);
-        let range = if tile == u32::MAX { UVec2::ZERO } else { bins[tile as usize] };
+        let range = grid.range(tile);
         for index in range.x..range.y {
-            let blocker = blockers[indices[index as usize] as usize];
+            let blocker = grid.item(index);
             let end = start.z + ray.z * best;
             if blocker.heights.x > start.z.max(end) || blocker.heights.y < start.z.min(end) {
                 continue;
@@ -217,16 +222,16 @@ fn trace<const ANY_HIT: bool>(
     (best, normal, albedo)
 }
 
-pub(super) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
+pub(in crate::render) fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
     let edge = blocker.quad.local(point).abs() - blocker.quad.size * 0.5 + blocker.radius;
     edge.max(Vec2::ZERO).length() + edge.max_element().min(0.0) - blocker.radius
 }
 
-pub(super) fn probe_height(map: Map, blockers: &[Blocker], bins: &[UVec2], indices: &[u32], point: Vec2) -> f32 {
-    let range = map.indices(bins, point);
+pub(in crate::render) fn probe_height(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> f32 {
+    let range = grid.range(map.tile(point));
     let mut height: f32 = 0.0;
     for index in range.x..range.y {
-        let block = blockers[indices[index as usize] as usize];
+        let block = grid.item(index);
         if block.heights.x < 0.15 && footprint_distance(block, point) < 0.0 {
             height = height.max(block.heights.y);
         }
@@ -241,14 +246,14 @@ pub struct Floor {
     pub reflectance: Vec3,
 }
 
-fn floor_albedo(map: Map, floors: &[Floor], bins: &[UVec2], indices: &[u32], point: Vec2) -> Vec3 {
-    let range = map.indices(bins, point);
+fn floor_albedo(map: Map, floors: Grid<'_, Floor>, point: Vec2) -> Vec3 {
+    let range = floors.range(map.tile(point));
     for index in range.x..range.y {
-        let index = indices[index as usize] as usize;
-        if index >= floors.len() {
+        let index = floors.index(index);
+        if index as usize >= floors.len() {
             break;
         }
-        let floor = floors[index];
+        let floor = floors.get(index);
         if (point - floor.center).abs().cmple(floor.half).all() {
             return floor.reflectance;
         }
@@ -264,23 +269,10 @@ fn hemisphere_ray(normal: Vec3, sample: Vec2) -> Vec3 {
 }
 
 /// Traces bounce lighting and near-field occlusion together.
-pub fn transport(
-    map: Map,
-    blockers: &[Blocker],
-    blocker_bins: &[UVec2],
-    blocker_indices: &[u32],
-    floors: &[Floor],
-    bins: &[UVec2],
-    indices: &[u32],
-    paths: &[u32],
-    sources: &[Source],
-    heights: &Image,
-    sun: Sun,
-    has_light: bool,
-    point: Vec2,
-) -> Vec4 {
+pub fn transport(lights: Lights<'_>, floors: Grid<'_, Floor>, heights: &Image, has_light: bool, point: Vec2) -> Vec4 {
     const PATHS: u32 = 24;
-    if floor_albedo(map, floors, bins, indices, point) == Vec3::ZERO {
+    let Lights { map, geometry, .. } = lights;
+    if floor_albedo(map, floors, point) == Vec3::ZERO {
         return Vec4::ZERO;
     }
     let height = map.probe_height(heights, point);
@@ -290,7 +282,7 @@ pub fn transport(
     let start = point.extend(height + RAY_BIAS);
     let mut irradiance = Vec3::ZERO;
     let mut occlusion = 0.0;
-    let rotation = super::style::hash(((point - map.origin) / TEXEL).floor());
+    let rotation = surface::hash(((point - map.origin) / TEXEL).floor());
     for i in 0..PATHS {
         let seed = i as f32 + 0.5;
         // Stratify rays over the hemisphere and weight by projected area.
@@ -302,8 +294,7 @@ pub fn transport(
             let plane = if direction.z > 0.0 { WALL_HEIGHT } else { 0.0 };
             let plane_distance = (plane - from.z) / direction.z;
             let limit = plane_distance.min(if has_light { RAY_RANGE } else { 0.48 });
-            let (distance, mut normal, mut albedo) =
-                trace::<false>(map, blockers, blocker_bins, blocker_indices, from, direction, limit);
+            let (distance, mut normal, mut albedo) = trace::<false>(map, geometry, from, direction, limit);
             if bounce == 0 {
                 occlusion += 2.0 * elevation * (1.0 - distance / 0.48).max(0.0).powi(2);
                 if !has_light {
@@ -315,7 +306,7 @@ pub fn transport(
                 if plane_distance >= RAY_RANGE {
                     break;
                 }
-                albedo = floor_albedo(map, floors, bins, indices, hit.truncate());
+                albedo = floor_albedo(map, floors, hit.truncate());
                 if direction.z > 0.0 {
                     normal = Vec3::NEG_Z;
                     if albedo != Vec3::ZERO {
@@ -330,7 +321,7 @@ pub fn transport(
                 break;
             }
             from = hit + normal * RAY_BIAS;
-            irradiance += throughput * shadows::incident(map, paths, blockers, sources, from, normal, sun);
+            irradiance += throughput * lights.incident(from, normal);
             let sequence = seed + (bounce + 1) as f32 * 13.37;
             let sample = (vec2(0.754_878, 0.569_840) * sequence + rotation).fract_gl();
             direction = hemisphere_ray(normal, vec2(sample.x.sqrt(), sample.y));
@@ -339,62 +330,79 @@ pub fn transport(
     (irradiance * (1.65 / PATHS as f32)).extend(1.0 - occlusion / PATHS as f32)
 }
 
-pub fn filter(
+/// Gather neighboring probes through the same occlusion check. The world-space cache uses a
+/// height-aware radial filter, while a surface near an obstruction reconstructs from a 3×3 grid.
+fn gather<const FILTER: bool>(
     map: Map,
-    blockers: &[Blocker],
-    bins: &[UVec2],
-    indices: &[u32],
+    grid: Grid<'_, Blocker>,
     heights: &Image,
     cache: &Image,
-    point: Vec2,
+    point: Vec3,
+    level: f32,
+    center: Vec4,
 ) -> Vec4 {
+    let radius = if FILTER { 4i32 } else { 1 };
+    let site = (point.truncate() - map.origin) / TEXEL - 0.5;
+    let cell = site.round();
+    let fraction = site - cell;
+    let mut value = center;
+    let mut weight = if FILTER { 1.0 } else { 0.0 };
+    for y in -radius..=radius {
+        for x in -radius..=radius {
+            let r2 = x * x + y * y;
+            if FILTER && (r2 == 0 || r2 > 18) {
+                continue;
+            }
+            let corner = vec2(x as f32, y as f32);
+            let (target, delta) = if FILTER {
+                let delta = corner * TEXEL;
+                (point.truncate() + delta, delta)
+            } else {
+                let target = map.origin + (cell + corner + 0.5) * TEXEL;
+                (target, target - point.truncate())
+            };
+            let sample = cache.sample_raw(map.uv(target));
+            if sample.w <= 0.0 {
+                continue;
+            }
+            let height = map.probe_height(heights, target);
+            let dz = if FILTER { height - level } else { height + RAY_BIAS - point.z };
+            if (FILTER && dz.abs() > 0.09) || trace::<true>(map, grid, point, delta.extend(dz), 1.0).0 < 1.0 {
+                continue;
+            }
+            let blend = if FILTER {
+                (1.0 - r2 as f32 / 19.0).powi(2)
+            } else {
+                let distance = (fraction - corner).abs();
+                let shoulder = (Vec2::splat(1.5) - distance).max(Vec2::ZERO);
+                let axis = Vec2::select(
+                    distance.cmplt(Vec2::splat(0.5)),
+                    Vec2::splat(0.75) - distance * distance,
+                    shoulder * shoulder * 0.5,
+                );
+                axis.x * axis.y
+            };
+            value += sample * blend;
+            weight += blend;
+        }
+    }
+    if weight > 0.0 { value / weight } else { Vec4::W }
+}
+
+pub fn filter(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec2) -> Vec4 {
     let center = cache.sample_raw(map.uv(point));
     if center.w == 0.0 {
         return center;
     }
     let height = map.probe_height(heights, point);
-    let from = point.extend(height + RAY_BIAS);
-    let mut value = center;
-    let mut weight = 1.0;
-    for y in -4i32..=4 {
-        for x in -4i32..=4 {
-            let radius_squared = x * x + y * y;
-            if radius_squared == 0 || radius_squared > 18 {
-                continue;
-            }
-            let delta = vec2(x as f32, y as f32) * TEXEL;
-            let target = point + delta;
-            let sample = cache.sample_raw(map.uv(target));
-            if sample.w <= 0.0 {
-                continue;
-            }
-            let difference = map.probe_height(heights, target) - height;
-            if difference.abs() > 0.09
-                || trace::<true>(map, blockers, bins, indices, from, delta.extend(difference), 1.0).0 < 1.0
-            {
-                continue;
-            }
-            let sample_weight = (1.0 - radius_squared as f32 / 19.0).powi(2);
-            value += sample * sample_weight;
-            weight += sample_weight;
-        }
-    }
-    value / weight
+    gather::<true>(map, grid, heights, cache, point.extend(height + RAY_BIAS), height, center)
 }
 
-pub fn sample(
-    map: Map,
-    blockers: &[Blocker],
-    bins: &[UVec2],
-    indices: &[u32],
-    heights: &Image,
-    cache: &Image,
-    point: Vec3,
-) -> Vec4 {
-    let range = map.indices(bins, point.truncate());
+pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
+    let range = grid.range(map.tile(point.truncate()));
     let mut edge = 1.42 * TEXEL;
     for index in range.x..range.y {
-        let block = blockers[indices[index as usize] as usize];
+        let block = grid.item(index);
         let z = (block.heights.x - point.z).max(point.z - block.heights.y);
         if z < 0.11 {
             edge = edge.min(footprint_distance(block, point.truncate()));
@@ -404,39 +412,7 @@ pub fn sample(
     if edge >= 1.42 * TEXEL {
         return smooth;
     }
-    let grid = (point.truncate() - map.origin) / TEXEL - 0.5;
-    let cell = grid.round();
-    let fraction = grid - cell;
-    let mut value = Vec4::ZERO;
-    let mut weight = 0.0;
-    for y in -1i32..=1 {
-        for x in -1i32..=1 {
-            let corner = vec2(x as f32, y as f32);
-            let center = map.origin + (cell + corner + 0.5) * TEXEL;
-            let delta = center - point.truncate();
-            let irradiance = cache.sample_raw(map.uv(center));
-            if irradiance.w <= 0.0 {
-                continue;
-            }
-            // Trace to the stored probe height to avoid contact artifacts.
-            let height = map.probe_height(heights, center) + RAY_BIAS;
-            let dz = height - point.z;
-            if trace::<true>(map, blockers, bins, indices, point, delta.extend(dz), 1.0).0 < 1.0 {
-                continue;
-            }
-            let distance = (fraction - corner).abs();
-            let shoulder = (Vec2::splat(1.5) - distance).max(Vec2::ZERO);
-            let axis = Vec2::select(
-                distance.cmplt(Vec2::splat(0.5)),
-                Vec2::splat(0.75) - distance * distance,
-                shoulder * shoulder * 0.5,
-            );
-            let blend = axis.x * axis.y;
-            value += irradiance * blend;
-            weight += blend;
-        }
-    }
-    let visible = if weight > 0.0 { value / weight } else { Vec4::W };
+    let visible = gather::<false>(map, grid, heights, cache, point, 0.0, Vec4::ZERO);
     visible.lerp(smooth, (edge / TEXEL - 0.7).clamp(0.0, 0.72) / 0.72)
 }
 
