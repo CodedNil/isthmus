@@ -1,4 +1,4 @@
-//! Animated plumes from the heater and purifiers.
+//! Animated plumes from the heater, purifiers, and tower fan.
 use super::{Frame, Overlays};
 use crate::{
     home::Kind,
@@ -10,32 +10,37 @@ use crate::{
 };
 use isthmus_2d::prelude::*;
 
-/// The visible plumes in pixels: which one, its mouth, its direction and reach, and its bounds.
-fn jets(scene: &Scene, camera: Perspective, levels: Vec3) -> impl Iterator<Item = (usize, Vec2, Vec2, Rect)> {
-    let sources = [Kind::DeskHeater, Kind::PurifierTable, Kind::StandingPurifier].into_iter().enumerate();
+/// The plumes in pixels: which one, its mouth, its direction and reach, and its bounds.
+fn jets(scene: &Scene, camera: Perspective, levels: Vec4, yaw: f32) -> impl Iterator<Item = (usize, Vec2, Vec2, Rect)> {
+    let sources =
+        [Kind::DeskHeater, Kind::PurifierTable, Kind::StandingPurifier, Kind::TowerFan].into_iter().enumerate();
     sources.filter(move |(index, _)| levels[*index] > 0.0).filter_map(move |(index, kind)| {
         let object = scene.objects[scene.locate(kind)?];
-        let forward = if kind == Kind::PurifierTable { vec2(0.8, -0.6) } else { object.axis };
-        let (offset, height, reach) = if kind == Kind::DeskHeater {
-            (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55)
-        } else {
-            let body = Mark::new(object, FURNITURE)
-                .parts()
-                .find(|part| matches!(part.kind, Kind::PurifierDrum | Kind::StandingPurifier))?;
-            (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top), 0.65)
+        let forward = match kind {
+            Kind::PurifierTable => vec2(0.8, -0.6),
+            Kind::TowerFan => object.axis.perp().rotate(Vec2::from_angle(yaw)),
+            _ => object.axis,
+        };
+        let (offset, height, reach) = match kind {
+            Kind::DeskHeater => (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55),
+            Kind::TowerFan => (object.size.x * 0.46, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 1.20),
+            _ => {
+                let body = Mark::new(object, FURNITURE)
+                    .parts()
+                    .find(|part| matches!(part.kind, Kind::PurifierDrum | Kind::StandingPurifier))?;
+                (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top), 0.65)
+            }
         };
         let outlet = object.pos.truncate() + forward * offset;
         let mouth = camera.project(outlet, height).0;
         let flow = camera.project(outlet + forward * reach, height + 0.10 * HEIGHT_SCALE).0 - mouth;
-        let bounds = Rect::new(mouth.min(mouth + flow), mouth.max(mouth + flow))
-            .expanded(flow.length() * 0.30 + 1.0)
-            .intersection(camera.screen());
-        (!bounds.is_empty()).then_some((index, mouth, flow, bounds))
+        let bounds = Rect::new(mouth.min(mouth + flow), mouth.max(mouth + flow)).expanded(flow.length() * 0.30 + 1.0);
+        Some((index, mouth, flow, bounds))
     })
 }
 
-pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays: &Overlays) {
-    for (index, mouth, flow, bounds) in jets(scene, camera, overlays.airflow) {
+pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays: &Overlays, yaw: f32) {
+    for (index, mouth, flow, bounds) in jets(scene, camera, overlays.airflow, yaw) {
         let mouth: Vec2 = mouth;
         let flow: Vec2 = flow;
         let strength: f32 = overlays.airflow[index];
@@ -67,12 +72,4 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
             tint.extend(taper * air.min(1.0) * fade)
         });
     }
-}
-
-pub fn visible_levels(scene: &Scene, camera: Perspective, levels: Vec3) -> Vec3 {
-    let mut visible = Vec3::ZERO;
-    for (index, ..) in jets(scene, camera, levels) {
-        visible[index] = levels[index];
-    }
-    visible
 }

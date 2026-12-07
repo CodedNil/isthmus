@@ -3,7 +3,7 @@ use super::{layout, motion::Mover};
 use crate::{
     floor_plan::{self, RoomId},
     home::{Kind, Object, Room},
-    net::{Purifier, Snapshot, outdoor::Forecast},
+    net::{AirMonitor, AirSensor, Fan, Purifier, Snapshot, TOWER_FAN, outdoor::Forecast},
     presence::Presence,
     render::{
         camera::Perspective,
@@ -12,7 +12,7 @@ use crate::{
         surface::{FURNITURE, Mark},
     },
 };
-use isthmus::glam::{Vec2, Vec3};
+use isthmus::glam::{Vec2, Vec3, Vec4};
 use isthmus_2d::Rect;
 use std::sync::Arc;
 
@@ -36,8 +36,9 @@ pub struct Scene {
     pub movers: Vec<Mover>,
     lights: Vec<ControlledLight>,
     pub home: Snapshot,
+    pub air_monitors: [Option<usize>; AirMonitor::ALL.len()],
     /// The smoothed plot of each sensor's history, in `AirSensor` order.
-    pub air_curves: [Vec<Vec2>; 6],
+    pub air_curves: [Vec<Vec2>; AirSensor::COUNT],
     pub power: power::Trace,
     pub forecast: Option<Arc<Forecast>>,
     pub lighting_revision: u64,
@@ -81,8 +82,12 @@ impl Scene {
         let mut objects = Vec::new();
         let mut movers = Vec::new();
         let mut lights = Vec::new();
+        let mut air_monitors = [None; AirMonitor::ALL.len()];
         for room in rooms {
             let first = objects.len();
+            if let Some((monitor, index)) = room.air_monitor {
+                air_monitors[monitor as usize] = Some(first + index);
+            }
             lights.extend(room.lights.iter().map(|&(index, entity)| ControlledLight {
                 entity,
                 index: first + index,
@@ -116,6 +121,7 @@ impl Scene {
             movers,
             lights,
             home: Snapshot::default(),
+            air_monitors,
             air_curves: Default::default(),
             power: power::Trace::default(),
             forecast: None,
@@ -168,6 +174,33 @@ impl Scene {
         self.lights.iter().map(|light| light.index)
     }
 
+    pub fn bulb_group(&self, fixture: usize) -> Option<&'static str> {
+        self.lights
+            .iter()
+            .find(|light| light.index == fixture && self.objects[fixture].kind == Kind::Downlight)
+            .map(|light| light.entity)
+    }
+
+    pub fn bulb_at(&self, view: Perspective, pointer: Vec2) -> Option<usize> {
+        self.lights
+            .iter()
+            .filter(|light| self.objects[light.index].kind == Kind::Downlight)
+            .filter_map(|light| {
+                let (center, radius) = self.marker(view, light.index);
+                let distance = center.distance(pointer);
+                (distance <= radius.max(13.0)).then_some((light.index, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index)
+    }
+
+    pub fn lit_bulbs(&self) -> impl Iterator<Item = (usize, &Object)> {
+        self.light_fixtures().filter_map(|index| {
+            let bulb = &self.objects[index];
+            (bulb.kind == Kind::Downlight && bulb.emission > 0.001).then_some((index, bulb))
+        })
+    }
+
     /// The windows, then the controlled fixtures.
     pub fn light_sources(&self) -> impl Iterator<Item = &Object> {
         let windows = self.objects.iter().filter(|item| item.kind == Kind::Window);
@@ -178,7 +211,9 @@ impl Scene {
     pub fn control_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
         let lights = self.lights.iter().filter_map(|light| Some((light.index, light.entity, light.dimmable?)));
         let fans = Purifier::ALL.into_iter().filter(|&fan| self.home.fans[fan as usize].available());
+        let tower = self.home.tower_fan.available().then(|| self.locate(Kind::TowerFan)).flatten();
         lights
+            .chain(tower.map(|index| (index, TOWER_FAN, true)))
             .chain(fans.filter_map(|fan| Some((self.purifier(fan)?, fan.entity(), true))))
             .filter_map(|control| {
                 let (center, radius) = self.marker(view, control.0);
@@ -197,14 +232,16 @@ impl Scene {
         (center, radius * scale)
     }
 
-    /// Airflow from the heater and each purifier.
-    pub fn airflow(&self) -> Vec3 {
-        let [lounge, bedroom] = self.home.fans.map(|fan| fan.level.unwrap_or_default());
-        Vec3::new(f32::from(u8::from(self.home.heater.heating())), lounge, bedroom)
+    /// Airflow from the heater, both purifiers, and the tower fan.
+    pub fn airflow(&self) -> Vec4 {
+        let speed = |fan: Fan| fan.level.unwrap_or(if fan.auto { 0.33 } else { 0.0 });
+        let [lounge, bedroom] = self.home.fans.map(speed);
+        Vec4::new(f32::from(u8::from(self.home.heater.heating())), lounge, bedroom, speed(self.home.tower_fan))
     }
 
     pub fn sync_home(&mut self, snapshot: &Snapshot) {
-        for ((curve, old), new) in self.air_curves.iter_mut().zip(&self.home.air).zip(&snapshot.air) {
+        for ((curve, old), new) in self.air_curves.iter_mut().zip(self.home.air_readings()).zip(snapshot.air_readings())
+        {
             if old.history != new.history {
                 *curve = history::curve(new.history.as_deref().unwrap_or_default());
             }

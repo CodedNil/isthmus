@@ -1,12 +1,16 @@
 //! Map overlays and their shared labels and history cards.
 use super::{Frame, camera::Perspective, scene::Scene};
-use crate::{floor_plan::RoomId, net::Purifier};
+use crate::{
+    floor_plan::RoomId,
+    net::{AirMonitor, Purifier},
+};
 use dimmer::LightDimmer;
 use isthmus_2d::prelude::*;
 
 pub mod air_quality;
 pub mod airflow;
 pub mod badges;
+pub mod bulbs;
 pub mod dimmer;
 pub mod forecast;
 pub mod heater;
@@ -14,6 +18,7 @@ pub mod history;
 pub mod monitor;
 pub mod power;
 pub mod presence;
+pub mod tower_fan;
 
 /// A card that fades in under the pointer, with the time on its plot that is being inspected.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -39,11 +44,13 @@ pub struct Overlays {
     pub room_glow: [f32; RoomId::ALL.len()],
     pub power: Readout,
     pub purifier: (Purifier, Readout),
-    pub monitor: Readout,
+    pub monitor: (AirMonitor, Readout),
     pub dimmer: LightDimmer,
-    /// Strength of the heater's and each purifier's plume.
-    pub airflow: Vec3,
-    pub airflow_phase: Vec2,
+    pub light_history: Option<usize>,
+    /// Strength of the heater's, purifiers', and tower fan's plumes.
+    pub airflow: Vec4,
+    pub airflow_phase: Vec3,
+    pub tower_sweep: f32,
 }
 
 impl Default for Overlays {
@@ -52,10 +59,12 @@ impl Default for Overlays {
             room_glow: [0.0; _],
             power: Readout::default(),
             purifier: (Purifier::Lounge, Readout::default()),
-            monitor: Readout::default(),
+            monitor: (AirMonitor::Bedroom, Readout::default()),
             dimmer: LightDimmer::default(),
-            airflow: Vec3::ZERO,
-            airflow_phase: Vec2::ZERO,
+            light_history: None,
+            airflow: Vec4::ZERO,
+            airflow_phase: Vec3::ZERO,
+            tower_sweep: 0.0,
         }
     }
 }
@@ -83,6 +92,7 @@ impl Overlays {
             .map_or(pinned, |(point, graph)| Some(graph.time_at(point)));
         self.power.fade(self.power.pinned || over_graph.is_some() || over_meter, dt / 0.24);
         let pointer = pointer.filter(|_| !self.power.pinned && over_graph.is_none());
+        self.light_history = pointer.and_then(|point| scene.bulb_at(camera, point));
         air_quality::advance(&mut self.purifier, scene, camera, pointer, dt);
     }
 }

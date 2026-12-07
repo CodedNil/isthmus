@@ -69,8 +69,20 @@ pub(super) fn shade(
         );
     }
 
-    // Visit near surfaces first so opaque furniture hides expensive materials behind it.
     let mut layers = [Surface::EMPTY; 2];
+    // The wall runs partition one cap. Add their antialias coverage at shared edges.
+    if wall_cap > 0.0 {
+        let shade = 1.0 + 0.15 * (bevel.y.min(1.0) - bevel.x.min(1.0));
+        let cap = Surface {
+            color: surface::wall_top(cap_point, pixel, exterior_cap / wall_cap) * shade,
+            alpha: wall_cap.min(1.0),
+            height: WALL_TOP,
+            ..Surface::EMPTY
+        };
+        insert_layer(&mut layers, cap, true);
+    }
+
+    // Visit near surfaces first so opaque furniture hides expensive materials behind it.
     let mut glass = Surface::EMPTY;
     let mut offset = range.y;
     while offset > wall_end {
@@ -93,17 +105,6 @@ pub(super) fn shade(
         }
     }
 
-    // The wall runs partition one cap. Add their antialias coverage at shared edges.
-    if wall_cap > 0.0 {
-        let shade = 1.0 + 0.15 * (bevel.y.min(1.0) - bevel.x.min(1.0));
-        let cap = Surface {
-            color: surface::wall_top(cap_point, pixel, exterior_cap / wall_cap) * shade,
-            alpha: wall_cap.min(1.0),
-            height: WALL_TOP,
-            ..Surface::EMPTY
-        };
-        insert_layer(&mut layers, cap, true);
-    }
     let [foreground, behind] = layers;
 
     let mut floor = Vec3::ZERO;
@@ -200,20 +201,28 @@ pub(super) fn shade(
     color.extend(background)
 }
 
-pub(super) fn background(map: Map, house_bounds: Rect, point: Vec2, pixel: f32, globals: Globals) -> Vec3 {
+fn weather_fade(house_bounds: Rect, point: Vec2) -> f32 {
+    let distance = (house_bounds.min - point).max(point - house_bounds.max).max(Vec2::ZERO).length();
+    distance.smoothstep(0.0, 2.0)
+}
+
+pub(super) fn sky_field(house_bounds: Rect, point: Vec2, globals: Globals) -> Vec3 {
+    weather::sky_field(
+        globals.weather_time,
+        point - house_bounds.center(),
+        weather::sky_phase(globals.sun.direction.z),
+        globals.weather,
+        weather_fade(house_bounds, point),
+    )
+}
+
+pub(super) fn background(map: Map, house_bounds: Rect, point: Vec2, pixel: f32, globals: Globals, sky: Vec3) -> Vec3 {
     let falloff = ((map.uv(point) - 0.5) * vec2(1.3, 0.9)).length_squared();
     let shade = 0.55 + 0.45 / (1.0 + falloff);
     let grid = ((point + 0.5).fract_gl() - 0.5).abs().min_element();
     let grid = surface::coverage(grid - 0.0028, pixel) * (1.0 - pixel * 32.0).clamp(0.0, 1.0);
-    let distance = (house_bounds.min - point).max(point - house_bounds.max).max(Vec2::ZERO).length();
-    let fade = distance.smoothstep(0.0, 2.0);
-    let sky = weather::scene(
-        globals.weather_time,
-        point - house_bounds.center(),
-        pixel,
-        weather::sky_phase(globals.sun.direction.z),
-        globals.weather,
-        fade,
-    );
+    let fade = weather_fade(house_bounds, point);
+    let sky =
+        weather::precipitation(sky, globals.weather_time, point - house_bounds.center(), pixel, globals.weather, fade);
     (vec3(0.012, 0.018, 0.026) + sky * 0.48) * shade + vec3(0.016, 0.021, 0.022) * grid * (1.0 - 0.55 * fade)
 }

@@ -36,7 +36,7 @@ impl Trace {
 }
 
 fn floor(scene: &Scene, camera: Perspective) -> Option<Rect> {
-    let floor = camera.project_rect(scene.meter_room()?.bounds);
+    let floor = camera.project_rect(scene.meter_room()?.bounds, 0.0);
     Some(floor.expanded(-(camera.project(Vec2::ZERO, 0.0).1 * 0.06).max(2.0)))
 }
 
@@ -62,7 +62,7 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
     let energy = scene.home.energy;
     let Some(floor) = floor(scene, camera).filter(|_| energy != EnergyReadings::default()) else { return };
     let opacity: f32 = overlays.power.opacity();
-    if opacity < 1.0 && !floor.is_empty() && !floor.intersection(camera.screen()).is_empty() {
+    if opacity < 1.0 && !floor.is_empty() {
         let usage = energy.today_kwh.map_or_else(|| "— kWh".into(), |v| format!("{v:.1} kWh"));
         let cost = energy.today_gbp.map_or_else(|| "£—".into(), |v| format!("£{v:.2}"));
         let mut readings = vec![watts(energy.watts, "— W")];

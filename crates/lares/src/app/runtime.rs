@@ -6,17 +6,13 @@ use crate::{
     home,
     net::{client, outdoor},
     render::{
-        Globals, Renderer,
-        light::sun::utc_now,
-        overlay::{Overlays, airflow},
-        plan::View,
-        scene::Scene,
-        weather::WeatherCondition,
+        Globals, Renderer, light::sun::utc_now, overlay::Overlays, plan::View, scene::Scene, weather::WeatherCondition,
     },
 };
 use isthmus::{
     RenderError, SurfaceHandle, Window,
-    glam::{Vec2, Vec3, Vec3Swizzles as _},
+    glam::{Vec2, Vec3, Vec4, Vec4Swizzles as _},
+    vk::{PhysicalDeviceProperties, PhysicalDeviceType},
 };
 use std::{
     error::Error,
@@ -41,8 +37,7 @@ pub struct Runtime {
     connection: client::Connection,
     weather: watch::Receiver<Option<Arc<outdoor::Forecast>>>,
     animation_started: Instant,
-    airflow: Vec3,
-    airflow_phase: Vec2,
+    airflow_phase: Vec3,
     last_rendered: Option<(FrameStamp, u64)>,
     last_frame: Instant,
 }
@@ -78,11 +73,13 @@ impl Runtime {
     pub fn new(window: impl Window, size: [u32; 2], cache: Option<PathBuf>) -> Result<Self, Box<dyn Error>> {
         let mut connection = client::subscribe();
         let mut weather = outdoor::subscribe();
-        let (mut gpu, surface) = match cache {
-            Some(cache) => Renderer::new_with_pipeline_cache(window, size, cache)?,
-            None => Renderer::new(window, size)?,
+        let accepts = |adapter: &PhysicalDeviceProperties| {
+            matches!(adapter.device_type, PhysicalDeviceType::DISCRETE_GPU | PhysicalDeviceType::INTEGRATED_GPU)
         };
-        let mut app = App::new(Scene::new(&home::rooms(), utc_now()));
+        let (mut gpu, surface) = Renderer::new_with_adapter_filter_and_cache(window, size, accepts, cache)
+            .map_err(|error| format!("Could not start the Lares hardware Vulkan renderer: {error}"))?;
+        let mut app =
+            App::new(Scene::new(&home::rooms(), utc_now()), Vec2::from_array(size.map(|pixels| pixels as f32)));
         // Use data that arrived during GPU setup in the first visible frame.
         app.scene.sync_home(&connection.lights.borrow_and_update());
         app.scene.advance_lights(f32::INFINITY);
@@ -98,8 +95,7 @@ impl Runtime {
             connection,
             weather,
             animation_started: now,
-            airflow: Vec3::ZERO,
-            airflow_phase: Vec2::ZERO,
+            airflow_phase: Vec3::ZERO,
             last_rendered: None,
             last_frame: now,
         })
@@ -116,10 +112,8 @@ impl Runtime {
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
         self.send_commands();
-        self.gpu.resize(self.surface, size);
-
         let app = &mut self.app;
-        app.viewport = Vec2::from_array(size.map(|value| value as f32));
+        app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
         consume(&mut self.connection.tracks, |tracks| app.presence.ingest(tracks));
         // Anything that fades or glides needs another frame even if this one matches the last.
         let mut changed = app.scene.advance_lights(elapsed);
@@ -129,19 +123,21 @@ impl Runtime {
         app.scene.update_time(utc_now());
         app.advance(started, elapsed);
 
-        let camera = app.view();
+        let camera = app.view;
         let step = elapsed.min(0.1);
-        let air_step = Vec3::splat(step / 0.42);
-        self.airflow += (app.scene.airflow() - self.airflow).clamp(-air_step, air_step);
-        self.airflow_phase = (self.airflow_phase + (self.airflow.yz() * 16.0 + 7.0) * step) % (TAU * 100.0);
-        app.overlays.airflow = airflow::visible_levels(&app.scene, camera, self.airflow);
+        let fade_step = step / 0.42;
+        let air_step = Vec4::splat(fade_step);
+        let sweep = f32::from(u8::from(app.scene.home.tower_oscillation() == Some(true)));
+        app.overlays.tower_sweep += (sweep - app.overlays.tower_sweep).clamp(-fade_step, fade_step);
+        let airflow = &mut app.overlays.airflow;
+        *airflow += (app.scene.airflow() - *airflow).clamp(-air_step, air_step);
+        self.airflow_phase = (self.airflow_phase + (airflow.yzw() * 16.0 + 7.0) * step) % (TAU * 100.0);
 
         let weather = app.scene.forecast.as_ref().map(|forecast| forecast.current).unwrap_or_default();
-        let weather_visible = {
-            let [top_left, bottom_right] = [Vec2::ZERO, camera.viewport].map(|corner| camera.sightline(corner).0);
-            !(app.scene.bounds.contains(top_left) && app.scene.bounds.contains(bottom_right))
-        };
-        let animated = weather != WeatherCondition::default() && weather_visible || app.overlays.airflow != Vec3::ZERO;
+        let animated = weather != WeatherCondition::default()
+            || *airflow != Vec4::ZERO
+            || app.overlays.tower_sweep > 0.0
+            || app.scene.lit_bulbs().next().is_some();
         let tick = Duration::from_millis(ANIMATION_TICK_MS);
         let animation_tick =
             if animated { (started - self.animation_started).as_millis() as u64 / ANIMATION_TICK_MS } else { 0 };
@@ -160,6 +156,7 @@ impl Runtime {
         if !changed && self.last_rendered.as_ref().is_some_and(|(_, tick)| *tick == animation_tick) {
             return Ok(true);
         }
+        self.gpu.resize(self.surface, size);
         prepare();
         let globals = Globals { weather_time: animation_tick as f32 * tick.as_secs_f32(), ..globals };
         let overlays = Overlays { airflow_phase: self.airflow_phase, ..app.overlays };

@@ -519,14 +519,6 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             color *= 1.0 - inset * radiator_flutes(p.x, pixel) * 0.23;
         }
         Kind::Boiler => color += Vec3::splat(0.09) * band(distance + 0.018, 0.0036, pixel),
-        Kind::TowerFan => {
-            let center = vec2(0.0, -0.018);
-            color = fixtures::coat(color, [
-                (inset(center, vec2(0.075, 0.036), 0.013), vec3(0.30, 0.34, 0.36)),
-                (circle(center, 0.009), vec3(0.69, 0.70, 0.69)),
-                (circle(vec2(0.023, -0.018), 0.003), vec3(0.19, 0.42, 0.32)),
-            ]);
-        }
         Kind::DeskHeater => {
             let rim = band(distance + 0.009, 0.002, pixel);
             color += vec3(0.17, 0.18, 0.20) * rim;

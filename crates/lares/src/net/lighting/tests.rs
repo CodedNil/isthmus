@@ -28,17 +28,24 @@ fn map_rooms_and_lounge_halves() {
 
 #[test]
 fn position_and_health_are_independent() {
+    use crate::net::tracks::Sensor;
     use Reading::{Empty, Occupied, Unknown};
     let origin = RoomId::plan_origin();
     let now = Instant::now();
     let track = |id, x, y| Track { id, position: vec2(x - origin.x, origin.y - y), height: None };
     let frame = Frame {
         tracks: vec![track(1, -4.2, 1.5), track(2, -2.5, -0.8)],
-        seen: vec![now, now],
+        seen: vec![(now, Detection { sensor: Sensor::Kitchen, position: Vec2::ZERO }); 2],
         coverage: [Coverage::Tracking(now), Coverage::Empty(now + Duration::from_secs(30)), Coverage::Unknown],
     };
-    assert_eq!(readings(&frame, origin, now, now), [Unknown, Occupied(now), Occupied(now), Empty, Unknown]);
-    assert_eq!(readings(&frame, origin, now, now + STALE), [Unknown; 5]);
+    assert_eq!(readings(&frame, origin, now, now).map(|(reading, _)| reading), [
+        Unknown,
+        Occupied(now),
+        Occupied(now),
+        Empty,
+        Unknown
+    ]);
+    assert_eq!(readings(&frame, origin, now, now + STALE).map(|(reading, _)| reading), [Unknown; 5]);
 }
 
 #[test]

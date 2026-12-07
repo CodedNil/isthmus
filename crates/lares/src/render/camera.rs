@@ -1,66 +1,65 @@
-//! A perspective camera pointed straight down at the floor plan.
+//! A fixed perspective that fits the floor plan to the window.
+use super::surface::WALL_TOP;
 use isthmus_2d::prelude::*;
 
-const MAX_FIT_SCALE: f32 = 1.45;
-const FOCAL_FACTOR: f32 = 1.35;
+const FOCAL_FACTOR: f32 = 1.7;
 
-#[derive(Clone, Copy, PartialEq)]
-pub struct Camera {
-    pub target: Vec2,
-    /// Vertical span in metres at the plan's native aspect ratio.
-    pub distance: f32,
-    plan_aspect: f32,
-    max_distance: f32,
-}
-
-impl Camera {
-    pub fn fit(bounds: Rect) -> Self {
-        let size = bounds.size();
-        let distance = size.y * 1.27;
-        Self { target: bounds.center(), distance, plan_aspect: size.x / size.y, max_distance: distance * MAX_FIT_SCALE }
-    }
-
-    pub fn perspective(self, viewport: Vec2) -> Perspective {
-        let scale = self.distance / viewport.y.max(1.0).min(viewport.x.max(1.0) / self.plan_aspect);
-        let height = scale * viewport.max_element().max(1.0) * FOCAL_FACTOR;
-        Perspective { target: self.target, scale, height, viewport }
-    }
-
-    pub fn pan(&mut self, from: Vec2, to: Vec2, viewport: Vec2) {
-        self.target += (from - to) * self.perspective(viewport).scale;
-    }
-
-    pub fn zoom(&mut self, amount: f32) {
-        self.distance = (self.distance * (amount * 0.12).exp()).clamp(1.0, self.max_distance);
-    }
-}
-
-/// The camera over a viewport, between pixels and metres on the plan.
 #[derive(Clone, Copy, PartialEq, ShaderData)]
 pub struct Perspective {
-    target: Vec2,
+    center: Vec2,
+    origin: Vec2,
+    /// The plan's positive x axis on screen, quarter-turned in portrait.
+    axis: Vec2,
     /// Metres per pixel on the floor.
     scale: f32,
-    /// Height of the camera above the floor.
     height: f32,
     pub viewport: Vec2,
 }
 
 impl Perspective {
+    pub fn fit(bounds: Rect, viewport: Vec2) -> Self {
+        let viewport = viewport.max(Vec2::ONE);
+        let size = bounds.size().max(Vec2::splat(0.01));
+        let rotated = viewport.y > viewport.x;
+        let axis = if rotated { Vec2::NEG_Y } else { Vec2::X };
+        let size_on_screen = if rotated { vec2(size.y, size.x) } else { size };
+        let short_side = viewport.min_element();
+        let edge = (short_side * 0.035).min(32.0);
+        // Leave room above the walls for both forecast rows even while weather is loading.
+        let top = if viewport.x >= 270.0 && viewport.y >= 240.0 { edge + 74.0 } else { edge };
+        let available = viewport - vec2(2.0 * edge, top + edge);
+        let height = WALL_TOP + size.max_element() * FOCAL_FACTOR;
+        let scale = (size_on_screen / available).max_element() / (1.0 - WALL_TOP / height);
+        let origin = vec2(viewport.x * 0.5, top + available.y * 0.5);
+        Self { center: bounds.center(), origin, axis, scale, height, viewport }
+    }
+
     /// Plan point beneath the pixel, the height sweep along its sightline, and local antialiasing width.
     pub fn sightline(self, pixel: Vec2) -> (Vec2, Vec2, f32) {
-        let ground = (pixel - self.viewport * 0.5) * self.scale;
-        (self.target + ground, ground / self.height, self.scale)
+        let offset = (pixel - self.origin) * self.scale;
+        let ground = vec2(offset.dot(self.axis), offset.dot(self.axis.perp()));
+        (self.center + ground, ground / self.height, self.scale)
+    }
+
+    pub fn direction(self, offset: Vec2) -> Vec2 {
+        self.axis * offset.x + self.axis.perp() * offset.y
     }
 
     /// The pixel over a plan point at some height, and the pixels per metre there.
     pub fn project(self, point: Vec2, height: f32) -> (Vec2, f32) {
         let scale = (self.scale * (1.0 - height / self.height)).recip();
-        (self.viewport * 0.5 + (point - self.target) * scale, scale)
+        (self.origin + self.direction(point - self.center) * scale, scale)
     }
 
-    pub fn project_rect(self, rect: Rect) -> Rect {
-        Rect::new(self.project(rect.min, 0.0).0, self.project(rect.max, 0.0).0)
+    pub fn project_rect(self, rect: Rect, height: f32) -> Rect {
+        let a = self.project(rect.min, height).0;
+        let b = self.project(rect.max, height).0;
+        Rect::new(a.min(b), a.max(b))
+    }
+
+    /// Orients a footprint's dimensions to match the plan.
+    pub fn footprint(self, size: Vec2) -> Vec2 {
+        self.direction(size).abs()
     }
 
     pub const fn screen(self) -> Rect {
@@ -73,16 +72,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projection_and_pan() {
-        let viewport = vec2(820.0, 1280.0);
-        let mut camera = Camera::fit(Rect::new(vec2(-5.0, -3.0), vec2(6.0, 4.0)));
-        let (from, to) = (vec2(250.0, 890.0), vec2(370.0, 829.0));
-        let view = camera.perspective(viewport);
-        let (anchor, sweep, _) = view.sightline(from);
-        assert!(view.project(anchor, 0.0).0.distance(from) < 0.001);
-        assert!(sweep.x < 0.0 && sweep.y > 0.0);
-        assert_eq!(view.sightline(viewport * 0.5).1, Vec2::ZERO);
-        camera.pan(from, to, viewport);
-        assert!(camera.perspective(viewport).sightline(to).0.distance(anchor) < 0.001);
+    fn fits_and_rotates_with_the_viewport() {
+        let bounds = Rect::new(vec2(-5.0, -3.0), vec2(6.0, 4.0));
+        for (viewport, axis) in [
+            (vec2(1280.0, 820.0), Vec2::X),
+            (vec2(820.0, 1280.0), Vec2::NEG_Y),
+            (vec2(820.0, 820.0), Vec2::X),
+            (vec2(390.0, 844.0), Vec2::NEG_Y),
+            (vec2(844.0, 390.0), Vec2::X),
+        ] {
+            let view = Perspective::fit(bounds, viewport);
+            let roof = view.project_rect(bounds, WALL_TOP);
+            assert!(view.screen().contains(roof.min) && view.screen().contains(roof.max));
+            assert!(roof.min.y >= 80.0);
+            assert!((roof.center().x - viewport.x * 0.5).abs() < 0.001);
+            let from = view.project(bounds.center(), WALL_TOP).0;
+            let to = view.project(bounds.center() + Vec2::X, WALL_TOP).0;
+            assert!((to - from).normalize().distance(axis) < 0.001);
+
+            let pixel = viewport * vec2(0.31, 0.67);
+            let (ground, sweep, _) = view.sightline(pixel);
+            for height in [0.0, WALL_TOP] {
+                assert!(view.project(ground - sweep * height, height).0.distance(pixel) < 0.001);
+            }
+        }
     }
 }

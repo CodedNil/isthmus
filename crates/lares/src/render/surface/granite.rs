@@ -4,7 +4,7 @@ use crate::home::Kind;
 use core::f32::consts::PI;
 use isthmus::prelude::*;
 
-// Jittered, faceted grains in physical units. Fade out unresolved grains as the view zooms out.
+// Jittered, faceted grains in physical units. Fade out grains smaller than a pixel.
 fn grains(point: Vec2, period: f32, size: f32, pixel: f32) -> Vec4 {
     let footprint = pixel / period;
     let filter = (1.0 - footprint * 1.75).clamp(0.0, 1.0);
@@ -52,7 +52,7 @@ pub fn sample(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f32) ->
     let mut albedo = base.lerp(crystal, mineral.x * 0.79);
     albedo += vec3(0.063, 0.061, 0.055) * (dust.x * dust.y.powi(3));
 
-    // Sparse, bigger mica grains keep a readable footprint at plan zoom.
+    // Sparse, bigger mica grains stay visible at floor-plan scale.
     let flake = grains(point.rotate(vec2(0.8, -0.6)) - 2.4, 0.034, 0.45, pixel);
     let mica_mask = flake.x * coverage(0.78 - flake.y, 0.22);
     let half = glint_direction(lean);

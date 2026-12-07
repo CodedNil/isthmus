@@ -134,9 +134,8 @@ fn clouds(point: Vec2, phase: Vec3, weather: WeatherCondition) -> (Vec3, f32, f3
     (tint, cover * weather.cloud.smoothstep(0.0, 0.4), billows)
 }
 
-pub fn scene(time: f32, point: Vec2, pixel: f32, phase: Vec3, weather: WeatherCondition, fade: f32) -> Vec3 {
+pub fn sky_field(time: f32, point: Vec2, phase: Vec3, weather: WeatherCondition, fade: f32) -> Vec3 {
     let haze = fade * (2.0 - fade);
-    let particles = fade * fade;
     // Broad sky colour under the grid, with the static tint of overcast conditions.
     let mut color = sky(0.36 + 0.22 * (1.0 - point.length() * 0.10).saturate(), phase);
     let overcast = vec3(0.13, 0.17, 0.23).lerp(vec3(0.37, 0.48, 0.56), phase.x);
@@ -151,6 +150,18 @@ pub fn scene(time: f32, point: Vec2, pixel: f32, phase: Vec3, weather: WeatherCo
         let banks = 0.5 + simplex_noise(point * 0.18 + vec2(time * 0.015, 12.0)) * 0.5;
         color = color.lerp(vec3(0.52, 0.60, 0.64), weather.fog * haze * (0.34 + banks * 0.30));
     }
+    color
+}
+
+pub fn precipitation(
+    mut color: Vec3,
+    time: f32,
+    point: Vec2,
+    pixel: f32,
+    weather: WeatherCondition,
+    fade: f32,
+) -> Vec3 {
+    let particles = fade * fade;
     if particles > VISIBLE_ALPHA {
         let rain = rain_impacts(point * 76.0, time, pixel * 76.0, weather.rain);
         let snow = flakes(point * 76.0, time, pixel * 76.0, weather.snow, false);

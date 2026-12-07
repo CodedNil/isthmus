@@ -238,13 +238,6 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
                     let grille = radiator_flutes(local.x, pixel) * facing.abs();
                     mark.color * (0.96 - grille * 0.24)
                 }
-                Kind::TowerFan => {
-                    let grille = coverage((0.75 - facing) * 0.09, pixel)
-                        * coverage(((height - 0.56).abs() - 0.32) * HEIGHT_SCALE, pixel);
-                    let slat = ((local.x / 0.009).fract_gl() - 0.5).abs() * 0.009;
-                    let slot = coverage(slat - 0.0016, pixel);
-                    mark.color.lerp(vec3(0.50, 0.54, 0.54), grille * (0.42 + slot * 0.58))
-                }
                 Kind::DeskHeater => {
                     let front = normal.dot(mark.quad.axis).max(0.0);
                     let slot = ((world_height / 0.014).fract_gl() - 0.5).abs();

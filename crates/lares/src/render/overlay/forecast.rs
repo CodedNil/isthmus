@@ -1,4 +1,4 @@
-//! Two map-anchored forecast rows above the entry.
+//! Two forecast rows in the margin above the plan.
 use super::{Frame, draw_text, fit_line};
 use crate::{
     home::Kind,
@@ -18,15 +18,16 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
     let entry = scene.movers.iter().map(|mover| mover.pose(0.0)).find(|door| door.kind == Kind::EntryDoor);
     let (Some(entry), Some(forecast)) = (entry, &scene.forecast) else { return };
     let viewport = camera.viewport;
-    let anchor = camera.project(vec2(entry.pos.x, scene.bounds.min.y), WALL_TOP).0;
-    if !(0.0..=viewport.x).contains(&anchor.x) || !(80.0..=viewport.y).contains(&anchor.y) || viewport.x < 270.0 {
+    let roof = camera.project_rect(scene.bounds, WALL_TOP);
+    if roof.min.y < 80.0 || viewport.x < 270.0 {
         return;
     }
 
     let width = (viewport.x - 24.0).min(384.0);
-    let x = anchor.x.clamp(12.0 + width * 0.5, viewport.x - 12.0 - width * 0.5);
-    let height = ((anchor.y - 22.0) * 0.5).min(50.0);
-    let bottom = anchor.y - 10.0;
+    let x =
+        camera.project(entry.pos.truncate(), WALL_TOP).0.x.clamp(12.0 + width * 0.5, viewport.x - 12.0 - width * 0.5);
+    let height = ((roof.min.y - 22.0) * 0.5).min(50.0);
+    let bottom = roof.min.y - 10.0;
     for (row, slots) in [&forecast.today[..], &forecast.week[..]].into_iter().enumerate() {
         let y = bottom - height * 0.5 - row as f32 * (height + 6.0);
         draw_row(frame, Rect::from_center_size(vec2(x, y), vec2(width, height)), slots);

@@ -15,7 +15,9 @@ pub mod server;
 pub mod tracks;
 mod websocket;
 
+pub const LIGHT_HISTORY_LIMIT: usize = 8;
 pub const POWER_BUCKETS: usize = 144;
+pub const TOWER_FAN: &str = "fan.tower_fan";
 const LOCAL_ADDRESS: &str = "127.0.0.1:8765";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -40,9 +42,34 @@ pub struct Snapshot {
     pub bin_days: [Option<u16>; 2],
     /// Indexed by `Purifier`.
     pub fans: [Fan; 2],
-    /// Indexed by `AirSensor`.
+    /// Purifier readings and the bedroom monitor, in their original wire order.
     pub air: [SensorReading; 6],
+    /// Kitchen and lounge readings. Older servers omit this field.
+    #[serde(default)]
+    pub extra_air: [SensorReading; 8],
+    #[serde(default)]
+    pub tower_fan: Fan,
+    #[serde(default)]
+    pub tower_fan_oscillating: Option<bool>,
     pub power_history: Option<Vec<Option<f32>>>,
+    #[serde(default)]
+    pub light_history: BTreeMap<String, Vec<LightEvent>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LightEvent {
+    pub time: i64,
+    pub on: bool,
+    pub trigger: LightTrigger,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum LightTrigger {
+    Auto { detection: Option<tracks::Detection> },
+    Remote,
+    HomeAssistant,
+    Lares,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -53,6 +80,16 @@ pub struct Fan {
 }
 
 impl Fan {
+    #[cfg(feature = "client")]
+    pub fn snap(level: f32, steps: u8) -> f32 {
+        let steps = f32::from(steps);
+        (level * steps).round() / steps
+    }
+
+    pub fn running(self) -> bool {
+        self.auto || self.level.is_some_and(|level| level > 0.0)
+    }
+
     pub const fn available(self) -> bool {
         self.auto || self.level.is_some()
     }
@@ -70,27 +107,69 @@ pub struct SensorReading {
     pub history: Option<Vec<HistorySample>>,
 }
 
-/// The particle sensor in each purifier, in `Purifier` order, then the bedroom air monitor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AirSensor {
-    LoungePurifier,
-    BedroomPurifier,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirMonitor {
+    Bedroom,
+    Kitchen,
+    Lounge,
+}
+
+impl AirMonitor {
+    pub const ALL: [Self; 3] = [Self::Bedroom, Self::Kitchen, Self::Lounge];
+}
+
+#[derive(Clone, Copy)]
+pub enum AirMetric {
     Particles,
     Temperature,
     Humidity,
     Voc,
+    CarbonDioxide,
 }
 
-#[cfg(feature = "server")]
+#[derive(Clone, Copy)]
+pub enum AirSensor {
+    Purifier(Purifier),
+    Monitor(AirMonitor, AirMetric),
+}
+
 impl AirSensor {
-    const ALL: [(Self, &str); 6] = [
-        (Self::LoungePurifier, "sensor.lounge_starkvind_purifier_table_pm2_5"),
-        (Self::BedroomPurifier, "sensor.bedroom_starkvind_purifier_pm2_5"),
-        (Self::Particles, "sensor.vindstyrka_air_sensor_bedroom_pm2_5"),
-        (Self::Temperature, "sensor.vindstyrka_air_sensor_bedroom_temperature"),
-        (Self::Humidity, "sensor.vindstyrka_air_sensor_bedroom_humidity"),
-        (Self::Voc, "sensor.vindstyrka_air_sensor_bedroom_voc_index"),
-    ];
+    pub const COUNT: usize = 2 + 4 * AirMonitor::ALL.len();
+    #[cfg(feature = "server")]
+    pub const ENTITIES: [(Self, &str); Self::COUNT] = {
+        use AirMetric::{CarbonDioxide, Humidity, Particles, Temperature, Voc};
+        use AirMonitor::{Bedroom, Kitchen, Lounge};
+        use AirSensor::Monitor;
+        [
+            (Self::Purifier(Purifier::Lounge), "sensor.lounge_starkvind_purifier_table_pm2_5"),
+            (Self::Purifier(Purifier::Bedroom), "sensor.bedroom_starkvind_purifier_pm2_5"),
+            (Monitor(Bedroom, Particles), "sensor.vindstyrka_air_sensor_bedroom_pm2_5"),
+            (Monitor(Bedroom, Temperature), "sensor.vindstyrka_air_sensor_bedroom_temperature"),
+            (Monitor(Bedroom, Humidity), "sensor.vindstyrka_air_sensor_bedroom_humidity"),
+            (Monitor(Bedroom, Voc), "sensor.vindstyrka_air_sensor_bedroom_voc_index"),
+            (Monitor(Kitchen, Particles), "sensor.vindstyrka_air_sensor_kitchen_pm2_5"),
+            (Monitor(Kitchen, Temperature), "sensor.vindstyrka_air_sensor_kitchen_temperature"),
+            (Monitor(Kitchen, Humidity), "sensor.vindstyrka_air_sensor_kitchen_humidity"),
+            (Monitor(Kitchen, Voc), "sensor.vindstyrka_air_sensor_kitchen_voc_index"),
+            (Monitor(Lounge, Particles), "sensor.alpstuga_air_quality_monitor_pm2_5"),
+            (Monitor(Lounge, Temperature), "sensor.alpstuga_air_quality_monitor_temperature"),
+            (Monitor(Lounge, Humidity), "sensor.alpstuga_air_quality_monitor_humidity"),
+            (Monitor(Lounge, CarbonDioxide), "sensor.alpstuga_air_quality_monitor_carbon_dioxide"),
+        ]
+    };
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Purifier(room) => room as usize,
+            Self::Monitor(room, metric) => {
+                2 + room as usize * 4
+                    + match metric {
+                        AirMetric::CarbonDioxide => AirMetric::Voc as usize,
+                        _ => metric as usize,
+                    }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,20 +188,8 @@ impl Purifier {
         }
     }
 
-    #[cfg(feature = "client")]
-    pub const fn sensor(self) -> AirSensor {
-        match self {
-            Self::Lounge => AirSensor::LoungePurifier,
-            Self::Bedroom => AirSensor::BedroomPurifier,
-        }
-    }
-
     pub fn from_entity(entity: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|fan| fan.entity() == entity)
-    }
-
-    pub fn snap(level: f32) -> f32 {
-        (level * 10.0).round() / 10.0
     }
 }
 
@@ -146,6 +213,35 @@ pub struct EnergyReadings {
 }
 
 impl Snapshot {
+    pub fn tower_oscillation(&self) -> Option<bool> {
+        self.tower_fan_oscillating.filter(|_| self.tower_fan.running())
+    }
+
+    pub fn fan(&self, entity: &str) -> Option<(Fan, u8)> {
+        if entity == TOWER_FAN {
+            Some((self.tower_fan, 9))
+        } else {
+            Purifier::from_entity(entity).map(|fan| (self.fans[fan as usize], 10))
+        }
+    }
+
+    #[cfg(feature = "client")]
+    pub fn air_readings(&self) -> impl Iterator<Item = &SensorReading> {
+        self.air.iter().chain(&self.extra_air)
+    }
+
+    #[cfg(any(feature = "client", test))]
+    pub const fn air_reading(&self, sensor: AirSensor) -> &SensorReading {
+        let index = sensor.index();
+        if index < self.air.len() { &self.air[index] } else { &self.extra_air[index - self.air.len()] }
+    }
+
+    #[cfg(feature = "server")]
+    const fn air_reading_mut(&mut self, sensor: AirSensor) -> &mut SensorReading {
+        let index = sensor.index();
+        if index < self.air.len() { &mut self.air[index] } else { &mut self.extra_air[index - self.air.len()] }
+    }
+
     fn entity<'snapshot>(&'snapshot self, group: &'snapshot str) -> &'snapshot str {
         self.aliases.get(group).map_or(group, String::as_str)
     }
@@ -165,6 +261,7 @@ enum Update<State = Snapshot, Tracks = Vec<tracks::Track>> {
 pub enum Command {
     Level(LevelCommand),
     StopHeater,
+    SetTowerOscillation(bool),
 }
 
 #[derive(Debug, Deserialize, Serialize)]

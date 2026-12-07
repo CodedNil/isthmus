@@ -50,7 +50,14 @@ pub fn room_position(point: Vec2) -> Vec2 {
     ])
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Detection {
+    pub sensor: Sensor,
+    /// Metres in centred floor-plan coordinates.
+    pub position: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Sensor {
     Kitchen,
     Lounge,
@@ -77,8 +84,8 @@ impl Sensor {
 }
 
 #[cfg(feature = "server")]
-pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, T)> {
-    let mut tracks: Vec<(Track, T)> = Vec::new();
+pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, (T, Detection))> {
+    let mut tracks: Vec<(Track, (T, Detection))> = Vec::new();
     let sensors = [(Sensor::Kitchen, 0), (Sensor::Lounge, 1 << 31), (Sensor::Bedroom, 1 << 30)];
     for ((sensor, ids), (source, seen)) in sensors.into_iter().zip(frames) {
         let mut incoming: Vec<_> = source
@@ -107,8 +114,11 @@ pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, T)> {
                 && let Some(other) = incoming[j].take()
             {
                 matched[i] = true;
-                let (track, last) = &mut tracks[i];
-                *last = (*last).max(seen);
+                let (track, (last, detection)) = &mut tracks[i];
+                if seen > *last {
+                    *last = seen;
+                    *detection = Detection { sensor, position: other.position };
+                }
                 track.position = track.position.midpoint(other.position);
                 track.height = match (track.height, other.height) {
                     (Some(a), Some(b)) => Some(vec2(a.x.min(b.x), a.y.max(b.y))),
@@ -116,7 +126,10 @@ pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, T)> {
                 };
             }
         }
-        tracks.extend(incoming.into_iter().flatten().map(|track| (track, seen)));
+        tracks.extend(incoming.into_iter().flatten().map(|track| {
+            let detection = Detection { sensor, position: track.position };
+            (track, (seen, detection))
+        }));
     }
     tracks
 }
@@ -127,7 +140,7 @@ mod tests {
     use super::*;
 
     fn merged(frames: [&[RadarTrack]; 3]) -> Vec<Track> {
-        fuse(frames.map(|tracks| (tracks, ()))).into_iter().map(|(track, ())| track).collect()
+        fuse(frames.map(|tracks| (tracks, ()))).into_iter().map(|(track, _)| track).collect()
     }
 
     #[test]
@@ -140,6 +153,11 @@ mod tests {
         assert_eq!((both.len(), both[0].id), (1, 1));
         assert!(both[0].position.abs_diff_eq(room_position(vec2(-1.62, 1.07)), 0.001));
         assert!(both[0].height.unwrap().abs_diff_eq(vec2(0.7, 1.7), 0.001));
+        let fused = fuse([(&first, 1), (&lounge, 2), (&[], 0)]);
+        let (_, (seen, detection)) = &fused[0];
+        assert_eq!(*seen, 2);
+        assert_eq!(detection.sensor, Sensor::Lounge);
+        assert!(detection.position.abs_diff_eq(Sensor::Lounge.to_plan(vec2(lounge[0].x, lounge[0].y)), 0.001));
         assert_eq!(merged([&first, &[], &[]]).len(), 1);
         assert_eq!(merged([&[], &lounge, &[]]).len(), 1);
     }

@@ -1,4 +1,4 @@
-//! The Android app: a native activity whose window Lares draws into, panned with one finger and zoomed by pinching.
+//! The Android app and its touch controls.
 use super::{App, runtime::Runtime};
 use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
@@ -63,52 +63,21 @@ impl Drop for Logcat {
     }
 }
 
-/// One finger pans; two use their spread to zoom.
-fn touch(app: &mut App, spread: &mut Option<f32>, event: &InputEvent<'_>, viewport: Vec2) {
+fn touch(app: &mut App, event: &InputEvent<'_>) {
     let InputEvent::MotionEvent(motion) = event else { return };
-    let point = |index: usize| {
-        let pointer = motion.pointer_at_index(index);
+    let point = || {
+        let pointer = motion.pointer_at_index(0);
         Vec2::new(pointer.x(), pointer.y())
     };
+    let now = Instant::now();
     match motion.action() {
         MotionAction::Down => {
-            app.pointer_moved(point(0), viewport);
-            app.press(Instant::now());
+            app.pointer_moved(point());
+            app.press(now, true);
         }
-        MotionAction::PointerDown => {
-            app.release(Instant::now(), false);
-            if motion.pointer_count() >= 2 {
-                *spread = Some(point(1).distance(point(0)));
-            }
-        }
-        MotionAction::Move => {
-            if motion.pointer_count() >= 2 {
-                let current = point(1).distance(point(0));
-                if let Some(previous) = spread.replace(current)
-                    && current > 1.0
-                    && previous > 1.0
-                {
-                    // Spreading the fingers brings the camera closer, in proportion.
-                    app.scrolled((previous / current).ln() / 0.12);
-                }
-            } else {
-                app.pointer_moved(point(0), viewport);
-            }
-        }
-        MotionAction::PointerUp => {
-            *spread = None;
-            // The remaining finger carries on panning from where it is.
-            let lifted = motion.pointer_index();
-            let remaining = usize::from(lifted == 0);
-            if motion.pointer_count() > remaining {
-                app.pointer_moved(point(remaining), viewport);
-                app.begin_pan();
-            }
-        }
-        action @ (MotionAction::Up | MotionAction::Cancel) => {
-            *spread = None;
-            app.release(Instant::now(), matches!(action, MotionAction::Up));
-        }
+        MotionAction::Move if motion.pointer_count() == 1 => app.pointer_moved(point()),
+        MotionAction::Up => app.release(now, true),
+        MotionAction::PointerDown | MotionAction::Cancel => app.release(now, false),
         _ => {}
     }
     app.pointer_left();
@@ -134,7 +103,6 @@ fn android_main(app: AndroidApp) {
     let _background = background.enter();
     let mut window: Option<Window> = None;
     let mut runtime: Option<Runtime> = None;
-    let mut spread = None;
     let mut running = true;
     while running {
         let wait = runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait);
@@ -161,11 +129,11 @@ fn android_main(app: AndroidApp) {
                 }
             },
         };
-        let viewport = Vec2::new(size[0] as f32, size[1] as f32);
+        active.app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
         if let Ok(mut events) = app.input_events_iter() {
             // Input asks for a frame at once, as the desktop app does, rather than at the idle refresh.
             while events.next(|event| {
-                touch(&mut active.app, &mut spread, event, viewport);
+                touch(&mut active.app, event);
                 active.redraw();
                 InputStatus::Handled
             }) {}

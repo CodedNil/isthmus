@@ -1,16 +1,19 @@
 //! Screen-resolution direct lighting with a world-space cache for diffuse bounce light.
 use super::{
-    Frame, Globals, Renderer, layout,
+    Frame, Globals, Renderer,
+    camera::Perspective,
+    layout,
     light::{
         illumination::{self, Blocker, Floor, Grid, Map, Source, TILE},
         photometry,
         shadows::{self, Lights},
     },
     motion::Mover,
-    overlay::{Overlays, air_quality, airflow, badges, dimmer, forecast, heater, monitor, power, presence},
+    overlay::{
+        Overlays, air_quality, airflow, badges, bulbs, dimmer, forecast, heater, monitor, power, presence, tower_fan,
+    },
     scene::Scene,
     surface::{FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, plants::is_plant},
-    weather::WeatherCondition,
 };
 use crate::{
     home::{Kind, Object},
@@ -18,7 +21,7 @@ use crate::{
 };
 use isthmus::{RenderError, Resident, SurfaceHandle};
 use isthmus_2d::{install_fonts, prelude::*};
-use paint::{background, shade};
+use paint::{background, shade, sky_field};
 use std::{ops::Range, sync::Once};
 
 mod paint;
@@ -112,10 +115,26 @@ fn sources(scene: &Scene) -> Vec<Source> {
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct PlanStamp {
-    globals: Globals,
-    revisions: (u64, u64),
+struct PlanImage {
+    viewport: Vec2,
+    region: Rect,
+    surface: SurfaceHandle,
+    image: Image,
+    sky: (SurfaceHandle, Image),
+    sky_stamp: Option<[f32; 5]>,
+}
+
+impl PlanImage {
+    fn new(gpu: &mut Renderer, camera: Perspective, map: Map) -> Self {
+        let bounds = Rect::new(map.origin, map.origin + map.tiles.as_vec2() * TILE);
+        let projected = camera.project_rect(bounds, 0.0);
+        let region = Rect::new(projected.min.floor(), projected.max.ceil()).intersection(camera.screen());
+        let (surface, image) = gpu.add_image_format(region.size().as_uvec2().to_array(), TextureFormat::Rgba16Float);
+        // Cloud and fog colour are smooth across several pixels. Keep grid and precipitation at full resolution.
+        let sky_size = camera.viewport.as_uvec2().to_array().map(|length| length.div_ceil(4));
+        let sky = gpu.add_image_format(sky_size, TextureFormat::Rgba16Float);
+        Self { viewport: camera.viewport, region, surface, image, sky, sky_stamp: None }
+    }
 }
 
 pub struct View {
@@ -132,8 +151,8 @@ pub struct View {
     probe_heights: (SurfaceHandle, Image),
     transport: (SurfaceHandle, Image),
     indirect: (SurfaceHandle, Image),
-    plan: Option<(SurfaceHandle, Image)>,
-    rendered_plan: Option<PlanStamp>,
+    plan: Option<PlanImage>,
+    rendered: Option<(u64, u64)>,
     /// The objects that move or light up, as last drawn, and their marks.
     dynamic_objects: Vec<(usize, Object, Range<usize>)>,
 }
@@ -221,7 +240,7 @@ impl View {
             transport,
             indirect,
             plan: None,
-            rendered_plan: None,
+            rendered: None,
             dynamic_objects,
         }
     }
@@ -237,25 +256,24 @@ impl View {
     ) -> Result<(), RenderError> {
         let camera = globals.camera;
         let size = camera.viewport;
-        // The weather is composited behind the cached plan.
-        let plan_stamp = PlanStamp {
-            globals: Globals { weather: WeatherCondition::default(), weather_time: 0.0, ..globals },
-            revisions: (scene.geometry_revision, scene.lighting_revision),
-        };
-        let rendered = self.rendered_plan.map(|stamp| stamp.revisions);
-        let lights_changed = rendered.is_none_or(|(_, light)| light != scene.lighting_revision);
-        let mut blockers_changed = rendered.is_none();
-        for &mut (index, ref mut drawn, ref marks) in &mut self.dynamic_objects {
-            let item = scene.objects[index];
-            if *drawn == item {
-                continue;
-            }
-            *drawn = item;
-            for (slot, mark) in marks.clone().zip(object_marks(item, &[])) {
-                self.mesh.items.update(slot..slot + 1, |target| target[0] = mark);
-                if let Some((slot, blocker)) = self.blocker_slots[slot].zip(blocker(mark)) {
-                    blockers_changed = true;
-                    self.blockers.items.update(slot..slot + 1, |target| target[0] = blocker);
+        let tower_yaw = tower_fan::angle(globals.weather_time, overlays.tower_sweep);
+        let revisions = (scene.geometry_revision, scene.lighting_revision);
+        let geometry_changed = self.rendered.is_none_or(|(geometry, _)| geometry != revisions.0);
+        let lights_changed = self.rendered.is_none_or(|(_, lights)| lights != revisions.1);
+        let mut blockers_changed = self.rendered.is_none();
+        if geometry_changed || lights_changed {
+            for &mut (index, ref mut drawn, ref marks) in &mut self.dynamic_objects {
+                let item = scene.objects[index];
+                if *drawn == item {
+                    continue;
+                }
+                *drawn = item;
+                for (slot, mark) in marks.clone().zip(object_marks(item, &[])) {
+                    self.mesh.items.update(slot..slot + 1, |target| target[0] = mark);
+                    if let Some((slot, blocker)) = self.blocker_slots[slot].zip(blocker(mark)) {
+                        blockers_changed = true;
+                        self.blockers.items.update(slot..slot + 1, |target| target[0] = blocker);
+                    }
                 }
             }
         }
@@ -271,25 +289,24 @@ impl View {
         }
         let map: Map = self.map;
         let house_bounds: Rect = scene.bounds;
-        let projected = camera.project_rect(Rect::new(map.origin, map.origin + map.tiles.as_vec2() * TILE));
-        let plan_region: Rect = Rect::new(projected.min.floor(), projected.max.ceil()).intersection(camera.screen());
-        let extent = plan_region.size().max(Vec2::ONE).as_uvec2();
-        // Give small pans headroom to reuse the texture when the plan meets the viewport edge.
-        let capacity = UVec2::from_array(extent.to_array().map(|length| length.next_multiple_of(128)));
-        let capacity = capacity.min(size.as_uvec2());
-        if self.plan.as_ref().is_none_or(|(_, image)| {
-            let allocated = UVec2::from_array(image.size());
-            allocated.cmplt(extent).any() || allocated.cmpgt(capacity * 2).any()
-        }) {
-            if let Some((surface, _)) = self.plan.take() {
-                gpu.remove_surface(surface);
+        let resized = self.plan.as_ref().is_none_or(|plan| plan.viewport != size);
+        if resized {
+            if let Some(plan) = self.plan.take() {
+                gpu.remove_surface(plan.surface);
+                gpu.remove_surface(plan.sky.0);
             }
-            self.rendered_plan = None;
+            self.plan = Some(PlanImage::new(gpu, camera, map));
         }
-        let (plan, interior) =
-            self.plan.get_or_insert_with(|| gpu.add_image_format(capacity.to_array(), TextureFormat::Rgba32Float));
-        let interior: &Image = interior;
-        let redraw_plan = self.rendered_plan != Some(plan_stamp);
+        let plan = self.plan.as_mut().expect("a plan target for this viewport");
+        let plan_region: Rect = plan.region;
+        let interior: &Image = &plan.image;
+        let sky: &Image = &plan.sky.1;
+        let sky_size: Vec2 = UVec2::from_array(sky.size()).as_vec2();
+        let weather = globals.weather;
+        let sky_time = if weather.cloud > 0.0 || weather.fog > 0.0 { globals.weather_time } else { 0.0 };
+        let sky_stamp = [globals.sun.direction.z, weather.cloud, weather.fog, weather.rain, sky_time];
+        let redraw_sky = plan.sky_stamp != Some(sky_stamp);
+        let redraw_plan = resized || geometry_changed || lights_changed;
         let marks: &[Mark] = &self.mesh.items;
         let tiles: &[u32] = &self.mesh.tiles;
         let sources: &[Source] = &self.sources;
@@ -349,11 +366,10 @@ impl View {
             }
             let light: &Image = &self.indirect.1;
             if redraw_plan {
-                let cache_size = UVec2::from_array(interior.size()).as_vec2();
-                render.surface("Lit floor plan", *plan, cache_size, globals, |mut frame: Frame<'_>| {
+                render.surface("Lit floor plan", plan.surface, plan_region.size(), globals, |mut frame: Frame<'_>| {
                     frame
                         .shader("plan color")
-                        .format(TextureFormat::Rgba32Float)
+                        .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
                         .with((
                             map,
@@ -377,11 +393,26 @@ impl View {
                         });
                 });
             }
+            if redraw_sky {
+                render.surface("Sky field", plan.sky.0, sky_size, globals, |mut frame: Frame<'_>| {
+                    frame
+                        .shader("plan sky field")
+                        .format(TextureFormat::Rgba16Float)
+                        .blend(Blend::Raw)
+                        .with((house_bounds, sky_size))
+                        .bounds(Rect::new(Vec2::ZERO, sky_size))
+                        .paint(|frame, surface| {
+                            let camera = frame.globals.camera;
+                            let point = camera.sightline(surface.pixel * (camera.viewport / sky_size)).0;
+                            sky_field(house_bounds, point, frame.globals).extend(1.0)
+                        });
+                });
+            }
             render.surface("2D plan", output, size, globals, |mut frame: Frame<'_>| {
                 frame
                     .shader("plan composite")
                     .blend(Blend::Replace)
-                    .with((map, house_bounds, interior, plan_region))
+                    .with((map, house_bounds, interior, plan_region, sky))
                     .bounds(camera.screen())
                     .paint(|frame, surface| {
                         let plan = if plan_region.contains(surface.pixel) {
@@ -392,24 +423,29 @@ impl View {
                         let mut color = plan.truncate();
                         if plan.w > 0.0 {
                             let (point, _, footprint) = frame.globals.camera.sightline(surface.pixel);
-                            color += background(map, house_bounds, point, footprint, frame.globals) * plan.w;
+                            let sky = sky.sample_raw(surface.pixel / frame.globals.camera.viewport).truncate();
+                            color += background(map, house_bounds, point, footprint, frame.globals, sky) * plan.w;
                         }
                         let mapped = color / (Vec3::ONE + color * 0.72);
                         mapped.max(Vec3::ZERO).sqrt().extend(1.0)
                     });
                 presence::rooms(&mut frame, scene, camera, overlays);
-                airflow::draw(&mut frame, scene, camera, overlays);
+                airflow::draw(&mut frame, scene, camera, overlays, tower_yaw);
+                tower_fan::draw(&mut frame, scene, camera, tower_yaw);
                 presence::people(&mut frame, camera, people);
+                bulbs::draw_lenses(&mut frame, scene, camera);
                 heater::draw(&mut frame, scene, camera);
                 badges::draw(&mut frame, scene, camera);
                 power::draw(&mut frame, scene, camera, overlays);
                 forecast::draw(&mut frame, scene, camera);
                 air_quality::draw(&mut frame, scene, camera, overlays);
                 monitor::draw(&mut frame, scene, camera, overlays);
+                bulbs::draw_history(&mut frame, scene, camera, overlays.light_history);
                 dimmer::draw(&mut frame, overlays.dimmer);
             });
         });
-        self.rendered_plan = result.is_ok().then_some(plan_stamp);
+        plan.sky_stamp = result.is_ok().then_some(sky_stamp);
+        self.rendered = result.is_ok().then_some(revisions);
         result
     }
 }

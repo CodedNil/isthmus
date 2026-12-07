@@ -11,6 +11,7 @@ pub struct LightDimmer {
     pub track: Vec2,
     pub rail_x: f32,
     pub auto_left: f32,
+    pub ticks: f32,
     pub auto: bool,
     pub radius: f32,
     pub emission: Vec3,
@@ -97,7 +98,7 @@ fn paint(dimmer: LightDimmer, point: Vec2) -> Vec4 {
         color = layer(color, gold, track * if dimmer.auto { 0.55 } else { 0.12 } + node * reveal * 0.28);
     }
 
-    let ticks = if dimmer.fan() { 10.0 } else { 4.0 };
+    let ticks = dimmer.ticks;
     let gauge = ((point.y - top.y) / (bottom.y - top.y).max(1.0) * ticks).clamp(0.0, ticks);
     let gauge_y = top.y + gauge.round() * (bottom.y - top.y) / ticks;
     let tick = coverage((point.y - gauge_y).abs() - 0.65, 1.0)

@@ -1,10 +1,10 @@
-//! Client state and pointer gestures shared by desktop and Android: pan, click, and drag a light or purifier slider.
+//! Client state and pointer gestures shared by desktop and Android: click, hold, and drag a device slider.
 use crate::{
-    net::{Command, LevelAction, LevelCommand, Purifier},
+    net::{Command, Fan, LevelAction, LevelCommand},
     presence::Presence,
     render::{
-        camera::{Camera, Perspective},
-        overlay::{Overlays, dimmer::LightDimmer, heater, monitor, power},
+        camera::Perspective,
+        overlay::{Overlays, dimmer::LightDimmer, heater, monitor, power, tower_fan},
         scene::Scene,
     },
 };
@@ -31,8 +31,8 @@ const DIMMER_CLOSE: f32 = 0.30;
 enum Gesture {
     #[default]
     Idle,
-    Pan(Vec2, Camera),
     Heater,
+    TowerOscillation,
     Level(LightPress),
 }
 
@@ -41,7 +41,9 @@ struct LightPress {
     fixture: usize,
     group: &'static str,
     origin: Vec2,
-    /// When holding still opens the slider, for devices that have one.
+    dimmable: bool,
+    touch_history: bool,
+    /// Time at which a stationary hold opens the history or slider.
     deadline: Option<Instant>,
 }
 
@@ -50,8 +52,9 @@ struct LightSlider {
     released: Option<Instant>,
     style: LightDimmer,
     grab: Vec2,
-    /// `None` for a purifier's auto setting.
+    /// `None` for a fan's auto setting.
     initial_level: Option<f32>,
+    speed_steps: Option<u8>,
     level: Option<f32>,
     opened: Instant,
     moved: Instant,
@@ -61,68 +64,67 @@ struct LightSlider {
 pub struct App {
     pub presence: Presence,
     pub scene: Scene,
-    pub camera: Camera,
+    view: Perspective,
     pub overlays: Overlays,
     gesture: Gesture,
     pointer: Vec2,
-    viewport: Vec2,
     hovering: bool,
     slider: Option<LightSlider>,
+    pinned_light: Option<usize>,
     commands: Vec<Command>,
 }
 
 impl App {
-    pub fn new(scene: Scene) -> Self {
+    pub fn new(scene: Scene, viewport: Vec2) -> Self {
         Self {
             presence: Presence::default(),
-            camera: Camera::fit(scene.bounds),
+            view: Perspective::fit(scene.bounds, viewport),
             scene,
             overlays: Overlays::default(),
             gesture: Gesture::default(),
             pointer: Vec2::ZERO,
-            viewport: Vec2::ONE,
             hovering: false,
             slider: None,
+            pinned_light: None,
             commands: Vec::new(),
         }
     }
 
-    fn view(&self) -> Perspective {
-        self.camera.perspective(self.viewport)
+    pub fn resize(&mut self, viewport: Vec2) {
+        if self.view.viewport != viewport {
+            self.view = Perspective::fit(self.scene.bounds, viewport);
+            self.gesture = Gesture::Idle;
+            self.slider = None;
+            self.pinned_light = None;
+        }
     }
 
     /// Animates everything that responds to the pointer.
     pub fn advance(&mut self, now: Instant, dt: f32) {
         self.advance_slider(now);
-        let pointer = (self.hovering && !self.is_dragging()).then_some(self.pointer);
-        let (view, dt) = (self.view(), dt.clamp(0.0, 0.1));
+        let pointer = (self.hovering && !self.is_pressing()).then_some(self.pointer);
+        let (view, dt) = (self.view, dt.clamp(0.0, 0.1));
         self.scene.advance_movers(pointer.map(|pointer| view.sightline(pointer)), &self.presence, dt);
         self.overlays.advance(&self.scene, view, pointer, dt);
+        self.overlays.light_history = self.pinned_light.or(self.overlays.light_history);
         self.overlays.dimmer =
             self.slider.as_ref().map_or_else(LightDimmer::default, |slider| slider.render(&self.scene, view, now));
     }
 
-    pub fn pointer_moved(&mut self, position: Vec2, viewport: Vec2) {
+    pub fn pointer_moved(&mut self, position: Vec2) {
         let now = Instant::now();
         self.advance_slider(now);
-        self.viewport = viewport;
         self.hovering = true;
-        match self.gesture {
-            Gesture::Pan(origin, initial) => {
-                self.camera = initial;
-                self.camera.pan(origin, position, viewport);
+        if let Gesture::Level(press) = self.gesture {
+            let delta = (position - press.origin).abs();
+            let dragged = delta.y >= LIGHT_DRAG_THRESHOLD && delta.y >= delta.x;
+            if self.slider.is_none() && press.dimmable && dragged {
+                self.pinned_light = None;
+                self.slider = Some(LightSlider::open(&self.scene, self.view, press, press.origin.y, now));
             }
-            Gesture::Level(press) => {
-                let delta = (position - press.origin).abs();
-                let dragged = delta.y >= LIGHT_DRAG_THRESHOLD && delta.y >= delta.x;
-                if self.slider.is_none() && press.deadline.is_some() && dragged {
-                    self.slider = Some(LightSlider::open(&self.scene, self.view(), press, press.origin.y, now));
-                }
-                if let Some(slider) = &mut self.slider {
-                    slider.move_to(position, now);
-                }
+            if let Some(slider) = &mut self.slider {
+                slider.move_to(position, now);
             }
-            _ => {}
         }
         self.pointer = position;
     }
@@ -131,50 +133,59 @@ impl App {
         self.hovering = false;
     }
 
-    pub const fn is_dragging(&self) -> bool {
-        matches!(self.gesture, Gesture::Pan(..) | Gesture::Level(_))
+    pub const fn is_pressing(&self) -> bool {
+        !matches!(self.gesture, Gesture::Idle)
     }
 
     #[cfg(not(target_os = "android"))]
     fn hovering_control(&self) -> bool {
-        let view = self.view();
+        let view = self.view;
         self.hovering
-            && !matches!(self.gesture, Gesture::Pan(..))
             && (heater::hit_button(&self.scene, view, self.pointer)
+                || tower_fan::oscillation_at(&self.scene, view, self.pointer).is_some()
                 || self.scene.control_at(view, self.pointer).is_some()
                 || monitor::interactive(self.overlays.monitor, &self.scene, view, self.pointer))
     }
 
-    pub fn press(&mut self, now: Instant) {
-        if self.is_dragging() {
+    pub fn press(&mut self, now: Instant, touch: bool) {
+        if self.is_pressing() || self.pinned_light.take().is_some() {
             return;
         }
-        let (view, pointer) = (self.view(), self.pointer);
+        let (view, pointer) = (self.view, self.pointer);
         if monitor::press(&mut self.overlays.monitor, &self.scene, view, pointer) {
             self.overlays.power.pinned = false;
         } else if heater::hit_button(&self.scene, view, pointer) {
             self.gesture = Gesture::Heater;
-        } else if power::press(&mut self.overlays.power, &self.scene, view, pointer) {
-            self.gesture = Gesture::Idle;
-        } else if let Some((fixture, group, dimmable)) = self.scene.control_at(view, pointer) {
-            let deadline = dimmable.then_some(now + LIGHT_HOLD);
-            self.gesture = Gesture::Level(LightPress { fixture, group, origin: pointer, deadline });
+        } else if tower_fan::oscillation_at(&self.scene, view, pointer).is_some() {
+            self.gesture = Gesture::TowerOscillation;
+        } else if !power::press(&mut self.overlays.power, &self.scene, view, pointer)
+            && let Some((fixture, group, dimmable)) = self.scene.control_at(view, pointer)
+        {
+            let touch_history = touch && self.scene.bulb_group(fixture).is_some();
+            let deadline = (dimmable || touch_history).then_some(now + LIGHT_HOLD);
+            self.gesture =
+                Gesture::Level(LightPress { fixture, group, origin: pointer, dimmable, touch_history, deadline });
             self.slider = None;
-        } else {
-            self.begin_pan();
         }
-    }
-
-    pub const fn begin_pan(&mut self) {
-        self.gesture = Gesture::Pan(self.pointer, self.camera);
     }
 
     /// Ends a press, acting on it unless it was cancelled.
     pub fn release(&mut self, now: Instant, commit: bool) {
+        if commit {
+            self.advance_slider(now);
+        } else if self.is_pressing() {
+            self.pinned_light = None;
+        }
         let press = match mem::take(&mut self.gesture) {
             Gesture::Level(press) => press,
-            Gesture::Heater if commit && heater::hit_button(&self.scene, self.view(), self.pointer) => {
+            Gesture::Heater if commit && heater::hit_button(&self.scene, self.view, self.pointer) => {
                 self.commands.push(Command::StopHeater);
+                return;
+            }
+            Gesture::TowerOscillation if commit => {
+                if let Some(oscillating) = tower_fan::oscillation_at(&self.scene, self.view, self.pointer) {
+                    self.commands.push(Command::SetTowerOscillation(!oscillating));
+                }
                 return;
             }
             _ => return,
@@ -194,26 +205,20 @@ impl App {
     /// When a held press will open its slider.
     fn slider_deadline(&self) -> Option<Instant> {
         let Gesture::Level(press) = self.gesture else { return None };
-        press.deadline.filter(|_| self.slider.is_none())
+        press.deadline.filter(|_| self.slider.is_none() && self.pinned_light != Some(press.fixture))
     }
 
     fn advance_slider(&mut self, now: Instant) {
         if let Gesture::Level(press) = self.gesture
             && self.slider_deadline().is_some_and(|deadline| now >= deadline)
         {
-            self.slider = Some(LightSlider::open(&self.scene, self.view(), press, self.pointer.y, now));
+            if press.touch_history {
+                self.pinned_light = Some(press.fixture);
+            } else {
+                self.slider = Some(LightSlider::open(&self.scene, self.view, press, self.pointer.y, now));
+            }
         }
         self.slider = self.slider.take().filter(|slider| slider.closing(now) < 1.0);
-    }
-
-    pub fn scrolled(&mut self, amount: f32) {
-        if matches!(self.gesture, Gesture::Level(_)) {
-            return;
-        }
-        self.camera.zoom(amount);
-        if matches!(self.gesture, Gesture::Pan(..)) {
-            self.begin_pan();
-        }
     }
 }
 
@@ -222,9 +227,11 @@ impl LightSlider {
     fn open(scene: &Scene, view: Perspective, press: LightPress, grab_y: f32, now: Instant) -> Self {
         let (center, radius) = scene.marker(view, press.fixture);
         let viewport = view.viewport;
-        let fan = Purifier::from_entity(press.group).map(|fan| scene.home.fans[fan as usize]);
-        let level = fan.map_or(scene.objects[press.fixture].emission, |fan| fan.level.unwrap_or_default());
-        let initial_level = (!fan.is_some_and(|fan| fan.auto)).then(|| level.clamp(0.0, 1.0));
+        let fan = scene.home.fan(press.group);
+        let level = fan.map_or(scene.objects[press.fixture].emission, |(fan, steps)| {
+            Fan::snap(fan.level.unwrap_or_default(), steps)
+        });
+        let initial_level = (!fan.is_some_and(|(fan, _)| fan.auto)).then(|| level.clamp(0.0, 1.0));
         let level = initial_level.unwrap_or_default();
         let (radius, auto_left) = if fan.is_some() { (16.0, 48.0) } else { ((radius * 1.14).clamp(11.0, 24.0), 0.0) };
         let shift = if initial_level.is_none() { auto_left } else { 0.0 };
@@ -245,10 +252,12 @@ impl LightSlider {
                 rail_x,
                 radius,
                 auto_left,
+                ticks: fan.map_or(4.0, |(_, steps)| f32::from(steps)),
                 ..LightDimmer::default()
             },
             grab: vec2(press.origin.x - rail_x + shift, grab_y - center.y),
             initial_level,
+            speed_steps: fan.map(|(_, steps)| steps),
             level: initial_level,
             opened: now,
             moved: now,
@@ -264,12 +273,12 @@ impl LightSlider {
         let LightDimmer { track, rail_x, auto_left, .. } = self.style;
         let cursor = position - self.grab;
         let height = ((track.y - cursor.y) / (track.y - track.x)).clamp(0.0, 1.0);
-        let level = if auto_left == 0.0 {
-            Some(height)
-        } else {
+        let level = if let Some(steps) = self.speed_steps {
             // The auto notch is off the bottom of the rail, so it can only be entered from there.
             let left = cursor.x <= rail_x - auto_left * 0.52;
-            (!(left && (self.level.is_none() || height < 0.065))).then(|| Purifier::snap(height))
+            (!(left && (self.level.is_none() || height < 0.065))).then(|| Fan::snap(height, steps))
+        } else {
+            Some(height)
         };
         let travel = level.unwrap_or_default() - self.level.unwrap_or_default();
         if travel.abs() > 0.001 {

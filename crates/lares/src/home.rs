@@ -1,7 +1,7 @@
 //! The furnished rooms, authored in metres around each room's position with y up the plan.
 use crate::{
     floor_plan::{BED, RoomId},
-    net::tracks::Sensor,
+    net::{AirMonitor, tracks::Sensor},
     render::{EXTERIOR_WALL_THICKNESS, OPENING_HEAD, WALL_HEIGHT, WALL_THICKNESS, light::photometry::indoor_white},
 };
 use glam::{Vec2, Vec3, vec2, vec3};
@@ -135,6 +135,7 @@ pub struct Room {
     pub opening_walls: Vec<Object>,
     /// Furniture indices and the Home Assistant group that lights them.
     pub lights: Vec<(usize, &'static str)>,
+    pub air_monitor: Option<(AirMonitor, usize)>,
     /// Doors open out of the room rather than into it.
     pub opens_outward: bool,
 }
@@ -150,6 +151,7 @@ impl Room {
             cuts: Vec::new(),
             opening_walls: Vec::new(),
             lights: Vec::new(),
+            air_monitor: None,
             opens_outward: false,
         }
     }
@@ -205,6 +207,11 @@ impl Room {
         self
     }
 
+    fn air_monitor(mut self, monitor: AirMonitor, pos: (f32, f32, f32), rotation: f32) -> Self {
+        self.air_monitor = Some((monitor, self.furniture.len()));
+        self.furniture(Kind::AirMonitor, pos, (0.075, 0.056, 0.080), rotation)
+    }
+
     /// Stands a piece on `pos`, turned by `rotation` degrees.
     pub fn furniture(mut self, kind: Kind, pos: impl Into<Vec3>, size: impl Into<Vec3>, rotation: f32) -> Self {
         let axis = Vec2::from_angle(rotation.to_radians());
@@ -248,7 +255,7 @@ fn furnished(id: RoomId) -> Room {
             .furniture(Kind::Radiator, (0.0, -1.7, 0.0), (1.4, 0.1, 0.6), 0.0)
             .furniture(Kind::DresserPlant, (-1.64, 0.60, 0.80), (0.30, 0.30, 0.36), 0.0)
             .furniture(Kind::DresserSucculent, (-1.64, -0.35, 0.80), (0.23, 0.23, 0.29), 0.0)
-            .furniture(Kind::AirMonitor, (-1.55, 0.36, 0.80), (0.075, 0.056, 0.080), 90.0)
+            .air_monitor(AirMonitor::Bedroom, (-1.55, 0.36, 0.80), 90.0)
             .furniture(Kind::StandingPurifier, (-1.67, 0.035, 0.80), (0.19, 0.46, 0.53), 0.0)
             .furniture(Kind::WhiteBlossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0)
             .furniture(Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
@@ -332,6 +339,7 @@ fn lounge(room: Room) -> Room {
         .furniture(Kind::Table, (2.39, 0.14, 0.0), (0.055, 0.055, 0.65), 0.0)
         .furniture(Kind::Table, (2.89, 0.14, 0.0), (0.055, 0.055, 0.65), 0.0)
         .furniture(Kind::Palm, (2.61, 0.83, 0.0), (1.30, 1.30, 1.15), 0.0)
+        .air_monitor(AirMonitor::Lounge, (2.00, -1.33, 0.90), 0.0)
         .furniture(Kind::DeskSillPlant, (1.78, -1.33, 0.945), (0.24, 0.24, 0.42), 0.0)
         .furniture(Kind::Chair, (2.18, -0.37, 0.0), (0.62, 0.66, 1.30), -86.0)
         .furniture(Kind::DisplayShelf, (0.85, 2.04, 0.0), (0.64, 0.32, 1.90), 0.0)
@@ -360,6 +368,7 @@ fn kitchen(room: Room) -> Room {
         .furniture(Kind::Microwave, (1.38, 1.08, 0.905), (0.46, 0.33, 0.30), 45.0)
         .furniture(Kind::KitchenPlant, (-0.66, 1.12, 0.90), (0.29, 0.29, 0.48), 0.0)
         .furniture(Kind::AirFryer, (-1.18, -0.75, 0.905), (0.415, 0.27, 0.325), -90.0)
+        .air_monitor(AirMonitor::Kitchen, (-1.18, -1.08, 0.90), -90.0)
         .furniture(Kind::Toaster, (1.36, 0.13, 0.905), (0.28, 0.18, 0.18), 90.0)
         .furniture(Kind::KitchenUpper, (-0.99, 1.35, 1.45), upper(1.12), 0.0)
         .furniture(Kind::KitchenUpper, (1.39, 1.35, 1.45), upper(0.72), 0.0)

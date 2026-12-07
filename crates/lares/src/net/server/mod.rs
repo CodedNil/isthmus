@@ -1,6 +1,6 @@
 //! Publish Home Assistant snapshots and relay client commands.
 use super::{
-    AirSensor, Command, LOCAL_ADDRESS, LevelAction, LevelCommand, Purifier, Snapshot, Update, access_token,
+    AirSensor, Command, LOCAL_ADDRESS, LevelAction, LevelCommand, Snapshot, TOWER_FAN, Update, access_token,
     lighting::ha::{Conditions, Lighting},
     radar::{self, Frame},
     secret,
@@ -201,6 +201,7 @@ impl Bridge {
             denied("Home Assistant rejected the service event subscription; HA_ACCESS_TOKEN must belong to an admin")
         })?;
         let mut state = Snapshot { connected: true, aliases: config.aliases.clone(), ..Snapshot::default() };
+        lighting.restore_history(&mut state);
         let mut conditions = Conditions::default();
         // The heater's meter reading only counts once its switch is known to be on.
         let (switch, others): (Vec<_>, Vec<_>) = items.iter().partition(|item| item["entity_id"] == HEATER_SWITCH);
@@ -217,6 +218,7 @@ impl Bridge {
         for event in buffered {
             lighting.message(&event, &state, Instant::now());
         }
+        lighting.history(&mut state, Instant::now());
         Ok((bridge, state))
     }
 
@@ -225,7 +227,7 @@ impl Bridge {
         let end = Timestamp::now().as_second();
         let start = end - HISTORY_WINDOW;
         let [from, to] = [start, end].map(|second| Timestamp::from_second(second).map(|time| time.to_string()));
-        let entities: Vec<_> = AirSensor::ALL.iter().map(|(_, entity)| *entity).chain([POWER_ENTITY]).collect();
+        let entities: Vec<_> = AirSensor::ENTITIES.iter().map(|(_, entity)| *entity).chain([POWER_ENTITY]).collect();
         let request = json!({
             "id": self.next_id, "type": "history/history_during_period", "entity_ids": entities,
             "start_time": from.map_err(io::Error::other)?, "end_time": to.map_err(io::Error::other)?,
@@ -261,6 +263,13 @@ impl Bridge {
                             Some(heater_command(self.next_id, "turn_off"))
                         }
                         Command::StopHeater => None,
+                        Command::SetTowerOscillation(oscillating) => latest
+                            .borrow()
+                            .tower_oscillation()
+                            .filter(|&current| current != oscillating)
+                            .map(|_| service_command(self.next_id, "fan", TOWER_FAN, "oscillate",
+                                Some(json!({"oscillating": oscillating})))),
+
                     };
                     if let Some(command) = command {
                         lighting.manual_command(&command, &latest.borrow(), Instant::now());
@@ -269,7 +278,9 @@ impl Bridge {
                     continue;
                 }
                 _ = zone_tick.tick() => {
-                    let actions = lighting.actions(&latest.borrow(), &radar.borrow(), Instant::now(), self.next_id);
+                    let now = Instant::now();
+                    latest.send_if_modified(|state| lighting.history(state, now));
+                    let actions = lighting.actions(&latest.borrow(), &radar.borrow(), now, self.next_id);
                     for action in actions {
                         self.send(action).await?;
                     }
@@ -290,9 +301,13 @@ impl Bridge {
                 }
             };
             let message: Value = serde_json::from_str(&text)?;
-            lighting.message(&message, &latest.borrow(), Instant::now());
+            let now = Instant::now();
+            lighting.message(&message, &latest.borrow(), now);
+            latest.send_if_modified(|state| {
+                let updated = update(&message, state, &mut self.heater_since);
+                lighting.history(state, now) || updated
+            });
             if message["type"] != "result" {
-                latest.send_if_modified(|state| update(&message, state, &mut self.heater_since));
                 continue;
             }
             let id = message["id"].as_u64();
@@ -336,7 +351,10 @@ async fn follow_home_assistant(
             }
             Err(error) => warn!(%error, "Home Assistant light stream unavailable"),
         }
-        latest.send_replace(Snapshot::default());
+        let mut disconnected = Snapshot::default();
+        lighting.restore_history(&mut disconnected);
+        lighting.history(&mut disconnected, Instant::now() + TIMEOUT);
+        latest.send_replace(disconnected);
         sleep(Duration::from_secs(delay)).await;
         delay = (delay * 2).min(30);
     }
@@ -348,23 +366,27 @@ fn subscribe_events(event: &str) -> Value {
 
 fn level_command(state: &Snapshot, id: u64, request: &LevelCommand) -> Option<Value> {
     let group = &request.group;
-    let (domain, entity, service, data) = if let Some(fan) = Purifier::from_entity(group) {
-        let current = state.fans[fan as usize];
+    let (domain, entity, service, data) = if let Some((current, steps)) = state.fan(group) {
         if !current.available() {
             return None;
         }
-        let on = current.auto || current.level.is_some_and(|level| level > 0.0);
-        let percentage = |level: f32| (Purifier::snap(level) * 100.0).round() as u8;
+        let on = current.running();
+        // Home Assistant maps the truncated percentage for a speed back to that same speed.
+        let percentage = |level: f32| (level * f32::from(steps)).round() as u16 * 100 / u16::from(steps);
         let (service, data) = match request.action {
             LevelAction::Toggle if on => ("turn_off", None),
+            LevelAction::Toggle if group == TOWER_FAN => ("turn_on", None),
             LevelAction::Toggle | LevelAction::Auto => {
                 (if on { "set_preset_mode" } else { "turn_on" }, Some(json!({"preset_mode": "auto"})))
             }
             LevelAction::Set(level) if !(0.0..=1.0).contains(&level) => return None,
             LevelAction::Set(level) if percentage(level) == 0 => ("turn_off", None),
+            LevelAction::Set(level) if group == TOWER_FAN && (!on || current.auto) => {
+                ("turn_on", Some(json!({"preset_mode": "normal", "percentage": percentage(level)})))
+            }
             LevelAction::Set(level) => ("set_percentage", Some(json!({"percentage": percentage(level)}))),
         };
-        ("fan", fan.entity(), service, data)
+        ("fan", group.as_str(), service, data)
     } else {
         let dimmable = state.light(group)?.dimmable;
         let (service, data) = match request.action {

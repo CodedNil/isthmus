@@ -205,6 +205,7 @@ impl Wayland {
         if let Some(runtime) = &mut self.runtime {
             runtime.reconfigure();
         }
+        self.update_pointer_mapping();
     }
 
     fn pixel_size(&self) -> [u32; 2] {

@@ -1,12 +1,16 @@
 //! Map-based room lighting policy. No device protocol or wall clock is needed to test it.
 
-use super::radar::{Frame, STALE};
+use super::{
+    radar::{Frame, STALE},
+    tracks::Detection,
+};
 use crate::floor_plan::{BED, RoomId};
 use glam::{Vec2, vec2};
 use std::time::Duration;
 use tokio::time::Instant;
 
 pub(super) mod ha;
+mod history;
 
 const ARRIVAL: Duration = Duration::from_millis(350);
 const DEPARTURE: Duration = Duration::from_secs(5);
@@ -152,21 +156,25 @@ enum Reading {
     Unknown,
 }
 
-fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [Reading; 5] {
+fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Reading, Option<Detection>); 5] {
     let mut occupied = [None; 5];
-    for (track, &seen) in frame.tracks.iter().zip(&frame.seen) {
+    for (track, &(seen, detection)) in frame.tracks.iter().zip(&frame.seen) {
         if now.saturating_duration_since(seen) < STALE
             && let Some(zone) = Zone::locate(origin + track.position * vec2(1.0, -1.0))
         {
             let last = &mut occupied[zone as usize];
-            *last = (*last).max(Some(seen));
+            if last.is_none_or(|(previous, _)| seen > previous) {
+                *last = Some((seen, detection));
+            }
         }
     }
     Zone::ALL.map(|zone| match occupied[zone as usize] {
-        Some(seen) if seen >= since => Reading::Occupied(seen),
-        None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => Reading::Empty,
+        Some((seen, detection)) if seen >= since => (Reading::Occupied(seen), Some(detection)),
+        None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => {
+            (Reading::Empty, None)
+        }
         // Positions from before this HA connection aren't an entry or vacancy.
-        Some(_) | None => Reading::Unknown,
+        Some(_) | None => (Reading::Unknown, None),
     })
 }
 

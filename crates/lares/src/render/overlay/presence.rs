@@ -15,7 +15,7 @@ pub fn rooms(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays
     for (room, glow) in scene.rooms.iter().zip(overlays.room_glow).filter(|(_, glow)| *glow > 0.0) {
         let outline: &[Vec2] = &room.rounded;
         let strength: f32 = smooth(glow);
-        let bounds = camera.project_rect(room.bounds).expanded(7.0);
+        let bounds = camera.project_rect(room.bounds, 0.0).expanded(7.0);
         frame.shader("room hover wash").with((outline, strength)).bounds(bounds).paint(|frame, surface| {
             let (point, _, pixel) = frame.globals.camera.sightline(surface.pixel);
             let mut nearest = f32::MAX;
@@ -47,7 +47,7 @@ pub fn people(frame: &mut Frame<'_>, camera: Perspective, people: &[Ghost]) {
     for person in people {
         let (projected, scale) = camera.project(person.position, 0.0);
         let center: Vec2 = projected;
-        let footprint: Vec2 = person.profile * (0.54 * scale);
+        let footprint: Vec2 = camera.footprint(person.profile) * (0.54 * scale);
         let opacity: f32 = person.opacity;
         let dot_strength: f32 = if person.height_bounds.is_some() { 0.20 } else { 0.94 };
         frame
@@ -67,7 +67,7 @@ pub fn people(frame: &mut Frame<'_>, camera: Perspective, people: &[Ghost]) {
             let start: Vec2 = camera.project(person.position, height.x).0;
             let tip: Vec2 = high;
             let width: f32 = (0.105 * scale).max(2.0);
-            let cap_size: Vec2 = person.profile * (width * 2.0);
+            let cap_size: Vec2 = camera.footprint(person.profile) * (width * 2.0);
             let bounds = Rect::new(center.min(start).min(tip), center.max(start).max(tip))
                 .expanded(cap_size.max_element() * 0.5 + 2.0);
             frame.shader("presence height").with((center, start, tip, width, cap_size, opacity)).bounds(bounds).paint(

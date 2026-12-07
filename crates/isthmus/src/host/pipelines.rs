@@ -11,12 +11,17 @@ use ash::{
     vk::{self, TaggedStructure as _},
 };
 use std::{
+    cmp::Reverse,
     env,
     ffi::CStr,
     fs,
     io::Cursor,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Instant,
 };
@@ -44,35 +49,37 @@ impl Pipelines {
             device.raw.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)
         }?;
         let started = Instant::now();
-        // Drivers compile pipelines independently, so each gets its own thread; the cache is internally synchronised.
+        // Bound driver compilation work and start with the largest shader modules.
         let shared = Shared { device: &device.raw, mappings: mappings.as_ref().map(|m| &m[..]) };
         let statistics = device.statistics.is_some();
-        let compiled: Vec<Result<vk::Pipeline, RenderError>> = thread::scope(|scope| {
-            let shared = &shared;
-            // Every thread starts before any is joined.
-            #[expect(clippy::needless_collect, reason = "joining while spawning would compile one at a time")]
-            let workers: Vec<_> = P::SHADERS
-                .iter()
-                .map(|entry| {
-                    scope.spawn(move || {
-                        let (raw, mappings) = (shared.device, shared.mappings);
+        let mut jobs: Vec<_> = P::SHADERS.iter().enumerate().collect();
+        jobs.sort_unstable_by_key(|(_, entry)| Reverse(entry.code[0].len() + entry.code[1].len()));
+        let count = thread::available_parallelism().map_or(1, usize::from).min(4).min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compiled: Vec<_> = P::SHADERS.iter().map(|_| OnceLock::new()).collect();
+        thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(count);
+            for _ in 0..count {
+                workers.push(scope.spawn(|| {
+                    while let Some(&(index, entry)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let began = Instant::now();
-                        let result = compile(raw, cache, format, mappings, layout, entry, statistics);
+                        let result = shared.compile(cache, format, layout, entry, statistics);
                         tracing::debug!(shader = entry.name, elapsed = ?began.elapsed(), "pipeline compiled");
-                        result
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker.join().unwrap_or_else(|_| Err(RenderError::Gpu("pipeline compilation panicked".to_owned())))
-                })
-                .collect()
+                        compiled[index].set(result).expect("each pipeline job is claimed once");
+                    }
+                }));
+            }
+            for worker in workers {
+                // A job that panicked leaves an empty slot, handled below with the other errors.
+                drop(worker.join());
+            }
         });
         let mut failure = None;
         for (entry, result) in P::SHADERS.iter().zip(compiled) {
-            match result {
+            match result
+                .into_inner()
+                .unwrap_or_else(|| Err(RenderError::Gpu("pipeline compilation panicked".to_owned())))
+            {
                 Ok(pipeline) => {
                     report(device, pipeline, entry.name);
                     pipelines.shaders.push(pipeline);
@@ -263,6 +270,19 @@ fn report(device: &Device, pipeline: vk::Pipeline, name: &str) {
 struct Shared<'device> {
     device: &'device ash::Device,
     mappings: Option<&'device [vk::DescriptorSetAndBindingMappingEXT<'device>]>,
+}
+
+impl Shared<'_> {
+    fn compile(
+        &self,
+        cache: vk::PipelineCache,
+        format: TextureFormat,
+        layout: vk::PipelineLayout,
+        entry: &ShaderEntry,
+        statistics: bool,
+    ) -> Result<vk::Pipeline, RenderError> {
+        compile(self.device, cache, format, self.mappings, layout, entry, statistics)
+    }
 }
 
 // SAFETY: Vulkan synchronizes pipeline creation, and scoped workers only read live mappings.

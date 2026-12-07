@@ -1,9 +1,9 @@
 //! Home Assistant transport for the lighting policy. Pairing and remote bindings stay in HA.
 
-use super::{Action, Color, Environment, Visit, Zone, readings};
+use super::{Action, Color, Environment, Visit, Zone, history::History, readings};
 use crate::{
     floor_plan::RoomId,
-    net::{Light, Snapshot, radar::Frame, server::service_command},
+    net::{Light, LightTrigger, Snapshot, radar::Frame, server::service_command, tracks::Detection},
 };
 use glam::Vec2;
 use jiff::{Timestamp, tz::TimeZone};
@@ -17,6 +17,7 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTEXT_LIFETIME: Duration = Duration::from_secs(30);
 const RAIN_MAX_AGE: i64 = 24 * 60 * 60;
 const RAIN: &str = "sensor.pirateweather_precip_probability_0d";
+const SPARE_LIGHTS: &str = "light.spare_downlights";
 const LUX: &str = "sensor.lounge_shelly_presence_gen4_2_illuminance";
 
 #[derive(Default)]
@@ -50,6 +51,7 @@ struct Group {
     target: String,
     visit: Visit,
     previous: Option<LightState>,
+    detection: Option<Detection>,
 }
 
 impl Group {
@@ -73,6 +75,7 @@ pub(in crate::net) struct Lighting {
     conditions: Conditions,
     since: Instant,
     echoes: Echoes,
+    history: History,
 }
 
 impl Lighting {
@@ -82,6 +85,7 @@ impl Lighting {
             target: aliases.get(zone.devices().target).cloned().unwrap_or_else(|| zone.devices().target.to_owned()),
             visit: Visit::default(),
             previous: None,
+            detection: None,
         });
         for (i, group) in groups.iter().enumerate() {
             let target = &group.target;
@@ -107,6 +111,7 @@ impl Lighting {
             conditions: Conditions::default(),
             since: Instant::now(),
             echoes: Echoes::default(),
+            history: History::default(),
         })
     }
 
@@ -114,9 +119,11 @@ impl Lighting {
         self.conditions = conditions;
         self.since = now;
         self.echoes = Echoes::default();
+        self.history.reconnect();
         for group in &mut self.groups {
             let actual = group.current(state);
             group.visit.reconnect();
+            group.detection = None;
             // Treat a change during a connection gap as physical control.
             if let Some((before, after)) = group.previous.zip(actual)
                 && after.change_from(before).is_some()
@@ -148,7 +155,8 @@ impl Lighting {
             .into_iter()
             .zip(&mut self.groups)
             .zip(readings)
-            .filter_map(|((zone, group), reading)| {
+            .filter_map(|((zone, group), (reading, detection))| {
+                group.detection = detection.or(group.detection);
                 let current = group.current(state);
                 group.previous = current.or(group.previous);
                 let action = group.visit.desired(reading, now, || conditions.turn_on(zone, minute))?;
@@ -161,6 +169,8 @@ impl Lighting {
                 group.visit.drive(action, actual, now)?;
                 let request = command(id, &group.target, &failed, action);
                 self.echoes.expect(zone, action.powered(), &request, now);
+                let trigger = LightTrigger::Auto { detection: group.detection };
+                self.history.command(zone.devices().target, action.powered(), id, trigger, now);
                 id += 1;
                 Some(request)
             })
@@ -172,29 +182,65 @@ impl Lighting {
             return;
         }
         let Some(entity) = command["target"]["entity_id"].as_str() else { return };
-        let Some((zone, on)) = self.intent(entity, command, state) else { return };
-        self.groups[zone as usize].visit.manual(on, now);
-        self.echoes.expect(zone, on, command, now);
+        if let Some((zone, on)) = self.intent(entity, command, state) {
+            self.groups[zone as usize].visit.manual(on, now);
+            self.echoes.expect(zone, on, command, now);
+            if let Some(id) = command["id"].as_u64() {
+                self.history.command(zone.devices().target, on, id, LightTrigger::Lares, now);
+            }
+        } else if entity == state.entity(SPARE_LIGHTS)
+            && let (Some(id), Some(on)) = (command["id"].as_u64(), spare_intent(command, state))
+        {
+            self.history.command(SPARE_LIGHTS, on, id, LightTrigger::Lares, now);
+        }
     }
 
     pub(in crate::net) fn message(&mut self, message: &Value, state: &Snapshot, now: Instant) {
         let event = &message["event"];
         let data = &event["data"];
         match (message["type"].as_str(), message["id"].as_u64()) {
-            (Some("result"), _) => self.echoes.result(message, now),
-            (Some("event"), Some(1)) => self.state_event(event, data, now),
+            (Some("result"), _) => {
+                self.echoes.result(message, now);
+                self.history.result(message);
+            }
+            (Some("event"), Some(1)) => {
+                self.state_event(event, data, now);
+                if let Some(entity) = data["entity_id"].as_str() {
+                    let group = Zone::ALL
+                        .into_iter()
+                        .find(|zone| self.groups[*zone as usize].target == entity)
+                        .map(|zone| zone.devices().target)
+                        .or_else(|| (entity == state.entity(SPARE_LIGHTS)).then_some(SPARE_LIGHTS));
+                    if let Some(group) = group {
+                        self.history.observe(group, event, now);
+                    }
+                }
+            }
             (Some("event"), Some(SERVICE_EVENTS)) if data["domain"] == "light" => {
                 let target = &data["service_data"]["entity_id"];
                 let entities = target.as_array().into_iter().flatten().filter_map(Value::as_str);
                 for entity in target.as_str().into_iter().chain(entities) {
                     if let Some((zone, on)) = self.intent(entity, data, state) {
                         self.echoes.push(zone, on, &event["context"], now);
+                        self.history.external(zone.devices().target, on, &event["context"], now);
+                    } else if entity == state.entity(SPARE_LIGHTS)
+                        && let Some(on) = spare_intent(data, state)
+                    {
+                        self.history.external(SPARE_LIGHTS, on, &event["context"], now);
                     }
                 }
             }
             _ => {}
         }
         self.flush(now);
+    }
+
+    pub(in crate::net) fn history(&mut self, state: &mut Snapshot, now: Instant) -> bool {
+        self.history.publish(state, now)
+    }
+
+    pub(in crate::net) fn restore_history(&self, state: &mut Snapshot) {
+        state.light_history.clone_from(&self.history.entries);
     }
 
     fn state_event(&mut self, event: &Value, data: &Value, now: Instant) {
@@ -287,6 +333,10 @@ fn request_brightness(call: &Value) -> Option<u8> {
         .as_u64()
         .and_then(|level| u8::try_from(level).ok())
         .or_else(|| data["brightness_pct"].as_f64().map(percent_to_level))
+}
+
+fn spare_intent(call: &Value, state: &Snapshot) -> Option<bool> {
+    intent_power(call, state.light(SPARE_LIGHTS).and_then(LightState::from_light).map(|light| light.on))
 }
 
 fn intent_power(call: &Value, actual: Option<bool>) -> Option<bool> {
@@ -461,7 +511,10 @@ mod tests {
 
     #[test]
     fn occupied_group_retry_targets_only_the_mismatched_available_bulb() {
-        use crate::net::{radar::Coverage, tracks::Track};
+        use crate::net::{
+            radar::Coverage,
+            tracks::{Sensor, Track},
+        };
         let mut lighting = Lighting::new(&BTreeMap::new()).unwrap();
         let start = Instant::now();
         let mut state = Snapshot::default();
@@ -471,18 +524,35 @@ mod tests {
         state.lights.insert(group.into(), off.clone());
         lighting.reconnect(Conditions::default(), &state, start);
         let origin = lighting.floor_origin;
+        let position = Vec2::new(-4.2 - origin.x, origin.y - 1.5);
+        let detection = Detection { sensor: Sensor::Kitchen, position };
         let mut frame = Frame {
-            tracks: vec![Track { id: 1, position: Vec2::new(-4.2 - origin.x, origin.y - 1.5), height: None }],
-            seen: vec![start],
+            tracks: vec![Track { id: 1, position, height: None }],
+            seen: vec![(start, detection)],
             coverage: [Coverage::Tracking(start), Coverage::Empty(start + Duration::from_secs(10)), Coverage::Unknown],
         };
         assert_eq!(lighting.actions(&state, &frame, start, 5), Vec::<Value>::new());
         let arrived = start + Duration::from_millis(400);
-        frame.seen[0] = arrived;
+        frame.seen[0].0 = arrived;
         let initial = lighting.actions(&state, &frame, arrived, 5);
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0]["target"]["entity_id"], group);
         let level = request_brightness(&initial[0]).unwrap();
+        lighting.message(
+            &json!({"id":1, "type":"event", "event":{"context":{"id":"auto"}, "data":{
+                "entity_id":group, "old_state":{"state":"off"}, "new_state":{"state":"on", "attributes":{"brightness":level}}
+            }}}),
+            &state,
+            arrived,
+        );
+        assert!(!lighting.history(&mut state, arrived));
+        lighting.message(
+            &json!({"id":5, "type":"result", "success":true, "result":{"context":{"id":"auto"}}}),
+            &state,
+            arrived,
+        );
+        assert!(lighting.history(&mut state, arrived));
+        assert_eq!(state.light_history[group][0].trigger, LightTrigger::Auto { detection: Some(detection) });
         let on = Light { level: Some(f32::from(level) / 255.0), kelvin: Some(3000), ..off.clone() };
         state.lights.insert(group.into(), on.clone());
         state.lights.insert("light.kitchen_gu10_light".into(), on);

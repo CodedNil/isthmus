@@ -76,7 +76,7 @@ impl<P: Program> Renderer<P> {
         size: [u32; 2],
         accepts: fn(&PhysicalDeviceProperties) -> bool,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
-        Self::for_window(window, size, accepts, None)
+        Self::new_with_adapter_filter_and_cache(window, size, accepts, None)
     }
 
     /// Creates a renderer with an application-specific Vulkan pipeline cache.
@@ -85,10 +85,11 @@ impl<P: Program> Renderer<P> {
         size: [u32; 2],
         cache: PathBuf,
     ) -> Result<(Self, SurfaceHandle), SetupError> {
-        Self::for_window(window, size, |_| true, Some(cache))
+        Self::new_with_adapter_filter_and_cache(window, size, |_| true, Some(cache))
     }
 
-    fn for_window(
+    /// Filters presentation adapters and optionally persists the Vulkan pipeline cache.
+    pub fn new_with_adapter_filter_and_cache(
         window: impl Window,
         size: [u32; 2],
         accepts: fn(&PhysicalDeviceProperties) -> bool,

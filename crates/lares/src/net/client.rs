@@ -1,6 +1,6 @@
 //! The plan receives light and radar updates over one WebSocket.
 use super::{
-    Command, LOCAL_ADDRESS, LevelCommand, Purifier, Snapshot, Update, access_token,
+    Command, LOCAL_ADDRESS, LevelCommand, Snapshot, Update, access_token,
     tracks::Track,
     websocket::{Socket, invalid},
 };
@@ -91,8 +91,11 @@ async fn follow(
                     let home = lights.borrow();
                     match &command {
                         Command::StopHeater => home.heater.heating(),
-                        Command::Level(LevelCommand { group, .. }) => Purifier::from_entity(group)
-                            .map_or_else(|| home.light(group).is_some(), |fan| home.fans[fan as usize].available()),
+                        Command::SetTowerOscillation(oscillating) => {
+                            home.tower_oscillation().is_some_and(|current| current != *oscillating)
+                        }
+                        Command::Level(LevelCommand { group, .. }) => home.fan(group)
+                            .map_or_else(|| home.light(group).is_some(), |(fan, _)| fan.available()),
                     }
                 };
                 if available {

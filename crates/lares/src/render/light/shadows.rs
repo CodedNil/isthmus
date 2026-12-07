@@ -251,6 +251,12 @@ fn vertical_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, s
     if span.x >= span.y {
         return EMPTY;
     }
+    // Reject prisms outside the whole aperture wedge before intersecting rounded corners.
+    let low = span * (direction.z - spread) + point.z;
+    let high = span * (direction.z + spread) + point.z;
+    if low.min_element() > blocker.heights.y + 0.000_01 || high.max_element() < blocker.heights.x - 0.000_01 {
+        return EMPTY;
+    }
     if blocker.radius > 0.0 {
         let rounded = rounded_span(local, -local_ray, half - blocker.radius, blocker.radius);
         span = span_intersection(span, rounded);
@@ -311,37 +317,50 @@ fn visibility<const VERTICAL: bool>(point: Vec3, target: Vec3, radius: f32, occl
             wall_interval(blocker, point, direction, end, spread)
         }
     };
-    let mut covered = vec2(spread, -spread);
-    let mut separate = false;
+    let mut first = EMPTY;
+    let mut second = EMPTY;
     for slot in occluders.span.x..occluders.span.y {
         let interval = interval_at(slot).clamp(Vec2::splat(-spread), Vec2::splat(spread));
         if interval.x >= interval.y {
             continue;
         }
-        if covered.x > covered.y || interval.x <= covered.y && interval.y >= covered.x {
-            covered = span_union(covered, interval);
+        // Keep the common one- and two-interval unions in registers. Revisit the blockers only
+        // when there is a third disconnected interval.
+        if first.x > first.y || overlaps(first, interval) {
+            first = span_union(first, interval);
+        } else if second.x > second.y || overlaps(second, interval) {
+            second = span_union(second, interval);
         } else {
-            separate = true;
+            return disconnected_visibility(spread, occluders.span, interval_at);
         }
-        if covered.x <= -spread && covered.y >= spread {
+        if overlaps(first, second) {
+            first = span_union(first, second);
+            second = EMPTY;
+        }
+        if first.x <= -spread && first.y >= spread {
             return 0.0;
         }
     }
-    if !separate {
-        return 1.0 - (covered.y - covered.x).max(0.0) / (2.0 * spread);
-    }
+    let blocked = (first.y - first.x).max(0.0) + (second.y - second.x).max(0.0);
+    1.0 - blocked / (2.0 * spread)
+}
 
+const fn overlaps(a: Vec2, b: Vec2) -> bool {
+    a.x <= b.y && b.x <= a.y
+}
+
+fn disconnected_visibility(spread: f32, slots: UVec2, interval_at: impl Fn(u32) -> Vec2) -> f32 {
     // Resolve disconnected blocker intervals exactly.
     let mut cursor = -spread;
     let mut open = 0.0;
     // Each iteration passes at least one interval endpoint or reaches the emitter edge.
-    for _ in 0..=(2 * (occluders.span.y - occluders.span.x)) {
+    for _ in 0..=(2 * (slots.y - slots.x)) {
         if cursor >= spread {
             break;
         }
         let mut furthest = cursor;
         let mut next = spread;
-        for slot in occluders.span.x..occluders.span.y {
+        for slot in slots.x..slots.y {
             let interval = interval_at(slot);
             if interval.y <= cursor || interval.x >= spread {
                 continue;
@@ -656,6 +675,22 @@ mod tests {
         let visible = |count| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, occluders(&blockers[..count]));
         assert!(visible(2) > 0.4);
         assert!(visible(3) < 0.001);
+    }
+
+    #[test]
+    fn disconnected_shadows_preserve_every_gap() {
+        let blockers = [-0.14, 0.0, 0.14].map(|y| blocker(vec2(1.0, y), vec2(0.04, 0.03), 2.4));
+        let spread = 0.20;
+        for count in 1..=blockers.len() {
+            let blocked = blockers[..count]
+                .iter()
+                .map(|&block| wall_interval(block, Vec3::ZERO, Vec3::X, 1.90, spread))
+                .map(|interval| interval.y - interval.x)
+                .sum::<f32>();
+            let expected = 1.0 - blocked / (2.0 * spread);
+            let light = visibility::<false>(Vec3::ZERO, Vec3::X * 2.0, 0.4, occluders(&blockers[..count]));
+            assert!((light - expected).abs() < 0.0001);
+        }
     }
 
     #[test]

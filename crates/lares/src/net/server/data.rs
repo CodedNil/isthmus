@@ -1,14 +1,16 @@
 //! Translate Home Assistant entity snapshots and recorder rows into Lares telemetry.
 
 use super::{HEATER_METER, HEATER_SWITCH, HISTORY_WINDOW, POWER_ENTITY};
-use crate::net::{AirSensor, Fan, Heater, HistorySample, Light, POWER_BUCKETS, Purifier, Snapshot};
+use crate::net::{
+    AirMetric, AirSensor, Fan, Heater, HistorySample, Light, POWER_BUCKETS, Purifier, Snapshot, TOWER_FAN,
+};
 use jiff::Timestamp;
 use serde_json::Value;
 use std::mem;
 
 pub(super) fn apply_history(state: &mut Snapshot, rows: &Value, start: i64) {
     state.power_history = Some(power_buckets(&rows[POWER_ENTITY], start));
-    for ((sensor, entity), reading) in AirSensor::ALL.into_iter().zip(&mut state.air) {
+    for (sensor, entity) in AirSensor::ENTITIES {
         let mut samples: Vec<_> = recorder_rows(&rows[entity], start)
             .map(|(time, value)| HistorySample {
                 time: (time / HISTORY_WINDOW as f64) as f32,
@@ -16,17 +18,17 @@ pub(super) fn apply_history(state: &mut Snapshot, rows: &Value, start: i64) {
             })
             .collect();
         samples.sort_by(|a, b| a.time.total_cmp(&b.time));
-        reading.history = Some(samples);
+        state.air_reading_mut(sensor).history = Some(samples);
     }
 }
 
 fn air_reading(sensor: AirSensor, value: Option<&str>) -> Option<f32> {
     let value = number(value)?;
     let valid = match sensor {
-        AirSensor::LoungePurifier | AirSensor::BedroomPurifier | AirSensor::Particles => (0.0..5500.0).contains(&value),
-        AirSensor::Humidity => (0.0..=100.0).contains(&value),
-        AirSensor::Voc => value >= 0.0,
-        AirSensor::Temperature => true,
+        AirSensor::Purifier(_) | AirSensor::Monitor(_, AirMetric::Particles) => (0.0..5500.0).contains(&value),
+        AirSensor::Monitor(_, AirMetric::Humidity) => (0.0..=100.0).contains(&value),
+        AirSensor::Monitor(_, AirMetric::Voc | AirMetric::CarbonDioxide) => value >= 0.0,
+        AirSensor::Monitor(_, AirMetric::Temperature) => true,
     };
     valid.then_some(value)
 }
@@ -123,14 +125,23 @@ pub(super) fn apply_state(
     }
     let value = state["state"].as_str();
     let on = value == Some("on");
-    if let Some(fan) = Purifier::from_entity(entity) {
-        let fan = &mut snapshot.fans[fan as usize];
-        let attributes = &state["attributes"];
+    let attributes = &state["attributes"];
+    let mut oscillation_changed = false;
+    let fan = if entity == TOWER_FAN {
+        let oscillating =
+            value.filter(|value| matches!(*value, "on" | "off")).and_then(|_| attributes["oscillating"].as_bool());
+        oscillation_changed = replace(&mut snapshot.tower_fan_oscillating, oscillating);
+        Some(&mut snapshot.tower_fan)
+    } else {
+        Purifier::from_entity(entity).map(|fan| &mut snapshot.fans[fan as usize])
+    };
+    if let Some(fan) = fan {
         let level = device_level(value, || attributes["percentage"].as_u64().map(|v| v.min(100) as f32 / 100.0));
-        return replace(fan, Fan { level, auto: on && attributes["preset_mode"] == "auto", ..*fan });
+        let changed = replace(fan, Fan { level, auto: on && attributes["preset_mode"] == "auto", ..*fan });
+        return changed || oscillation_changed;
     }
-    if let Some((sensor, _)) = AirSensor::ALL.into_iter().find(|&(_, id)| id == entity) {
-        return replace(&mut snapshot.air[sensor as usize].current, air_reading(sensor, value));
+    if let Some((sensor, _)) = AirSensor::ENTITIES.into_iter().find(|&(_, id)| id == entity) {
+        return replace(&mut snapshot.air_reading_mut(sensor).current, air_reading(sensor, value));
     }
     let changed_at = || state["last_changed"].as_str()?.parse::<Timestamp>().ok();
     let reading = match entity {

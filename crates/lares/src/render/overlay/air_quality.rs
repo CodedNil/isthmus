@@ -4,7 +4,7 @@ use super::{
     history::{self, Panel},
 };
 use crate::{
-    net::Purifier,
+    net::{AirSensor, Purifier},
     render::{camera::Perspective, scene::Scene},
 };
 use isthmus_2d::prelude::*;
@@ -63,7 +63,7 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
     };
     history::panel(frame, graph.panel, opacity);
 
-    let sensor = fan.sensor() as usize;
+    let sensor = AirSensor::Purifier(fan).index();
     let reading = &scene.home.air[sensor];
     let samples = reading.history.as_deref().unwrap_or_default();
     let readings = scene.home.air[..2].iter().flat_map(|reading| {
@@ -135,12 +135,12 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{home, render::camera::Camera};
+    use crate::home;
 
     #[test]
     fn chart_hover() {
         let scene = Scene::new(&home::rooms(), 0.0);
-        let camera = Camera::fit(scene.bounds).perspective(vec2(1200.0, 800.0));
+        let camera = Perspective::fit(scene.bounds, vec2(1200.0, 800.0));
         let fan = anchor(&scene, Purifier::Bedroom, camera).unwrap();
         let mut hover = (Purifier::Lounge, Readout::default());
         advance(&mut hover, &scene, camera, Some(fan.0), 0.24);

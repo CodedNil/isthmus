@@ -16,9 +16,7 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
         let bin = Mark::new(scene.objects[bin], FURNITURE);
         let (center, scale) = camera.project(bin.quad.center, bin.top);
         let width = bin.quad.size.x * scale;
-        if camera.screen().expanded(width).contains(center) {
-            let line = Line::new(&days.to_string(), (width * 0.62).clamp(9.0, 42.0), 750.0);
-            draw_text(frame, line.centered(center), vec4(0.94, 0.97, 1.0, 1.0));
-        }
+        let line = Line::new(&days.to_string(), (width * 0.62).clamp(9.0, 42.0), 750.0);
+        draw_text(frame, line.centered(center), vec4(0.94, 0.97, 1.0, 1.0));
     }
 }

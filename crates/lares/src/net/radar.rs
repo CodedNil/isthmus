@@ -1,6 +1,6 @@
 //! The local Shelly live tracking stream.
 use super::{
-    tracks::{RadarTrack, Track, fuse},
+    tracks::{Detection, RadarTrack, Track, fuse},
     websocket::Socket,
 };
 use serde::Deserialize as _;
@@ -75,7 +75,7 @@ impl Sample {
 #[derive(Debug, Default)]
 pub(super) struct Frame {
     pub(super) tracks: Vec<Track>,
-    pub(super) seen: Vec<Instant>,
+    pub(super) seen: Vec<(Instant, Detection)>,
     pub(super) coverage: [Coverage; 3],
 }
 
@@ -221,7 +221,7 @@ pub(super) fn subscribe() -> watch::Receiver<Frame> {
             let samples = changes.borrow_and_update();
             let (tracks, seen) = fuse(samples.each_ref().map(|sample| (sample.tracks.as_slice(), sample.seen)))
                 .into_iter()
-                .filter_map(|(track, seen)| Some((track, seen?)))
+                .filter_map(|(track, (seen, detection))| Some((track, (seen?, detection))))
                 .unzip();
             latest.send_replace(Frame { tracks, seen, coverage: samples.each_ref().map(Sample::coverage) });
         }

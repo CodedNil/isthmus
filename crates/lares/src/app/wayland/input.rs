@@ -24,6 +24,7 @@ pub(super) struct Input {
     pub(super) touch: Option<WlTouch>,
     pub(super) touch_id: Option<i32>,
     pub(super) pointer_focus: Option<(u32, Option<Shape>)>,
+    pub(super) pointer_position: (f64, f64),
 }
 
 impl Wayland {
@@ -41,10 +42,14 @@ impl Wayland {
     }
 
     fn move_pointer(&mut self, x: f64, y: f64, hover: bool) {
+        if hover {
+            self.input.pointer_position = (x, y);
+        }
         let size = Vec2::from_array(self.pixel_size().map(|pixels| pixels as f32));
         let logical = Vec2::from_array(self.logical.map(|points| points as f32));
         self.with_input(|app| {
-            app.pointer_moved(vec2(x as f32, y as f32) * (size / logical), size);
+            app.resize(size);
+            app.pointer_moved(vec2(x as f32, y as f32) * (size / logical));
             if !hover {
                 app.pointer_left();
             }
@@ -52,8 +57,18 @@ impl Wayland {
         self.update_cursor();
     }
 
+    pub(super) fn update_pointer_mapping(&mut self) {
+        if self.input.pointer_focus.is_some() && self.input.touch_id.is_none() {
+            let (x, y) = self.input.pointer_position;
+            self.move_pointer(x, y, true);
+        }
+    }
+
     fn press_pointer(&mut self, pressed: bool) {
-        self.with_input(|app| if pressed { app.press(Instant::now()) } else { app.release(Instant::now(), true) });
+        let touch = self.input.touch_id.is_some();
+        self.with_input(
+            |app| if pressed { app.press(Instant::now(), touch) } else { app.release(Instant::now(), true) },
+        );
         if let Some(runtime) = &mut self.runtime {
             runtime.send_commands();
         }
@@ -131,11 +146,6 @@ dispatch!(WlPointer, |state, _proxy, event, _queue| {
             wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(button), .. } => {
                 state.press_pointer(button == wl_pointer::ButtonState::Pressed);
             }
-            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. }
-                if value != 0.0 =>
-            {
-                state.with_input(|app| app.scrolled(value.signum() as f32));
-            }
             _ => {}
         },
         _ => {}
@@ -147,7 +157,7 @@ dispatch!(WlTouch, |state, _proxy, event, _queue| {
         wl_touch::Event::Down { id, surface, x, y, .. }
             if state.input.touch_id.is_none()
                 && surface == state.window.wl
-                && state.runtime.as_ref().is_some_and(|runtime| !runtime.app.is_dragging()) =>
+                && state.runtime.as_ref().is_some_and(|runtime| !runtime.app.is_pressing()) =>
         {
             state.input.touch_id = Some(id);
             state.move_pointer(x, y, false);

@@ -24,9 +24,6 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
     let Some(heater) = scene.locate(Kind::DeskHeater) else { return };
     let cap = scene.marker(camera, heater);
     let (center, radius) = cap;
-    if !camera.screen().expanded(radius.max(14.0)).contains(center) {
-        return;
-    }
     let heating = scene.home.heater.heating();
     let line = Line::new(&format!("{watts:.0} W"), (radius * 0.47).clamp(9.0, 32.0), 700.0);
     let label = center + Vec2::Y * if heating { (radius * 0.30).max(6.0) } else { 0.0 };
