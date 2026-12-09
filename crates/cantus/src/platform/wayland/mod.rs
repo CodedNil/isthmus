@@ -109,7 +109,18 @@ pub fn run_config(config: config::Config) {
         clipboard: globals.bind(&qhandle, 1..=3, ()).ok().map(|manager| Clipboard::new(manager, &seat, &qhandle)),
         cantus: CantusApp::new(sender, config),
         background_manager: globals.bind(&qhandle, 1..=1, ()).ok(),
-        ..
+        gpu: None,
+        gpu_retry: None,
+        should_exit: false,
+        pointer: None,
+        keyboard: None,
+        xkb_state: None,
+        repeat_delay: Duration::ZERO,
+        repeat_interval: Duration::ZERO,
+        repeat: None,
+        output: None,
+        frame_callback: None,
+        surfaces: [const { None }; View::VARIANTS.len()],
     };
 
     // Bind every output so names arrive; the configured monitor replaces the first.
@@ -161,28 +172,28 @@ pub fn run_config(config: config::Config) {
 }
 
 struct LayerShellApp {
-    gpu: Option<Renderer> = None,
-    gpu_retry: Option<Instant> = None,
+    gpu: Option<Renderer>,
+    gpu_retry: Option<Instant>,
     cantus: CantusApp,
 
-    should_exit: bool = false,
+    should_exit: bool,
 
     compositor: WlCompositor,
     shell: ZwlrLayerShellV1,
     viewporter: WpViewporter,
     fractional: WpFractionalScaleManagerV1,
-    pointer: Option<WlPointer> = None,
-    keyboard: Option<WlKeyboard> = None,
-    xkb_state: Option<xkb::State> = None,
+    pointer: Option<WlPointer>,
+    keyboard: Option<WlKeyboard>,
+    xkb_state: Option<xkb::State>,
     /// Repeat timing advertised by the compositor; zero disables repetition.
-    repeat_delay: Duration = Duration::ZERO,
-    repeat_interval: Duration = Duration::ZERO,
+    repeat_delay: Duration,
+    repeat_interval: Duration,
     /// The held key waiting to repeat and when it next fires.
-    repeat: Option<(xkb::Keycode, Instant)> = None,
+    repeat: Option<(xkb::Keycode, Instant)>,
     clipboard: Option<Clipboard>,
-    output: Option<WlOutput> = None,
-    frame_callback: Option<WlCallback> = None,
-    surfaces: [Option<WaylandSurface>; View::VARIANTS.len()] = [const { None }; View::VARIANTS.len()],
+    output: Option<WlOutput>,
+    frame_callback: Option<WlCallback>,
+    surfaces: [Option<WaylandSurface>; View::VARIANTS.len()],
     background_manager: Option<ExtBackgroundEffectManagerV1>,
 }
 

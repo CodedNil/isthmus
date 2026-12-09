@@ -1,6 +1,6 @@
 //! Glyph records shared by the host and the shader: curves, placement, and distance evaluation.
 #[cfg(target_arch = "spirv")]
-use isthmus::Float;
+use isthmus::spirv_std::num_traits::Float as _;
 use isthmus::{
     F16x2, MinMax, ShaderData,
     glam::{UVec2, Vec2, vec2},

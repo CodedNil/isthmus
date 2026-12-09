@@ -192,10 +192,16 @@ struct RichsyncChunk {
     offset: f32,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Voice {
-    singer: Option<usize> = Some(0),
+    singer: Option<usize>,
     backing: bool,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self { singer: Some(0), backing: false }
+    }
 }
 
 fn performers(lines: &[RichsyncLine], matched: &Value) -> Vec<Voice> {

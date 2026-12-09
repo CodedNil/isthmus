@@ -3,9 +3,10 @@ use core::mem;
 use std::time::Instant;
 
 /// The queue, its playback position, and the on-screen position.
+#[derive(Default)]
 pub struct Queue {
-    pub tracks: Vec<Track> = Vec::new(),
-    pub index: usize = 0,
+    pub tracks: Vec<Track>,
+    pub index: usize,
     pub timeline: Timeline,
 }
 
@@ -105,16 +106,30 @@ impl Queue {
 
 /// A monotonic playback clock and its smoothed position on screen.
 pub struct Timeline {
-    pub position_ms: f32 = 0.0,
-    pub rate: f32 = 0.0,
+    pub position_ms: f32,
+    pub rate: f32,
     pub observed_at: Instant,
     // f64, since f32 is too coarse over hours.
-    pub start_ms: f64 = 0.0,
-    pub movement: f32 = 0.0,
+    pub start_ms: f64,
+    pub movement: f32,
     /// Eased scroll-wheel drag, in ms.
-    pub(super) scroll_ms: f64 = 0.0,
+    pub(super) scroll_ms: f64,
     /// When `start_ms` last advanced.
-    pub(crate) updated_at: Option<Instant> = None,
+    pub(crate) updated_at: Option<Instant>,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self {
+            position_ms: 0.0,
+            rate: 0.0,
+            observed_at: Instant::now(),
+            start_ms: 0.0,
+            movement: 0.0,
+            scroll_ms: 0.0,
+            updated_at: None,
+        }
+    }
 }
 
 impl Timeline {
@@ -147,7 +162,7 @@ mod tests {
 
     #[test]
     fn timeline_precision() {
-        let mut timeline = Timeline { rate: 1.0, start_ms: -100_000_000.0, observed_at: Instant::now(), .. };
+        let mut timeline = Timeline { rate: 1.0, start_ms: -100_000_000.0, ..Timeline::default() };
         let delta = 1.0 / 165.0;
         let step = f64::from(delta) * 1000.0;
         for _ in 0..1650 {

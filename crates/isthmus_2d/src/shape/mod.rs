@@ -1,9 +1,11 @@
 //! Signed-distance shapes: constructors for common outlines, composed through [`Sdf`].
 use crate::{Quad, Rect};
 use core::f32::consts::TAU;
+#[cfg(target_arch = "spirv")]
+use isthmus::spirv_std::num_traits::Float as _;
 use isthmus::{
-    Float, MinMax,
-    glam::{Vec2, vec2},
+    MinMax,
+    glam::{FloatExt, Vec2, vec2},
 };
 pub use sample::Sample;
 pub use sdf::Sdf;

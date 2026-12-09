@@ -4,6 +4,7 @@ use std::{env, io, path::PathBuf};
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let (mut generate, mut launcher, mut config) = (false, false, None);
+    let mut update_options = false;
     while let Some(arg) = args.next() {
         if arg == "--config" {
             let path = args
@@ -13,12 +14,17 @@ fn main() -> io::Result<()> {
             config = Some(PathBuf::from(path));
         } else if arg == "--generate-nix-options" {
             generate = true;
+        } else if arg == "--update-nix-options" {
+            update_options = true;
         } else if arg == "--launcher" {
             launcher = true;
         }
     }
     if generate {
         return cantus::generate_nix_options();
+    }
+    if update_options {
+        cantus::generate_nix_options()?;
     }
     if launcher {
         return platform::trigger_launcher();

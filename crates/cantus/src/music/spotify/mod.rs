@@ -281,19 +281,19 @@ fn playback_position(player: &PlayerState, server_now: i64) -> (f32, f32) {
 struct SpotifyWorker {
     session: Arc<Session>,
     updater: AppUpdater,
-    connection_id: String = String::new(),
-    active_device: Option<String> = None,
+    connection_id: String,
+    active_device: Option<String>,
     playlist_targets: ArrayVec<String, MAX_PLAYLIST_TARGETS>,
     cached_playlists: Arc<HashMap<PlaylistId, CachedPlaylist>>,
-    root_revision: Vec<u8> = Vec::new(),
-    ratings_enabled: bool = false,
+    root_revision: Vec<u8>,
+    ratings_enabled: bool,
     track_metadata: Metadata,
-    metadata_dirty: bool = false,
-    player: Option<PlayerState> = None,
-    queue_context: String = String::new(),
-    skip_forward: Option<bool> = None,
-    server_clock: Option<(i64, TokioInstant)> = None,
-    mpris: Option<watch::Sender<Option<mpris::Playback>>> = None,
+    metadata_dirty: bool,
+    player: Option<PlayerState>,
+    queue_context: String,
+    skip_forward: Option<bool>,
+    server_clock: Option<(i64, TokioInstant)>,
+    mpris: Option<watch::Sender<Option<mpris::Playback>>>,
 }
 
 impl SpotifyWorker {
@@ -304,7 +304,16 @@ impl SpotifyWorker {
             playlist_targets: ArrayVec::new(),
             cached_playlists: Arc::default(),
             track_metadata: HashMap::new(),
-            ..
+            connection_id: String::new(),
+            active_device: None,
+            root_revision: Vec::new(),
+            ratings_enabled: false,
+            metadata_dirty: false,
+            player: None,
+            queue_context: String::new(),
+            skip_forward: None,
+            server_clock: None,
+            mpris: None,
         }
     }
 
@@ -715,7 +724,7 @@ fn image_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::music::queue::{Queue, Timeline};
+    use crate::music::queue::Queue;
     use calloop::channel;
 
     const REQUESTED: &str = "spotify:track:6vWfZZyIlODYPMEbsrOK3G";
@@ -825,7 +834,7 @@ mod tests {
         queued.image = Some("https://i.scdn.co/image/already-loaded".into());
         let interaction_id = queued.interaction_id;
         let image = queued.image.clone();
-        let mut queue = Queue { tracks: vec![queued], timeline: Timeline { observed_at: Instant::now(), .. }, .. };
+        let mut queue = Queue { tracks: vec![queued], ..Queue::default() };
 
         provided.uri = PLAYBACK.into();
         let playing = track_from_provided(&provided, None, Some(160_342));

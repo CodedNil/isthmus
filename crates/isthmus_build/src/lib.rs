@@ -2,6 +2,7 @@
 #![expect(clippy::wildcard_enum_match_arm, reason = "syn's syntax enums are non-exhaustive")]
 use anyhow::{Context as _, Result, bail};
 use cargo::{Consumer, directive, write_if_changed};
+use isthmus_syntax::shader::module_filename;
 use quote::{format_ident, quote};
 use spirv_builder::{Capability, ModuleResult, SpirvBuilder, SpirvMetadata};
 use std::{
@@ -17,6 +18,11 @@ mod manifest;
 
 /// Extracts shaders from a Rust source module.
 pub fn build(source: &str) -> Result<()> {
+    build_to(source, Path::new(&env::var("OUT_DIR")?))
+}
+
+/// Extracts shaders and writes the modules and manifest to an existing directory.
+pub fn build_to(source: &str, output: &Path) -> Result<()> {
     let consumer = Consumer::discover()?;
     let name = format_ident!("{}", consumer.isthmus_name()?);
     let isthmus = quote!(::#name);
@@ -37,27 +43,23 @@ pub fn build(source: &str) -> Result<()> {
     }
 
     let modules = compile(&shader_crate, &cache)?;
-    let output = env::var("OUT_DIR")?;
-    let output = Path::new(&output);
     let entries: Vec<_> =
         generated.shaders.iter().flat_map(|shader| [shader.vertex_entry(), shader.fragment_entry()]).collect();
     for entry in entries {
         let module = modules.get(&entry).with_context(|| format!("shader entry {entry} was not exported"))?;
         let binary = fs::read(module).with_context(|| format!("read {}", module.display()))?;
-        write_if_changed(&output.join(format!("{entry}.spv")), binary)?;
+        write_if_changed(&output.join(module_filename(&entry)), binary)?;
     }
     // Sorted by name, so that drawing finds a shader by binary search.
     let mut sorted: Vec<_> = generated.shaders.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     let metadata = sorted.into_iter().map(|shader| shader.metadata(&isthmus));
-    write_if_changed(
-        &output.join("isthmus.manifest.rs"),
-        quote!({
-            use #isthmus::{Blend, __private::ShaderEntry};
-            &[#(#metadata),*]
-        })
-        .to_string(),
-    )
+    let manifest = syn::parse2(quote! {
+        use #isthmus::{Blend, __private::ShaderEntry};
+        pub(super) const SHADERS: &[ShaderEntry] = &[#(#metadata),*];
+    })?;
+    let manifest = prettyplease::unparse(&manifest);
+    write_if_changed(&output.join("shader_manifest.rs"), manifest)
 }
 
 /// Builds the shader crate with Rust-GPU into one SPIR-V module per entry point.

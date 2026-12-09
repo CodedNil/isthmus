@@ -32,10 +32,13 @@ impl Declaration {
         let (marker, globals) = (Self::marker(), &self.globals);
         quote! {
             #marker
+            mod __isthmus_shader_manifest {
+                include!(concat!(env!("OUT_DIR"), "/shader_manifest.rs"));
+            }
             impl #isthmus::Program for Program {
                 type Globals = #globals;
                 const SHADERS: &'static [#isthmus::__private::ShaderEntry] =
-                    include!(concat!(env!("OUT_DIR"), "/isthmus.manifest.rs"));
+                    __isthmus_shader_manifest::SHADERS;
             }
             /// Drawing context for this shader program.
             pub type Frame<'draw> = #isthmus::Frame<'draw, Program>;

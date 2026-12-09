@@ -6,6 +6,14 @@ pub use slices::SliceIndices;
 use syn::{ExprClosure, Ident, Path, Type, parse_quote};
 use upload::Upload;
 
+const ENTRY_PREFIX: &str = "isthmus_";
+
+/// Names the file for an exported entry without its Rust identifier prefix.
+pub fn module_filename(entry: &str) -> String {
+    let name = entry.strip_prefix(ENTRY_PREFIX).unwrap_or(entry);
+    format!("{name}.spv")
+}
+
 mod chain;
 mod gpu;
 mod slices;
@@ -62,7 +70,7 @@ impl Shader {
         // Entry points are identifiers, so the name is reduced to letters and digits.
         let identifier: String =
             name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
-        let entry = format!("isthmus_{identifier}");
+        let entry = format!("{ENTRY_PREFIX}{identifier}");
         Ok(Self { name, uploads, shape, paint, blend, format, depth, entry })
     }
 
@@ -94,6 +102,7 @@ impl Shader {
     pub fn metadata(&self, isthmus: &TokenStream) -> TokenStream {
         let (name, blend, depth) = (&self.name, &self.blend, self.depth);
         let (vertex, fragment) = (self.vertex_entry(), self.fragment_entry());
+        let (vertex_file, fragment_file) = (module_filename(&vertex), module_filename(&fragment));
         let images = self.images().count();
         let format = self.format.as_ref().map_or_else(
             || quote!(None),
@@ -104,8 +113,8 @@ impl Shader {
                 #name, Blend::#blend, #images, #format, #depth,
                 [concat!(#vertex, "\0"), concat!(#fragment, "\0")],
                 [
-                    include_bytes!(concat!(env!("OUT_DIR"), "/", #vertex, ".spv")),
-                    include_bytes!(concat!(env!("OUT_DIR"), "/", #fragment, ".spv")),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", #vertex_file)),
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", #fragment_file)),
                 ],
             )
         })

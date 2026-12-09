@@ -61,10 +61,9 @@ struct Press {
     up: bool,
 }
 
-#[derive(Default)]
 pub struct Interaction {
     /// False when another surface owns input.
-    pub enabled: bool = true,
+    pub enabled: bool,
     /// Rects where the surface takes pointer input.
     pub input_regions: Vec<Rect>,
     position: Vec2,
@@ -75,6 +74,21 @@ pub struct Interaction {
     scroll: i32,
     /// This frame's widgets in drawing order; the last hit is on top.
     widgets: Vec<(u64, Outline)>,
+}
+
+impl Default for Interaction {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            input_regions: Vec::new(),
+            position: Vec2::ZERO,
+            inside: false,
+            press: None,
+            hot: None,
+            scroll: 0,
+            widgets: Vec::new(),
+        }
+    }
 }
 
 impl Interaction {

@@ -1423,9 +1423,22 @@ rec {
           {
             name = "isthmus_build";
             packageId = "isthmus_build";
+            optional = true;
+          }
+          {
+            name = "sha2";
+            packageId = "sha2";
+          }
+          {
+            name = "tempfile";
+            packageId = "tempfile";
+            optional = true;
           }
         ];
-
+        features = {
+          "rebuild-shaders" = [ "dep:isthmus_build" "dep:tempfile" ];
+        };
+        resolvedDefaultFeatures = [ "rebuild-shaders" ];
       };
       "cargo-platform 0.2.0" = rec {
         crateName = "cargo-platform";

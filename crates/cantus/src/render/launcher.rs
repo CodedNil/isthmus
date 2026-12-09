@@ -198,6 +198,7 @@ struct SearchEngine {
     label: String,
     icon: Option<Image>,
     icon_requested_in: Option<u64>,
+    icon_loading: bool,
 }
 
 enum Entry {
@@ -207,14 +208,19 @@ enum Entry {
     Timer { request: Request, label: String },
 }
 
-#[derive(Default)]
 struct EntryView<'entry> {
     identity: u64,
     image: Option<&'entry Image>,
     name: &'entry str,
     detail: &'entry str,
-    action: &'static str = "Open",
+    action: &'static str,
     alternate: Option<&'entry str>,
+}
+
+impl Default for EntryView<'_> {
+    fn default() -> Self {
+        Self { identity: 0, image: None, name: "", detail: "", action: "Open", alternate: None }
+    }
 }
 
 impl LauncherState {
@@ -224,11 +230,15 @@ impl LauncherState {
             .into_iter()
             .map(|config| {
                 let label = format!("Search with {}", config.name);
-                SearchEngine { config, label, icon: None, icon_requested_in: None }
+                SearchEngine { config, label, icon: None, icon_requested_in: None, icon_loading: false }
             })
             .collect();
         platform::start_app_catalog(&background.updater);
-        Self { calc, providers, background: Some(background.clone()), ..Default::default() }
+        let mut launcher = Self { calc, providers, background: Some(background.clone()), ..Default::default() };
+        for provider in 0..launcher.providers.len() {
+            launcher.request_provider_icon(provider);
+        }
+        launcher
     }
 
     pub fn toggle(&mut self) {
@@ -258,23 +268,38 @@ impl LauncherState {
         }
     }
 
-    fn request_visible_icons(&mut self) {
-        let Some(background) = self.background.as_ref().filter(|_| self.open) else {
+    fn request_provider_icon(&mut self, provider: usize) {
+        let Some(background) = &self.background else {
             return;
         };
-        if let Some(&Entry::Search { provider, .. }) = self.entries.last()
-            && let engine = &mut self.providers[provider]
-            && engine.icon.is_none()
-            && engine.icon_requested_in != Some(self.session)
-        {
-            engine.icon_requested_in = Some(self.session);
-            let url = engine.config.icon.clone();
-            let http = background.http.clone();
-            background.spawn_update(async move {
-                let icon = load_provider_icon(&http, &url).await?;
-                Some(move |app: &mut CantusApp| app.launcher.providers[provider].icon = Some(icon))
-            });
+        let engine = &mut self.providers[provider];
+        if engine.icon.is_some() || engine.icon_loading || engine.icon_requested_in == Some(self.session) {
+            return;
         }
+        engine.icon_requested_in = Some(self.session);
+        engine.icon_loading = true;
+        let url = engine.config.icon.clone();
+        let http = background.http.clone();
+        background.spawn_update(async move {
+            let icon = load_provider_icon(&http, &url).await;
+            Some(move |app: &mut CantusApp| {
+                let engine = &mut app.launcher.providers[provider];
+                engine.icon = icon;
+                engine.icon_loading = false;
+            })
+        });
+    }
+
+    fn request_visible_icons(&mut self) {
+        if !self.open {
+            return;
+        }
+        if let Some(&Entry::Search { provider, .. }) = self.entries.last() {
+            self.request_provider_icon(provider);
+        }
+        let Some(background) = &self.background else {
+            return;
+        };
         let sources: Vec<_> = self
             .entries
             .iter()
@@ -719,6 +744,7 @@ mod tests {
                     label: String::new(),
                     icon: None,
                     icon_requested_in: None,
+                    icon_loading: false,
                 })
                 .into(),
             ..Default::default()

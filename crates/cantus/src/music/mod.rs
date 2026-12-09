@@ -6,7 +6,7 @@ use crate::{
 use arrayvec::ArrayString;
 use enrichment::TrackCache;
 use isthmus_2d::Ramp;
-use queue::{Queue, Timeline};
+use queue::Queue;
 use std::{
     collections::HashSet,
     error::Error,
@@ -35,11 +35,11 @@ static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Music {
     pub resources: TrackCache,
-    pub playing: bool = false,
+    pub playing: bool,
     pub queue: Queue,
-    pub playlists: Vec<CondensedPlaylist> = Vec::new(),
+    pub playlists: Vec<CondensedPlaylist>,
     pub last_toggle: Instant,
-    scroll_restart: Option<(u64, Instant)> = None,
+    scroll_restart: Option<(u64, Instant)>,
     pub(crate) spotify: spotify::Spotify,
 }
 
@@ -47,10 +47,12 @@ impl Music {
     pub(crate) fn new(config: &Config, background: &Background, local_playback: watch::Receiver<bool>) -> Self {
         Self {
             resources: TrackCache::default(),
-            queue: Queue { timeline: Timeline { observed_at: Instant::now(), .. }, .. },
+            queue: Queue::default(),
             last_toggle: Instant::now(),
             spotify: spotify::Spotify::new(config, background, local_playback),
-            ..
+            playing: false,
+            playlists: Vec::new(),
+            scroll_restart: None,
         }
     }
 

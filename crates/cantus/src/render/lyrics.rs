@@ -392,7 +392,7 @@ mod tests {
         let exact = original.placed(&mut arena, Vec2::ZERO);
         let field = cached.placed(&mut arena, Vec2::ZERO);
         let (exact, field) = (Text::on(exact, &arena.shared), Text::on(field, &arena.shared));
-        let mut maximum_error = 0.0;
+        let mut maximum_error: f32 = 0.0;
         for y in -50..50 {
             for x in -30..(original.text.width * 3.0) as i32 + 30 {
                 let point = vec2(x as f32 / 3.0 + 0.13, y as f32 / 3.0 + 0.07);

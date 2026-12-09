@@ -273,10 +273,9 @@ struct WorldClock {
     weather: String,
 }
 
-#[derive(Default)]
 pub struct WeatherPanel {
     expansion: Ramp,
-    sun_hours: [f32; 2] = [6.0, 18.0],
+    sun_hours: [f32; 2],
     temperature: String,
     utc_offset: Option<Offset>,
     details: String,
@@ -288,6 +287,25 @@ pub struct WeatherPanel {
     arrow_hover: [Ramp; 2],
     /// Animated presence of the timer readout.
     timer_presence: Ramp,
+}
+
+impl Default for WeatherPanel {
+    fn default() -> Self {
+        Self {
+            expansion: Ramp::default(),
+            sun_hours: [6.0, 18.0],
+            temperature: String::new(),
+            utc_offset: None,
+            details: String::new(),
+            hourly: Default::default(),
+            daily: Default::default(),
+            timezones: ArrayVec::new(),
+            month_offset: 0,
+            month_hover: Ramp::default(),
+            arrow_hover: [Ramp::default(); 2],
+            timer_presence: Ramp::default(),
+        }
+    }
 }
 
 /// Geometry shared by the panel and its text during one draw.

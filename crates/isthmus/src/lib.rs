@@ -1,6 +1,5 @@
 //! Vulkan rendering and the Rust shader ABI.
 #![cfg_attr(target_arch = "spirv", no_std, feature(asm_experimental_arch))]
-#![feature(trait_alias)]
 
 extern crate self as isthmus;
 
@@ -37,7 +36,8 @@ mod program;
 mod stage;
 
 /// Floating-point math and interpolation available on both host and shader targets.
-pub trait Float = glam::FloatExt + num_traits::Float;
+pub trait Float: glam::FloatExt + num_traits::Float {}
+impl<T: glam::FloatExt + num_traits::Float> Float for T {}
 
 /// Common shader types and operations, intended for `use isthmus::prelude::*`.
 pub mod prelude {
@@ -48,6 +48,8 @@ pub mod prelude {
         Unorm16x2, glam::prelude::*, program,
     };
     pub use spirv_std::arch::Derivative;
+    #[cfg(target_arch = "spirv")]
+    pub use spirv_std::num_traits::Float as _;
 }
 
 #[doc(hidden)]

@@ -4,6 +4,9 @@ license.workspace = true
 name = "cantus"
 version = "0.10.0"
 
+[features]
+rebuild-shaders = ["dep:isthmus_build", "dep:tempfile"]
+
 [dependencies]
 # Workspace crates
 isthmus = { workspace = true, features = ["wayland"] }
@@ -94,7 +97,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [build-dependencies]
-isthmus_build.workspace = true
+isthmus_build = { workspace = true, optional = true }
+sha2 = "0.11.3"
+tempfile = { workspace = true, optional = true }
 
 [lints]
 workspace = true

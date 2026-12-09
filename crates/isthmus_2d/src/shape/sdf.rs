@@ -1,7 +1,10 @@
 //! The `Sdf` trait: distance, bounds and outline, with combinators that preserve all three.
 use super::{Sample, Shape};
 use crate::Rect;
-use isthmus::{Float, Fragment, Primitive, glam::Vec2};
+use isthmus::{
+    Fragment, Primitive,
+    glam::{FloatExt, Vec2},
+};
 
 /// Signed distance, geometry bounds and reserved outline shared by shapes and glyphs.
 pub trait Sdf: Copy {

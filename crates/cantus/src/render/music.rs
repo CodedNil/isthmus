@@ -322,9 +322,8 @@ pub struct AudioFeatures {
     pub instrumentalness: f32,
 }
 
-#[derive(Default)]
 pub struct MusicView {
-    particles: [Particle; 64] = [Particle { .. }; 64],
+    particles: [Particle; 64],
     particles_debt: f32,
     bar_split: Ramp,
     icon_presence: Ramp,
@@ -332,15 +331,42 @@ pub struct MusicView {
     playlist_hover: Vec<Ramp>,
 }
 
+impl Default for MusicView {
+    fn default() -> Self {
+        Self {
+            particles: [Particle::default(); 64],
+            particles_debt: 0.0,
+            bar_split: Ramp::default(),
+            icon_presence: Ramp::default(),
+            icon_morph: Ramp::default(),
+            playlist_hover: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Particle {
-    origin: Vec2 = Vec2::ZERO,
-    velocity: Vec2 = Vec2::ZERO,
-    spawned_at: f32 = 0.0,
-    expires_at: f32 = 0.0,
-    color: Vec3 = Vec3::ZERO,
-    size: Vec2 = Vec2::new(10.0, 5.0),
-    playback: bool = false,
+    origin: Vec2,
+    velocity: Vec2,
+    spawned_at: f32,
+    expires_at: f32,
+    color: Vec3,
+    size: Vec2,
+    playback: bool,
+}
+
+impl Default for Particle {
+    fn default() -> Self {
+        Self {
+            origin: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            spawned_at: 0.0,
+            expires_at: 0.0,
+            color: Vec3::ZERO,
+            size: Vec2::new(10.0, 5.0),
+            playback: false,
+        }
+    }
 }
 
 fn fade_playback_particles(particles: &mut [Particle], time: f32) {
@@ -522,7 +548,7 @@ impl MusicView {
                     spawned_at: context.frame.time,
                     expires_at: context.frame.time + 0.5 + fastrand::f32(),
                     color: vec3(1.0, 0.843, 0.196),
-                    ..
+                    ..Particle::default()
                 };
             }
         }
@@ -1080,11 +1106,12 @@ mod tests {
     #[test]
     fn pause_fade() {
         let now = 4.0;
-        let mut particles = [Particle { spawned_at: 3.5, expires_at: 5.0, playback: true, .. }, Particle {
-            spawned_at: 3.5,
-            expires_at: 5.0,
-            ..
-        }];
+        let mut particles =
+            [Particle { spawned_at: 3.5, expires_at: 5.0, playback: true, ..Particle::default() }, Particle {
+                spawned_at: 3.5,
+                expires_at: 5.0,
+                ..Particle::default()
+            }];
         fade_playback_particles(&mut particles, now);
         assert_eq!(particles[0].expires_at, now + PAUSED_PARTICLE_FADE);
         assert_eq!(particles[1].expires_at, 5.0);

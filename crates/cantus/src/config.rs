@@ -15,34 +15,34 @@ pub const MAX_WORLD_CLOCKS: usize = 3;
 #[serde(default)]
 pub struct Config {
     /// The monitor to display on.
-    pub monitor: Option<String> = None,
+    pub monitor: Option<String>,
     /// The layer the app should be on.
-    pub layer: Layer = Layer::Top,
+    pub layer: Layer,
     /// The corner/edge the application should anchor to.
-    pub layer_anchor: LayerAnchor = LayerAnchor::Top,
+    pub layer_anchor: LayerAnchor,
     /// The height of the bar in logical pixels.
-    pub height: f32 = 50.0,
+    pub height: f32,
 
     /// How many minutes in the future to display in the timeline.
-    pub timeline_future_minutes: f32 = 12.0,
+    pub timeline_future_minutes: f32,
     /// How many minutes before the current time to display in the timeline.
-    pub timeline_past_minutes: f32 = 1.5,
+    pub timeline_past_minutes: f32,
     /// Favourite playlists to display as buttons.
-    pub playlists: ArrayVec<String, MAX_PLAYLIST_TARGETS> = ArrayVec::new_const(),
+    pub playlists: ArrayVec<String, MAX_PLAYLIST_TARGETS>,
     /// Whether star ratings should be enabled.
-    pub ratings_enabled: bool = false,
+    pub ratings_enabled: bool,
     /// Whether to show synchronized lyrics.
-    pub lyrics_enabled: bool = true,
+    pub lyrics_enabled: bool,
     /// Whether fallback lyrics are submitted to LRCLIB when they improve on its result.
-    pub lyrics_publish_enabled: bool = true,
+    pub lyrics_publish_enabled: bool,
 
     /// Whether to show the weather and calendar module.
-    pub weathertime_enabled: bool = true,
+    pub weathertime_enabled: bool,
     /// Up to three IANA timezones shown with approximate city weather.
     pub timezones: ArrayVec<String, MAX_WORLD_CLOCKS>,
 
     /// Whether to show the system status module.
-    pub status_enabled: bool = true,
+    pub status_enabled: bool,
 
     /// Web search providers; the first is the unprefixed fallback.
     pub search_providers: Vec<SearchProvider>,
@@ -58,7 +58,18 @@ impl Default for Config {
                 icon: "https://duckduckgo.com/assets/logo_header.v109.svg".into(),
                 alias: "!ddg".into(),
             }],
-            ..
+            monitor: None,
+            layer: Layer::Top,
+            layer_anchor: LayerAnchor::Top,
+            height: 50.0,
+            timeline_future_minutes: 12.0,
+            timeline_past_minutes: 1.5,
+            playlists: ArrayVec::new_const(),
+            ratings_enabled: false,
+            lyrics_enabled: true,
+            lyrics_publish_enabled: true,
+            weathertime_enabled: true,
+            status_enabled: true,
         }
     }
 }

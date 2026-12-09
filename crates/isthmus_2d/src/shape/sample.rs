@@ -2,8 +2,7 @@
 use crate::Paint;
 use core::ops::Range;
 use isthmus::{
-    Float,
-    glam::{Vec2, Vec4, vec2},
+    glam::{FloatExt, Vec2, Vec4, vec2},
     spirv_std::arch::Derivative,
 };
 

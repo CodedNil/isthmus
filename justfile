@@ -7,8 +7,7 @@ update:
     crate2nix generate
 
 cantus:
-    cargo run -p cantus -- --generate-nix-options
-    cargo run -p cantus
+    cargo run --locked -p cantus --features rebuild-shaders -- --update-nix-options
 
 paries:
     cargo run -p paries
