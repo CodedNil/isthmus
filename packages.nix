@@ -89,6 +89,10 @@ let
             'Ok::<_, core::convert::Infallible>("${rust}/bin/cargo")'
         '';
       };
+      dav1d-sys = _: {
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        propagatedBuildInputs = [ pkgs.dav1d ];
+      };
       wayland-sys = _: {
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [ pkgs.wayland ];

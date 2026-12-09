@@ -18,10 +18,14 @@ pub(super) mod plants;
 pub(super) mod projection;
 mod wood;
 
-pub const FLOOR: u32 = 0;
-pub const RUG: u32 = 1;
-pub const FURNITURE: u32 = 2;
-pub const WALL: u32 = 3;
+#[derive(Clone, Copy, PartialEq, Eq, ShaderData)]
+pub enum Layer {
+    Floor,
+    Rug,
+    Furniture,
+    Wall,
+}
+
 /// Compresses authored heights for the overhead cutaway.
 pub const HEIGHT_SCALE: f32 = 0.195;
 pub const WALL_TOP: f32 = WALL_HEIGHT * HEIGHT_SCALE;
@@ -32,7 +36,7 @@ pub struct Mark {
     pub kind: Kind,
     pub color: Vec3,
     pub emission: Vec3,
-    pub layer: u32,
+    pub layer: Layer,
     pub base: f32,
     pub top: f32,
     pub solid: bool,
@@ -43,7 +47,7 @@ pub struct Mark {
 const PAINT: Vec3 = vec3(0.94, 0.90, 0.82);
 
 impl Mark {
-    pub fn new(item: Object, layer: u32) -> Self {
+    pub fn new(item: Object, layer: Layer) -> Self {
         let kind = item.kind;
         let size = match kind {
             Kind::Downlight => Vec2::splat(0.116),
@@ -107,15 +111,16 @@ impl Mark {
             Kind::Counter | Kind::KitchenSink => (vec3(0.24, 0.25, 0.25), edge, true),
             _ => (wood, edge, false),
         };
-        let solid = layer == WALL || (volume && layer == FURNITURE);
-        let radius = if layer == FLOOR || layer == WALL { 0.0 } else { radius.min(size.min_element() * 0.5) };
+        let solid = layer == Layer::Wall || (volume && layer == Layer::Furniture);
+        let radius =
+            if matches!(layer, Layer::Floor | Layer::Wall) { 0.0 } else { radius.min(size.min_element() * 0.5) };
         let height = |z: f32| z.max(0.0) * HEIGHT_SCALE;
         let (base, top) = match (layer, kind) {
-            (WALL, _) => (0.0, WALL_TOP),
-            (FLOOR | RUG, _) => (0.0, 0.003),
+            (Layer::Wall, _) => (0.0, WALL_TOP),
+            (Layer::Floor | Layer::Rug, _) => (0.0, 0.003),
             // Keep the ceiling light markers visible on the cutaway.
-            (_, Kind::Downlight) => (WALL_TOP + 0.005, WALL_TOP + 0.005),
-            _ => (height(item.pos.z - item.size.z * 0.5), height(item.pos.z + item.size.z * 0.5)),
+            (Layer::Furniture, Kind::Downlight) => (WALL_TOP + 0.005, WALL_TOP + 0.005),
+            (Layer::Furniture, _) => (height(item.pos.z - item.size.z * 0.5), height(item.pos.z + item.size.z * 0.5)),
         };
         Self {
             quad: Quad::new(item.pos.truncate(), size, item.axis),
@@ -209,7 +214,7 @@ impl Mark {
         [
             Self {
                 quad: Quad::new(center, q.size, q.axis),
-                layer: WALL,
+                layer: Layer::Wall,
                 ..plain.span(0.0, self.base).tinted(PAINT * PAINT)
             },
             Self { quad: Quad::new(center, vec2(q.size.x, 0.018), q.axis), kind: Kind::GlassPane, ..plain },
@@ -281,7 +286,7 @@ impl Mark {
     }
 
     pub const fn blocks_light(self) -> bool {
-        (self.layer == WALL && !matches!(self.kind, Kind::Window | Kind::WallFace))
+        (matches!(self.layer, Layer::Wall) && !matches!(self.kind, Kind::Window | Kind::WallFace))
             || matches!(self.kind, Kind::Door | Kind::EntryDoor)
     }
 
@@ -324,7 +329,7 @@ impl Mark {
             Shape::circle(q.center, q.size.min_element() * 0.55).distance_at(point)
         } else {
             let distance = Shape::rounded_rect(q, self.radius).distance_at(point);
-            if self.layer == RUG && distance > -0.011 && distance < FRINGE_REACH {
+            if self.layer == Layer::Rug && distance > -0.011 && distance < FRINGE_REACH {
                 fringe(q.local(point), q.size * 0.5, self.radius, distance)
             } else {
                 distance

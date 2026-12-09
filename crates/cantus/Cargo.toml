@@ -11,12 +11,12 @@ isthmus_2d.workspace = true
 
 # Graphics and audio analysis
 bytemuck.workspace = true
-image = { workspace = true, features = ["ico", "jpeg", "png"] }
+image = { workspace = true, features = ["avif-native", "ico", "jpeg", "png"] }
 microfft = { version = "0.6.0", default-features = false, features = [
     "size-1024",
 ] }
 palette = { version = "0.7.7", default-features = false, features = ["std"] }
-resvg = { version = "0.50.0", default-features = false, features = [
+resvg = { version = "0.51.0", default-features = false, features = [
     "raster-images",
 ] }
 
@@ -54,7 +54,7 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 # Spotify and lyrics
 base64 = "0.23.1"
 flate2.workspace = true
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 hex = "0.4.3"
 prost = "0.14.6"
 prost-types = "0.14.6"
@@ -65,7 +65,7 @@ tempfile.workspace = true
 # Configuration and serialization
 schemars = { version = "1.2.3", features = ["arrayvec07", "preserve_order"] }
 serde.workspace = true
-serde-saphyr = { version = "2.2.0", default-features = false, features = [
+serde-saphyr = { version = "3.0.0", default-features = false, features = [
     "deserialize",
     "serialize",
 ] }
@@ -74,12 +74,12 @@ toml.workspace = true
 
 # Launcher and time
 fend-core = "1.5.9"
-jiff = { version = "1.1.0", default-features = false, features = [
+jiff = { version = "1.1.1", default-features = false, features = [
     "serde",
     "tz-system",
     "tzdb-zoneinfo",
 ] }
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 
 # Collections, synchronization, and enum derives
 arrayvec = { version = "0.7.9", features = ["serde"] }

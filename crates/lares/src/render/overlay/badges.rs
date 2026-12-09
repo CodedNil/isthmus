@@ -5,7 +5,7 @@ use crate::{
     render::{
         camera::Perspective,
         scene::Scene,
-        surface::{FURNITURE, Mark},
+        surface::{Layer, Mark},
     },
 };
 use isthmus_2d::prelude::*;
@@ -13,7 +13,7 @@ use isthmus_2d::prelude::*;
 pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
     for (bin, days) in [Kind::BlueBin, Kind::BlackBin].into_iter().zip(scene.home.bin_days) {
         let (Some(bin), Some(days)) = (scene.locate(bin), days) else { continue };
-        let bin = Mark::new(scene.objects[bin], FURNITURE);
+        let bin = Mark::new(scene.objects[bin], Layer::Furniture);
         let (center, scale) = camera.project(bin.quad.center, bin.top);
         let width = bin.quad.size.x * scale;
         let line = Line::new(&days.to_string(), (width * 0.62).clamp(9.0, 42.0), 750.0);

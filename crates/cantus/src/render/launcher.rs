@@ -12,7 +12,7 @@ use crate::{
 };
 use fend_core::Context;
 use isthmus_2d::prelude::*;
-use reqwest::{Client, Response, StatusCode, header::USER_AGENT};
+use reqwest::{Client, Response, header::USER_AGENT};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -20,9 +20,8 @@ use std::{
     ops::Range,
     slice::SliceIndex,
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
-use tokio::time::sleep;
 use unicode_segmentation::UnicodeSegmentation;
 
 const PANEL_WIDTH: f32 = 520.0;
@@ -38,11 +37,16 @@ const ICON_COLOR: Vec3 = Vec3::splat(0.58);
 const ACCENT_COLOR: Vec3 = vec3(0.44, 0.40, 0.80);
 /// Dimmer grey for badges, placeholders and detail text.
 const MUTED_COLOR: Vec3 = Vec3::new(0.52, 0.55, 0.64);
-const CALCULATOR_ICON: u32 = 1;
-const SEARCH_ICON: u32 = 2;
-const TIMER_ICON: u32 = 3;
 /// Confidence of a calculation result; an exact app name still wins.
 const ANSWER_CONFIDENCE: f32 = 0.9;
+
+#[derive(Clone, Copy, ShaderData)]
+enum RowIcon {
+    Image,
+    Calculator,
+    Search,
+    Timer,
+}
 
 /// Coverage of a magnifying glass centered on the origin.
 fn magnifier_icon(point: Vec2) -> f32 {
@@ -193,6 +197,7 @@ struct SearchEngine {
     config: SearchProvider,
     label: String,
     icon: Option<Image>,
+    icon_requested_in: Option<u64>,
 }
 
 enum Entry {
@@ -206,7 +211,6 @@ enum Entry {
 struct EntryView<'entry> {
     identity: u64,
     image: Option<&'entry Image>,
-    icon_kind: u32 = SEARCH_ICON,
     name: &'entry str,
     detail: &'entry str,
     action: &'static str = "Open",
@@ -218,17 +222,12 @@ impl LauncherState {
         let calc = calculator(&background.http);
         let providers = providers
             .into_iter()
-            .map(|config| SearchEngine { label: format!("Search with {}", config.name), config, icon: None })
-            .collect::<Vec<_>>();
+            .map(|config| {
+                let label = format!("Search with {}", config.name);
+                SearchEngine { config, label, icon: None, icon_requested_in: None }
+            })
+            .collect();
         platform::start_app_catalog(&background.updater);
-        for (index, provider) in providers.iter().enumerate() {
-            let config = provider.config.clone();
-            let http = background.http.clone();
-            background.spawn_update(async move {
-                let icon = load_provider_icon(&http, &config, &ICON_RETRY_DELAYS).await?;
-                Some(move |app: &mut CantusApp| app.launcher.providers[index].icon = Some(icon))
-            });
-        }
         Self { calc, providers, background: Some(background.clone()), ..Default::default() }
     }
 
@@ -263,6 +262,19 @@ impl LauncherState {
         let Some(background) = self.background.as_ref().filter(|_| self.open) else {
             return;
         };
+        if let Some(&Entry::Search { provider, .. }) = self.entries.last()
+            && let engine = &mut self.providers[provider]
+            && engine.icon.is_none()
+            && engine.icon_requested_in != Some(self.session)
+        {
+            engine.icon_requested_in = Some(self.session);
+            let url = engine.config.icon.clone();
+            let http = background.http.clone();
+            background.spawn_update(async move {
+                let icon = load_provider_icon(&http, &url).await?;
+                Some(move |app: &mut CantusApp| app.launcher.providers[provider].icon = Some(icon))
+            });
+        }
         let sources: Vec<_> = self
             .entries
             .iter()
@@ -508,13 +520,9 @@ impl LauncherState {
                         ..Default::default()
                     }
                 }
-                Entry::Answer(answer) => EntryView {
-                    identity: key(("answer", answer)),
-                    icon_kind: CALCULATOR_ICON,
-                    name: answer,
-                    action: "Copy",
-                    ..Default::default()
-                },
+                Entry::Answer(answer) => {
+                    EntryView { identity: key(("answer", answer)), name: answer, action: "Copy", ..Default::default() }
+                }
                 Entry::Search { provider, query } => {
                     let engine = &self.providers[*provider];
                     EntryView {
@@ -526,13 +534,9 @@ impl LauncherState {
                         ..Default::default()
                     }
                 }
-                Entry::Timer { request, label } => EntryView {
-                    identity: key("timer"),
-                    icon_kind: TIMER_ICON,
-                    name: label,
-                    action: request.into(),
-                    ..Default::default()
-                },
+                Entry::Timer { request, label } => {
+                    EntryView { identity: key("timer"), name: label, action: request.into(), ..Default::default() }
+                }
             };
 
             let response = context.interaction.interact(entry.identity, Shape::pill(pill));
@@ -575,7 +579,12 @@ impl LauncherState {
             let name = Line::new(entry.name, TEXT_TITLE, 700.0);
             let detail = Line::new(entry.detail, TEXT_SMALL, 600.0);
 
-            let icon_kind: u32 = if entry.image.is_some() { 0 } else { entry.icon_kind };
+            let icon_kind: RowIcon = match (&self.entries[index], entry.image) {
+                (Entry::Answer(_), _) => RowIcon::Calculator,
+                (Entry::Timer { .. }, _) => RowIcon::Timer,
+                (Entry::App(_) | Entry::Search { .. }, Some(_)) => RowIcon::Image,
+                (Entry::App(_) | Entry::Search { .. }, None) => RowIcon::Search,
+            };
             context
                 .frame
                 .shader("launcher entries")
@@ -587,13 +596,12 @@ impl LauncherState {
                         .lerp(Vec3::splat(0.3), (surface.bulge / 8.0).min(1.0));
 
                     let icon_point = pill.local(surface.pixel) + vec2((pill.size().x - pill.size().y) * 0.5, 0.0);
-                    if icon_kind == CALCULATOR_ICON {
-                        color = source_over(calculator_icon(icon_point), color.extend(1.0)).truncate();
-                    } else if icon_kind == SEARCH_ICON {
-                        color = color.lerp(ICON_COLOR, magnifier_icon(icon_point));
-                    } else if icon_kind == TIMER_ICON {
-                        color = color.lerp(ICON_COLOR, timer_icon(icon_point));
-                    }
+                    color = match icon_kind {
+                        RowIcon::Image => color,
+                        RowIcon::Calculator => source_over(calculator_icon(icon_point), color.extend(1.0)).truncate(),
+                        RowIcon::Search => color.lerp(ICON_COLOR, magnifier_icon(icon_point)),
+                        RowIcon::Timer => color.lerp(ICON_COLOR, timer_icon(icon_point)),
+                    };
 
                     let point = surface.content - pill.min;
                     let paint_badge = |color: Vec3, badge: Vec2, shift: bool| {
@@ -604,12 +612,12 @@ impl LauncherState {
                     color = paint_badge(color, alternate_badge, true);
                     glass(surface, color) * vec4(1.0, 1.0, 1.0, 0.7)
                 });
-            if let Some(image) = entry.image {
+            if let Some(icon) = entry.image {
                 let rect: Rect = Rect::from_center_size(top + Vec2::splat(ROW_HEIGHT * 0.5), Vec2::splat(ICON_SIZE));
-                let image: &Image = image;
+                let image: &Image = icon;
                 context
                     .frame
-                    .shader("glass image")
+                    .shader("launcher icon")
                     .with(image)
                     .bounds(rect)
                     .paint(|_, fragment| image.sample(fragment.uv));
@@ -629,41 +637,13 @@ impl LauncherState {
     }
 }
 
-const ICON_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(8)];
 const ICON_USER_AGENT: &str = concat!("Cantus/", env!("CARGO_PKG_VERSION"), " (https://github.com/CodedNil/isthmus)");
 /// Currency rates relative to USD, read by fend for conversions.
 static EXCHANGE_RATES: OnceLock<HashMap<String, f64>> = OnceLock::new();
 
-async fn load_provider_icon(http: &Client, config: &SearchProvider, delays: &[Duration]) -> Option<Image> {
-    let mut delays = delays.iter();
-    loop {
-        let response = async {
-            http.get(&config.icon).header(USER_AGENT, ICON_USER_AGENT).send().await?.error_for_status()?.bytes().await
-        }
-        .await;
-        let error = match response {
-            Ok(bytes) => {
-                return platform::decode_icon(&bytes).or_else(|| {
-                    tracing::warn!(provider = %config.name, "Could not decode search provider icon");
-                    None
-                });
-            }
-            Err(error) => error,
-        };
-        let transient = error.status().map_or_else(
-            || !error.is_builder() && !error.is_redirect(),
-            |status| {
-                status.is_server_error()
-                    || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
-            },
-        );
-        let Some(delay) = delays.next().filter(|_| transient) else {
-            tracing::warn!(provider = %config.name, %error, "Could not download search provider icon");
-            return None;
-        };
-        tracing::debug!(provider = %config.name, %error, "Retrying search provider icon");
-        sleep(*delay).await;
-    }
+async fn load_provider_icon(http: &Client, url: &str) -> Option<Image> {
+    let response = http.get(url).header(USER_AGENT, ICON_USER_AGENT).send().await.ok()?.error_for_status().ok()?;
+    platform::decode_icon(&response.bytes().await.ok()?)
 }
 
 fn calculator(http: &Client) -> Context {
@@ -715,7 +695,7 @@ mod tests {
         let svg =
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48"/></svg>"#;
         let icon = platform::decode_icon(svg).unwrap();
-        assert_eq!(icon.size(), [48, 48]);
+        assert_eq!(icon.size(), [64, 64]);
         assert_eq!(icon.pixels().unwrap()[3], 255);
         for format in [image::ImageFormat::Ico, image::ImageFormat::Png] {
             let mut bytes = Cursor::new(Vec::new());
@@ -738,6 +718,7 @@ mod tests {
                     },
                     label: String::new(),
                     icon: None,
+                    icon_requested_in: None,
                 })
                 .into(),
             ..Default::default()

@@ -84,6 +84,7 @@ rec {
           AWS_LC_SYS_USE_SYSTEM = "1";
           buildInputs = with pkgs; [
             aws-lc
+            dav1d
             libxkbcommon
             wayland
           ];

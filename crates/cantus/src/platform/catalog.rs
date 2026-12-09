@@ -193,11 +193,11 @@ pub async fn load_desktop_icons(sources: Vec<String>) -> Vec<(String, Option<Ima
 }
 
 pub fn decode_icon(bytes: &[u8]) -> Option<Image> {
-    const SIZE: u32 = 48;
+    const SIZE: u32 = 64;
     let pixels = if let Ok(image) = image::load_from_memory(bytes) {
         image.resize_to_fill(SIZE, SIZE, FilterType::Triangle).into_rgba8().into_raw()
     } else {
-        let tree = Tree::from_data(bytes, &usvg::Options::default()).ok()?;
+        let tree = Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
         let mut pixmap = Pixmap::new(SIZE, SIZE)?;
         let source = tree.size();
         render(

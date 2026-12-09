@@ -609,7 +609,7 @@ mod tests {
     use super::*;
     use crate::{
         home::{Kind, Object},
-        render::surface::{FURNITURE, Mark},
+        render::surface::{Layer, Mark},
     };
 
     #[test]
@@ -670,7 +670,7 @@ mod tests {
     fn closed_door() {
         let jamb = |y| blocker(vec2(1.0, y), vec2(0.10, 1.0), 2.4);
         let leaf = Object::new(Kind::Door, vec3(1.0, 0.0, 1.0), vec3(0.10, 0.044, 2.0));
-        let door = Mark::new(Object { axis: Vec2::Y, ..leaf }, FURNITURE);
+        let door = Mark::new(Object { axis: Vec2::Y, ..leaf }, Layer::Furniture);
         let blockers = [jamb(0.55), jamb(-0.55), Blocker { quad: door.light_footprint(), ..jamb(0.0) }];
         let visible = |count| visibility::<false>(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, occluders(&blockers[..count]));
         assert!(visible(2) > 0.4);

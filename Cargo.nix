@@ -659,6 +659,39 @@ rec {
         ];
 
       };
+      "av-data" = rec {
+        crateName = "av-data";
+        version = "0.4.4";
+        edition = "2021";
+        sha256 = "13ih12xbhjykwrncdsvnibjanjymmxbn2mqc3014r4hpsfjpp9pw";
+        libName = "av_data";
+        authors = [
+          "Luca Barbato <lu_zero@gentoo.org>"
+        ];
+        dependencies = [
+          {
+            name = "byte-slice-cast";
+            packageId = "byte-slice-cast";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "num-derive";
+            packageId = "num-derive";
+          }
+          {
+            name = "num-rational";
+            packageId = "num-rational";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+        ];
+
+      };
       "aws-lc-rs" = rec {
         crateName = "aws-lc-rs";
         version = "1.19.0";
@@ -836,6 +869,25 @@ rec {
         };
         resolvedDefaultFeatures = [ "bytemuck" "serde" "serde_core" "std" ];
       };
+      "bitreader" = rec {
+        crateName = "bitreader";
+        version = "0.3.11";
+        edition = "2015";
+        sha256 = "0rn010p46g7fv08la915yq4q1vjfpgz8baf3bdv6rmb3w6qmjrc8";
+        authors = [
+          "Ilkka Rauta <ilkka.rauta@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "default" "std" ];
+      };
       "block-buffer" = rec {
         crateName = "block-buffer";
         version = "0.12.2";
@@ -917,6 +969,20 @@ rec {
         ];
 
       };
+      "byte-slice-cast" = rec {
+        crateName = "byte-slice-cast";
+        version = "1.2.3";
+        edition = "2018";
+        sha256 = "178c6ghnqwq472xypxabk27kjid01qxifw3bff8nj63jf8pihxbm";
+        libName = "byte_slice_cast";
+        authors = [
+          "Sebastian Dröge <sebastian@centricular.com>"
+        ];
+        features = {
+          "default" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "default" "std" ];
+      };
       "bytemuck" = rec {
         crateName = "bytemuck";
         version = "1.25.2";
@@ -967,6 +1033,19 @@ rec {
           }
         ];
 
+      };
+      "byteorder" = rec {
+        crateName = "byteorder";
+        version = "1.5.1";
+        edition = "2021";
+        sha256 = "05n8g7cr2y6x9cv0q4vidixq841wwzgrgj4dmz3lgxdrqfm0gyrl";
+        authors = [
+          "Andrew Gallant <jamslam@gmail.com>"
+        ];
+        features = {
+          "default" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "default" "std" ];
       };
       "byteorder-lite" = rec {
         crateName = "byteorder-lite";
@@ -1045,9 +1124,9 @@ rec {
       };
       "calloop-wayland-source" = rec {
         crateName = "calloop-wayland-source";
-        version = "0.4.1";
-        edition = "2021";
-        sha256 = "1yi1c23naqhd8m94q3v366s4cak8l50zy7ldrkqfn0hajkqgr3hk";
+        version = "0.4.2";
+        edition = "2024";
+        sha256 = "09lf8pcw8rfjqlhs85yz744a7hybizs3x8g54fnwyq75k1j0r23s";
         libName = "calloop_wayland_source";
         authors = [
           "Kirill Chibisov <contact@kchibisov.com>"
@@ -1181,7 +1260,7 @@ rec {
             name = "image";
             packageId = "image";
             usesDefaultFeatures = false;
-            features = [ "ico" "jpeg" "png" ];
+            features = [ "avif-native" "ico" "jpeg" "png" ];
           }
           {
             name = "isthmus";
@@ -1552,6 +1631,33 @@ rec {
         };
         resolvedDefaultFeatures = [ "parallel" ];
       };
+      "cfg-expr" = rec {
+        crateName = "cfg-expr";
+        version = "0.20.11";
+        edition = "2024";
+        sha256 = "1zv3arr0gny5zwy2cpqxzq7dl8p5sy6sz78dn47j3fazfn14vm7d";
+        libName = "cfg_expr";
+        authors = [
+          "Embark <opensource@embark-studios.com>"
+          "Jake Shadle <jake.shadle@embark-studios.com>"
+        ];
+        dependencies = [
+          {
+            name = "smallvec";
+            packageId = "smallvec";
+          }
+          {
+            name = "target-lexicon";
+            packageId = "target-lexicon";
+            optional = true;
+          }
+        ];
+        features = {
+          "target-lexicon" = [ "dep:target-lexicon" ];
+          "targets" = [ "target-lexicon" ];
+        };
+        resolvedDefaultFeatures = [ "default" "target-lexicon" "targets" ];
+      };
       "cfg-if" = rec {
         crateName = "cfg-if";
         version = "1.0.5";
@@ -1662,9 +1768,9 @@ rec {
       };
       "combine" = rec {
         crateName = "combine";
-        version = "4.6.9";
+        version = "4.6.10";
         edition = "2018";
-        sha256 = "14izj50knw6rgl6ky3903k43pnl6qjgyw4d30n6ljdb4jykfnmj3";
+        sha256 = "08nwz1brql5mshb4mmf9jkjdz3wclf0wx58m7nw2bid0lrdw4xa9";
         authors = [
           "Markus Westerlind <marwes91@gmail.com>"
         ];
@@ -2003,6 +2109,57 @@ rec {
           "std" = [ "alloc" ];
         };
         resolvedDefaultFeatures = [ "alloc" "default" "std" ];
+      };
+      "dav1d" = rec {
+        crateName = "dav1d";
+        version = "0.11.1";
+        edition = "2021";
+        sha256 = "0q9bm3igd4bdxfh39xlrqxbhp46vminddp10fp36jq31c2w9rs1y";
+        authors = [
+          "Luca Barbato <lu_zero@gentoo.org>"
+        ];
+        dependencies = [
+          {
+            name = "av-data";
+            packageId = "av-data";
+          }
+          {
+            name = "bitflags";
+            packageId = "bitflags";
+          }
+          {
+            name = "dav1d-sys";
+            packageId = "dav1d-sys";
+          }
+          {
+            name = "static_assertions";
+            packageId = "static_assertions";
+          }
+        ];
+
+      };
+      "dav1d-sys" = rec {
+        crateName = "dav1d-sys";
+        version = "0.8.3";
+        edition = "2021";
+        sha256 = "0jvhb1m72s4ysl97mn8c2r07y3nzimpyscqi6cam8r38cvm1mjf3";
+        libName = "dav1d_sys";
+        authors = [
+          "Luca Barbato <lu_zero@gentoo.org>"
+        ];
+        dependencies = [
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "system-deps";
+            packageId = "system-deps";
+          }
+        ];
+
       };
       "derive_more" = rec {
         crateName = "derive_more";
@@ -2462,6 +2619,29 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
+      "fallible_collections" = rec {
+        crateName = "fallible_collections";
+        version = "0.4.9";
+        edition = "2018";
+        sha256 = "1zf6ir26qbdwlywv9m266n19p6yzqqmi968qy8njc58aiiv6k358";
+        authors = [
+          "vcombey <vcombey@student.42.fr>"
+        ];
+        dependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.13.2";
+            optional = true;
+          }
+        ];
+        features = {
+          "default" = [ "hashmap" ];
+          "hashbrown" = [ "dep:hashbrown" ];
+          "hashmap" = [ "hashbrown" ];
+          "std_io" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [ "default" "hashbrown" "hashmap" "std" "std_io" ];
+      };
       "fastrand" = rec {
         crateName = "fastrand";
         version = "2.5.0";
@@ -2494,6 +2674,20 @@ rec {
         ];
 
       };
+      "fearless_simd" = rec {
+        crateName = "fearless_simd";
+        version = "1.3.0";
+        edition = "2024";
+        sha256 = "16g5k4gm2inql5kprw8qmph8nd04zvdz7594x7zs9scbd98hfwba";
+        authors = [
+          "Raph Levien <raph.levien@gmail.com>"
+        ];
+        features = {
+          "default" = [ "std" ];
+          "libm" = [ "dep:libm" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
       "fend-core" = rec {
         crateName = "fend-core";
         version = "1.5.9";
@@ -2501,6 +2695,114 @@ rec {
         sha256 = "1qp1r693w1896djiw7371q97z0q419rdlanqnysk47k8lww0kwbv";
         libName = "fend_core";
 
+      };
+      "filtra" = rec {
+        crateName = "filtra";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "1p2a05rki022vkmqsmjycnldi0169vhsw69fs4jhp9z8qfb2zzpl";
+        dependencies = [
+          {
+            name = "filtra_core";
+            packageId = "filtra_core";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "filtra_kernels";
+            packageId = "filtra_kernels";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "filtra_types";
+            packageId = "filtra_types";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "all" = [ "blend" "color-matrix" "component-transfer" "composite" "convolve-matrix" "diffuse-lighting" "displacement-map" "drop-shadow" "flood" "gaussian-blur" "merge" "morphology" "offset" "specular-lighting" "tile" "turbulence" ];
+          "blend" = [ "filtra_kernels/blend" ];
+          "color-matrix" = [ "filtra_kernels/color-matrix" ];
+          "component-transfer" = [ "filtra_kernels/component-transfer" ];
+          "composite" = [ "filtra_kernels/composite" ];
+          "convolve-matrix" = [ "filtra_core/convolve-matrix" "filtra_kernels/convolve-matrix" ];
+          "css-functions" = [ "color-matrix" "component-transfer" "drop-shadow" "gaussian-blur" ];
+          "default" = [ "all" ];
+          "diffuse-lighting" = [ "filtra_core/lighting" "filtra_kernels/diffuse-lighting" ];
+          "displacement-map" = [ "filtra_kernels/displacement-map" ];
+          "drop-shadow" = [ "gaussian-blur" "color-matrix" "merge" "offset" ];
+          "gaussian-blur" = [ "filtra_core/gaussian-blur" "filtra_kernels/gaussian-blur" ];
+          "merge" = [ "filtra_kernels/merge" ];
+          "morphology" = [ "filtra_kernels/morphology" ];
+          "specular-lighting" = [ "filtra_core/lighting" "filtra_kernels/specular-lighting" ];
+          "tile" = [ "filtra_kernels/tile" ];
+          "turbulence" = [ "filtra_core/turbulence" "filtra_kernels/turbulence" ];
+        };
+        resolvedDefaultFeatures = [ "all" "blend" "color-matrix" "component-transfer" "composite" "convolve-matrix" "default" "diffuse-lighting" "displacement-map" "drop-shadow" "flood" "gaussian-blur" "merge" "morphology" "offset" "specular-lighting" "tile" "turbulence" ];
+      };
+      "filtra_core" = rec {
+        crateName = "filtra_core";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "11csnmwqrd25sa6h6yywn0vfrq1in3s55mrd8ci7m5ykh5h2x22d";
+        dependencies = [
+          {
+            name = "filtra_types";
+            packageId = "filtra_types";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "all" = [ "convolve-matrix" "gaussian-blur" "lighting" "turbulence" ];
+          "convolve-matrix" = [ "dep:filtra_types" ];
+          "default" = [ "all" ];
+        };
+        resolvedDefaultFeatures = [ "convolve-matrix" "gaussian-blur" "lighting" "turbulence" ];
+      };
+      "filtra_kernels" = rec {
+        crateName = "filtra_kernels";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "1p2ip2r0m74z3m38x07078pqgswy1vg8wldaadlfxdzxsqpp0vfv";
+        dependencies = [
+          {
+            name = "fearless_simd";
+            packageId = "fearless_simd";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
+            name = "filtra_core";
+            packageId = "filtra_core";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "filtra_types";
+            packageId = "filtra_types";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "all" = [ "blend" "color-matrix" "component-transfer" "composite" "convolve-matrix" "diffuse-lighting" "displacement-map" "drop-shadow" "gaussian-blur" "merge" "morphology" "specular-lighting" "tile" "turbulence" ];
+          "convolve-matrix" = [ "filtra_core/convolve-matrix" ];
+          "css-functions" = [ "color-matrix" "component-transfer" "drop-shadow" "gaussian-blur" ];
+          "default" = [ "all" ];
+          "diffuse-lighting" = [ "filtra_core/lighting" ];
+          "drop-shadow" = [ "gaussian-blur" "color-matrix" "merge" ];
+          "gaussian-blur" = [ "filtra_core/gaussian-blur" ];
+          "specular-lighting" = [ "filtra_core/lighting" ];
+          "turbulence" = [ "filtra_core/turbulence" ];
+        };
+        resolvedDefaultFeatures = [ "blend" "color-matrix" "component-transfer" "composite" "convolve-matrix" "diffuse-lighting" "displacement-map" "gaussian-blur" "merge" "morphology" "specular-lighting" "tile" "turbulence" ];
+      };
+      "filtra_types" = rec {
+        crateName = "filtra_types";
+        version = "0.1.1";
+        edition = "2024";
+        sha256 = "17rx4salb0zyxs6ww73jxl9jqc2kkmb7rjkh5sdf67ifm63w3wa1";
+        features = {
+          "serde" = [ "dep:serde" ];
+        };
       };
       "find-msvc-tools" = rec {
         crateName = "find-msvc-tools";
@@ -3202,10 +3504,10 @@ rec {
       };
       "granit-parser" = rec {
         crateName = "granit-parser";
-        version = "2.2.0";
+        version = "3.0.1";
         edition = "2021";
         crateBin = [];
-        sha256 = "1j1d897qqxarylh7rjrq37469aaax9x33ljqnhbb8ybhkh6lvl4v";
+        sha256 = "0s33n85qgv9j06rrm831k8g9r81sw4fnr6aigznll3360mjix255";
         libName = "granit_parser";
         authors = [
           "Ethiraric <ethiraric@gmail.com>"
@@ -3391,6 +3693,35 @@ rec {
           "wasm" = [ "dep:wasmi" ];
         };
         resolvedDefaultFeatures = [ "default" "std" ];
+      };
+      "hashbrown 0.13.2" = rec {
+        crateName = "hashbrown";
+        version = "0.13.2";
+        edition = "2021";
+        sha256 = "03ji3n19j4b6mf2wlla81vsixcmlivglp6hgk79d1pcxfcrw38s3";
+        authors = [
+          "Amanieu d'Antras <amanieu@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "ahash";
+            packageId = "ahash";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "ahash" = [ "dep:ahash" ];
+          "alloc" = [ "dep:alloc" ];
+          "bumpalo" = [ "dep:bumpalo" ];
+          "compiler_builtins" = [ "dep:compiler_builtins" ];
+          "core" = [ "dep:core" ];
+          "default" = [ "ahash" "inline-more" ];
+          "rayon" = [ "dep:rayon" ];
+          "rustc-dep-of-std" = [ "nightly" "core" "compiler_builtins" "alloc" "rustc-internal-api" ];
+          "serde" = [ "dep:serde" ];
+        };
+        resolvedDefaultFeatures = [ "ahash" "default" "inline-more" ];
       };
       "hashbrown 0.15.5" = rec {
         crateName = "hashbrown";
@@ -3656,9 +3987,9 @@ rec {
       };
       "hyper" = rec {
         crateName = "hyper";
-        version = "1.13.0";
+        version = "1.13.1";
         edition = "2021";
-        sha256 = "1wz8fb81xn3b6slcisrjrp46iixs51qmc07yrfzcdx2db3snz712";
+        sha256 = "037b4qjv4j3lqbg7prihc3rilsld4pi9939cf5pq2n9383i06h8b";
         authors = [
           "Sean McArthur <sean@seanmonstar.com>"
         ];
@@ -4338,8 +4669,18 @@ rec {
             packageId = "byteorder-lite";
           }
           {
+            name = "dav1d";
+            packageId = "dav1d";
+            optional = true;
+          }
+          {
             name = "moxcms";
             packageId = "moxcms";
+          }
+          {
+            name = "mp4parse";
+            packageId = "mp4parse";
+            optional = true;
           }
           {
             name = "num-traits";
@@ -4380,7 +4721,7 @@ rec {
           "tiff" = [ "dep:tiff" ];
           "webp" = [ "dep:image-webp" ];
         };
-        resolvedDefaultFeatures = [ "bmp" "ico" "jpeg" "png" ];
+        resolvedDefaultFeatures = [ "avif-native" "bmp" "ico" "jpeg" "png" ];
       };
       "image-webp" = rec {
         crateName = "image-webp";
@@ -4885,9 +5226,9 @@ rec {
       };
       "jiff" = rec {
         crateName = "jiff";
-        version = "1.1.0";
+        version = "1.1.1";
         edition = "2024";
-        sha256 = "14pgfai2p12lyljg2dy0ylp9b84wnxw3laqf2qk3jvg1si5x97ip";
+        sha256 = "1v62fx52glmbljghkjqwg3nxgwfbkzc5hbh8sjs2fm7x9ml96lwx";
         authors = [
           "Andrew Gallant <jamslam@gmail.com>"
         ];
@@ -4967,9 +5308,9 @@ rec {
       };
       "jiff-core" = rec {
         crateName = "jiff-core";
-        version = "1.1.0";
+        version = "1.1.1";
         edition = "2024";
-        sha256 = "0ycb0fy6qr6j8yfkbahkfiiv6v7dfs3cvbqlwsp5ix5l2k1nzx0d";
+        sha256 = "0b76pj63743n0rk8vm7r4xs77bya43fm32znd44jayby5bq1iydi";
         libName = "jiff_core";
         authors = [
           "Andrew Gallant <jamslam@gmail.com>"
@@ -4993,9 +5334,9 @@ rec {
       };
       "jiff-static" = rec {
         crateName = "jiff-static";
-        version = "1.1.0";
+        version = "1.1.1";
         edition = "2024";
-        sha256 = "1wy185brcq17zs1764ha6db0v1g1ivpb101wbf2vbvyk972jkdr7";
+        sha256 = "06w5pdblwggrf66sgbg4050b9kcps6mbfv6x00qgh5npag9l74xm";
         procMacro = true;
         libName = "jiff_static";
         authors = [
@@ -5912,6 +6253,48 @@ rec {
         };
         resolvedDefaultFeatures = [ "avx" "avx_luts" "avx_shaper_fixed_point_paths" "avx_shaper_paths" "default" "lut" "neon" "neon_luts" "neon_shaper_fixed_point_paths" "neon_shaper_paths" "sse" "sse_luts" "sse_shaper_fixed_point_paths" "sse_shaper_paths" ];
       };
+      "mp4parse" = rec {
+        crateName = "mp4parse";
+        version = "0.17.0";
+        edition = "2018";
+        sha256 = "0w654hv04w1zi2m9b1kji2610mrfrc554xqw4par5kn6sc1m58v3";
+        authors = [
+          "Ralph Giles <giles@mozilla.com>"
+          "Matthew Gregan <kinetik@flim.org>"
+          "Alfredo Yang <ayang@mozilla.com>"
+          "Jon Bauman <jbauman@mozilla.com>"
+          "Bryce Seager van Dyk <bvandyk@mozilla.com>"
+        ];
+        dependencies = [
+          {
+            name = "bitreader";
+            packageId = "bitreader";
+          }
+          {
+            name = "byteorder";
+            packageId = "byteorder";
+          }
+          {
+            name = "fallible_collections";
+            packageId = "fallible_collections";
+            features = [ "std_io" ];
+          }
+          {
+            name = "log";
+            packageId = "log";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "static_assertions";
+            packageId = "static_assertions";
+          }
+        ];
+        features = {
+        };
+      };
       "multiversion_no_op" = rec {
         crateName = "multiversion_no_op";
         version = "1.0.0";
@@ -6358,6 +6741,39 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" "std" ];
       };
+      "num-bigint" = rec {
+        crateName = "num-bigint";
+        version = "0.4.8";
+        edition = "2021";
+        sha256 = "0ry3xjal8f5xhdinani268ci13h14mf7j4w0y1gflfzhw3knk7n8";
+        libName = "num_bigint";
+        authors = [
+          "The Rust Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "num-integer";
+            packageId = "num-integer";
+            usesDefaultFeatures = false;
+            features = [ "i128" ];
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+            features = [ "i128" ];
+          }
+        ];
+        features = {
+          "arbitrary" = [ "dep:arbitrary" ];
+          "default" = [ "std" ];
+          "quickcheck" = [ "dep:quickcheck" ];
+          "rand" = [ "dep:rand" ];
+          "serde" = [ "dep:serde" ];
+          "std" = [ "num-integer/std" "num-traits/std" ];
+        };
+        resolvedDefaultFeatures = [ "std" ];
+      };
       "num-complex" = rec {
         crateName = "num-complex";
         version = "0.4.6";
@@ -6385,6 +6801,93 @@ rec {
           "serde" = [ "dep:serde" ];
           "std" = [ "num-traits/std" ];
         };
+      };
+      "num-derive" = rec {
+        crateName = "num-derive";
+        version = "0.4.2";
+        edition = "2021";
+        sha256 = "00p2am9ma8jgd2v6xpsz621wc7wbn1yqi71g15gc3h67m7qmafgd";
+        procMacro = true;
+        libName = "num_derive";
+        authors = [
+          "The Rust Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "syn";
+            packageId = "syn 2.0.119";
+          }
+        ];
+
+      };
+      "num-integer" = rec {
+        crateName = "num-integer";
+        version = "0.1.47";
+        edition = "2018";
+        sha256 = "02z1p3azy6p10n99skrab4a6hhfd4amf2i9gm8sxqd1p9dfxkqkw";
+        libName = "num_integer";
+        authors = [
+          "The Rust Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+            features = [ "i128" ];
+          }
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [ "num-traits/std" ];
+        };
+        resolvedDefaultFeatures = [ "i128" "std" ];
+      };
+      "num-rational" = rec {
+        crateName = "num-rational";
+        version = "0.4.2";
+        edition = "2021";
+        sha256 = "093qndy02817vpgcqjnj139im3jl7vkq4h68kykdqqh577d18ggq";
+        libName = "num_rational";
+        authors = [
+          "The Rust Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "num-bigint";
+            packageId = "num-bigint";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "num-integer";
+            packageId = "num-integer";
+            usesDefaultFeatures = false;
+            features = [ "i128" ];
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+            features = [ "i128" ];
+          }
+        ];
+        features = {
+          "default" = [ "num-bigint" "std" ];
+          "num-bigint" = [ "dep:num-bigint" ];
+          "num-bigint-std" = [ "num-bigint/std" ];
+          "serde" = [ "dep:serde" ];
+          "std" = [ "num-bigint?/std" "num-integer/std" "num-traits/std" ];
+        };
+        resolvedDefaultFeatures = [ "default" "num-bigint" "std" ];
       };
       "num-traits" = rec {
         crateName = "num-traits";
@@ -7693,9 +8196,9 @@ rec {
       };
       "rand" = rec {
         crateName = "rand";
-        version = "0.10.4";
+        version = "0.10.5";
         edition = "2024";
-        sha256 = "04cv998yj3apwm1hcizych49yl6bhbzc613g8s8aavkyqrvs4vwg";
+        sha256 = "1mwp4smjw8j1pznn36aafghybqn5d8k6d8a72qvjyml9b94rxhy3";
         authors = [
           "The Rand Project Developers"
           "The Rust Project Developers"
@@ -8330,14 +8833,14 @@ rec {
       };
       "resvg" = rec {
         crateName = "resvg";
-        version = "0.50.0";
+        version = "0.51.0";
         edition = "2024";
         crateBin = [];
-        sha256 = "037sa69gmd6g58mv7pbg3795bdvz719sz50mfapci9gq9hl4pfvp";
+        sha256 = "0lb8z5sgk4kamhbsrx5id120x69qjrj7rfz4fpaw97yri39xbc9h";
         dependencies = [
           {
-            name = "bytemuck";
-            packageId = "bytemuck";
+            name = "filtra";
+            packageId = "filtra";
           }
           {
             name = "gif";
@@ -8383,12 +8886,13 @@ rec {
         ];
         features = {
           "default" = [ "svgz" "text" "system-fonts" "memmap-fonts" "raster-images" ];
+          "fontdb" = [ "text" "usvg/fontdb" ];
           "gif" = [ "dep:gif" ];
           "image-webp" = [ "dep:image-webp" ];
-          "memmap-fonts" = [ "usvg/memmap-fonts" ];
+          "memmap-fonts" = [ "fontdb" "usvg/memmap-fonts" ];
           "raster-images" = [ "gif" "image-webp" "dep:zune-jpeg" ];
           "svgz" = [ "usvg/svgz" ];
-          "system-fonts" = [ "usvg/system-fonts" ];
+          "system-fonts" = [ "fontdb" "usvg/system-fonts" ];
           "text" = [ "usvg/text" ];
         };
         resolvedDefaultFeatures = [ "gif" "image-webp" "raster-images" ];
@@ -9329,26 +9833,12 @@ rec {
       };
       "schannel" = rec {
         crateName = "schannel";
-        version = "0.1.30";
+        version = "0.1.31";
         edition = "2018";
-        sha256 = "1das969n0zgq630zx56mcw062aky4g57fdl19nxl3s4f9m13rclw";
+        sha256 = "0y30aam7anmk8ldhhnq7h921lxp06c0piz4mzdgmja8z27h5wslx";
         authors = [
           "Steven Fackler <sfackler@gmail.com>"
           "Steffen Butzer <steffen.butzer@outlook.com>"
-        ];
-        dependencies = [
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
-            features = [ "Win32_Foundation" "Win32_Security_Cryptography" "Win32_Security_Authentication_Identity" "Win32_Security_Credentials" "Win32_System_LibraryLoader" "Win32_System_Memory" "Win32_System_SystemInformation" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
-            features = [ "Win32_System_SystemInformation" "Win32_System_Time" ];
-          }
         ];
 
       };
@@ -9589,9 +10079,9 @@ rec {
       };
       "serde" = rec {
         crateName = "serde";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "1fp04fq4a79bpm61xz1zy0pbz4kpc7d771zii1k3inmszq55jj21";
+        sha256 = "1agphjlp1ay4cakcyjnniwpyc3kn3k980d3p1k771rqyc2sahdw4";
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
           "David Tolnay <dtolnay@gmail.com>"
@@ -9622,10 +10112,10 @@ rec {
       };
       "serde-saphyr" = rec {
         crateName = "serde-saphyr";
-        version = "2.2.0";
+        version = "3.0.0";
         edition = "2024";
         crateBin = [];
-        sha256 = "1n87f1lfymy00y0fnr4kjq9xn1pqp2zsv6szigsvnk9l941xx74n";
+        sha256 = "0n7yjlqkmfwwkdy9cg5h7iq523i7b0dkix75784lnrr1nwnyjmyc";
         libName = "serde_saphyr";
         dependencies = [
           {
@@ -9758,9 +10248,9 @@ rec {
       };
       "serde_core" = rec {
         crateName = "serde_core";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "0j1ajiha76h3nmd976il9li6975k121xa7jb39ws8n0yqp4s5p37";
+        sha256 = "0a4xgplrx7pi5c4bhr68cgkfw90n9xg6jscnv78kin5hv7sbil8h";
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
           "David Tolnay <dtolnay@gmail.com>"
@@ -9785,9 +10275,9 @@ rec {
       };
       "serde_derive" = rec {
         crateName = "serde_derive";
-        version = "1.0.229";
+        version = "1.0.230";
         edition = "2021";
-        sha256 = "0j4k63i7h1bikxwz2c89ig0hrwbnl9mz1czn85xx99x5cc9dg9g7";
+        sha256 = "0pmqrwi79ni485v1cm8pai5qyvg9kcydapahy2qij7rx9akprbmh";
         procMacro = true;
         authors = [
           "Erick Tryzelaar <erick.tryzelaar@gmail.com>"
@@ -10154,9 +10644,9 @@ rec {
       };
       "simd_cesu8" = rec {
         crateName = "simd_cesu8";
-        version = "1.2.0";
+        version = "1.2.1";
         edition = "2021";
-        sha256 = "0865mv3nmd35f1dccjcfj7dncjmmvvdij3j61z4131mz38jiw0qi";
+        sha256 = "0wrqd06ikm48nf5f3yfamng18brz5k2asz650qp8ljfydj0immji";
         authors = [
           "Sean C. Roach <me@seancroach.dev>"
         ];
@@ -10165,12 +10655,6 @@ rec {
             name = "simdutf8";
             packageId = "simdutf8";
             usesDefaultFeatures = false;
-          }
-        ];
-        buildDependencies = [
-          {
-            name = "rustc_version";
-            packageId = "rustc_version";
           }
         ];
         features = {
@@ -10974,6 +11458,58 @@ rec {
           "proc-macro" = [ "proc-macro2/proc-macro" "syn/proc-macro" "quote/proc-macro" ];
         };
         resolvedDefaultFeatures = [ "default" "proc-macro" ];
+      };
+      "system-deps" = rec {
+        crateName = "system-deps";
+        version = "7.0.8";
+        edition = "2018";
+        sha256 = "1rwnfw9dm6ck65a7lfjfpn2c91gwj88brz2i09z3fdbknvz3asir";
+        libName = "system_deps";
+        authors = [
+          "Guillaume Desmottes <guillaume.desmottes@collabora.com>"
+          "Josh Triplett <josh@joshtriplett.org>"
+        ];
+        dependencies = [
+          {
+            name = "cfg-expr";
+            packageId = "cfg-expr";
+            features = [ "targets" ];
+          }
+          {
+            name = "heck";
+            packageId = "heck";
+          }
+          {
+            name = "pkg-config";
+            packageId = "pkg-config";
+          }
+          {
+            name = "toml";
+            packageId = "toml 1.2.3+spec-1.1.0";
+            usesDefaultFeatures = false;
+            features = [ "parse" "std" ];
+          }
+          {
+            name = "version-compare";
+            packageId = "version-compare";
+          }
+        ];
+
+      };
+      "target-lexicon" = rec {
+        crateName = "target-lexicon";
+        version = "0.13.5";
+        edition = "2018";
+        sha256 = "1jm6lmf9hsn7ri2d6v9gg6fy24lylhskh6pbxh71f82wdxd97dmd";
+        libName = "target_lexicon";
+        authors = [
+          "Dan Gohman <sunfish@mozilla.com>"
+        ];
+        features = {
+          "serde" = [ "dep:serde" ];
+          "serde_support" = [ "serde" "std" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
       };
       "tempfile" = rec {
         crateName = "tempfile";
@@ -12680,9 +13216,9 @@ rec {
       };
       "unicode-segmentation" = rec {
         crateName = "unicode-segmentation";
-        version = "1.13.3";
+        version = "1.14.0";
         edition = "2018";
-        sha256 = "1a47zaq83p386r3baq4m018xd5q4q0grdg56i1x042dzn71x7xf6";
+        sha256 = "1p4dvyvlrnr8fpsbzmbgw9vz3h29ijdzx2vj42rwkj58yz5rnc4d";
         libName = "unicode_segmentation";
         authors = [
           "kwantam <kwantam@gmail.com>"
@@ -12783,14 +13319,18 @@ rec {
       };
       "usvg" = rec {
         crateName = "usvg";
-        version = "0.50.0";
+        version = "0.51.0";
         edition = "2024";
         crateBin = [];
-        sha256 = "00l8r7cc90z78bfpfigiw2n3zw2bgv2iy6f3pc2pif9h8zq9df5x";
+        sha256 = "0x10sxk0qlj2wqbf718jjqqmqvnzaqrcmq3jx2idmkw3ih1xm7yz";
         dependencies = [
           {
             name = "data-url";
             packageId = "data-url";
+          }
+          {
+            name = "filtra_types";
+            packageId = "filtra_types";
           }
           {
             name = "imagesize";
@@ -12838,13 +13378,13 @@ rec {
           "base64" = [ "dep:base64" ];
           "default" = [ "svgz" "text" "system-fonts" "memmap-fonts" "writer" ];
           "flate2" = [ "dep:flate2" ];
-          "fontdb" = [ "dep:fontdb" ];
+          "fontdb" = [ "text" "dep:fontdb" ];
           "harfrust" = [ "dep:harfrust" ];
-          "memmap-fonts" = [ "fontdb/memmap" ];
+          "memmap-fonts" = [ "fontdb" "fontdb/memmap" ];
           "skrifa" = [ "dep:skrifa" ];
           "svgz" = [ "flate2" ];
-          "system-fonts" = [ "fontdb/fs" "fontdb/fontconfig" ];
-          "text" = [ "fontdb" "harfrust" "skrifa" "unicode-bidi" "unicode-script" "unicode-vo" "writer" ];
+          "system-fonts" = [ "fontdb" "fontdb/fs" "fontdb/fontconfig" ];
+          "text" = [ "harfrust" "skrifa" "unicode-bidi" "unicode-script" "unicode-vo" "writer" ];
           "unicode-bidi" = [ "dep:unicode-bidi" ];
           "unicode-script" = [ "dep:unicode-script" ];
           "unicode-vo" = [ "dep:unicode-vo" ];
@@ -12948,6 +13488,17 @@ rec {
           "valuable-derive" = [ "dep:valuable-derive" ];
         };
         resolvedDefaultFeatures = [ "alloc" "std" ];
+      };
+      "version-compare" = rec {
+        crateName = "version-compare";
+        version = "0.2.1";
+        edition = "2021";
+        sha256 = "03nziqxwnxlizl42cwsx33vi5xd2cf2jnszhh9rzay7g6xl8bhh3";
+        libName = "version_compare";
+        authors = [
+          "Tim Visee <3a4fb3964f@sinenomine.email>"
+        ];
+
       };
       "version_check" = rec {
         crateName = "version_check";
@@ -15117,7 +15668,7 @@ rec {
           "Win32_Web" = [ "Win32" ];
           "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
         };
-        resolvedDefaultFeatures = [ "Wdk" "Wdk_Foundation" "Wdk_Storage" "Wdk_Storage_FileSystem" "Wdk_System" "Wdk_System_IO" "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authentication" "Win32_Security_Authentication_Identity" "Win32_Security_Authorization" "Win32_Security_Credentials" "Win32_Security_Cryptography" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Console" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_System_IO" "Win32_System_LibraryLoader" "Win32_System_Memory" "Win32_System_Pipes" "Win32_System_SystemInformation" "Win32_System_SystemServices" "Win32_System_Threading" "Win32_System_WindowsProgramming" "default" ];
+        resolvedDefaultFeatures = [ "Wdk" "Wdk_Foundation" "Wdk_Storage" "Wdk_Storage_FileSystem" "Wdk_System" "Wdk_System_IO" "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authorization" "Win32_Security_Cryptography" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Console" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_System_IO" "Win32_System_LibraryLoader" "Win32_System_Memory" "Win32_System_Pipes" "Win32_System_SystemInformation" "Win32_System_SystemServices" "Win32_System_Threading" "Win32_System_WindowsProgramming" "default" ];
       };
       "windows-targets 0.48.5" = rec {
         crateName = "windows-targets";

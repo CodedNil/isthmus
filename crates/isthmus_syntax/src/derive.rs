@@ -29,31 +29,43 @@ pub fn derive(input: &DeriveInput, isthmus: &TokenStream) -> TokenStream {
         return word(quote!(Self::empty()), quote!(Self::from_bits_retain(value)), quote!(self.bits()));
     }
     if let Data::Enum(data) = &input.data {
-        let repr_u32 = input.attrs.iter().any(|attribute| {
-            attribute.path().is_ident("repr") && attribute.parse_args::<syn::Ident>().is_ok_and(|repr| repr == "u32")
-        });
-        if !repr_u32 || data.variants.is_empty() || data.variants.iter().any(|variant| !variant.fields.is_empty()) {
-            return syn::Error::new_spanned(input, "ShaderData enums must be nonempty unit enums with #[repr(u32)]")
-                .to_compile_error();
+        if data.variants.is_empty() || data.variants.iter().any(|variant| !matches!(variant.fields, syn::Fields::Unit))
+        {
+            return syn::Error::new_spanned(input, "ShaderData enums must be nonempty unit enums").to_compile_error();
         }
         let variants: Vec<_> = data.variants.iter().map(|variant| &variant.ident).collect();
         let first = variants[0];
-        let decode = if data.variants.iter().all(|variant| variant.discriminant.is_none()) {
+        if data.variants.iter().all(|variant| variant.discriminant.is_none()) {
             let count = variants.len() as u32;
-            quote! {
-                if value < #count {
-                    // SAFETY: An implicit repr(u32) enum has exactly the discriminants 0..count.
-                    unsafe { core::mem::transmute::<u32, Self>(value) }
-                } else { Self::ZERO }
-            }
-        } else {
-            quote! { match value { #(value if value == Self::#variants as u32 => Self::#variants,)* _ => Self::ZERO } }
+            let repr_u32 = input.attrs.iter().any(|attribute| {
+                attribute.path().is_ident("repr")
+                    && attribute.parse_args::<syn::Ident>().is_ok_and(|repr| repr == "u32")
+            });
+            let decode = if repr_u32 {
+                quote! {
+                    if value < #count {
+                        // SAFETY: The repr(u32) enum has exactly the discriminants 0..count.
+                        unsafe { core::mem::transmute::<u32, Self>(value) }
+                    } else { Self::ZERO }
+                }
+            } else {
+                let words = 0..count;
+                quote! { match value { #(#words => Self::#variants,)* _ => Self::ZERO } }
+            };
+            return word(quote!(Self::#first), decode, quote!(self as u32));
+        }
+        let decode =
+            quote! { match value { #(value if value == Self::#variants as u32 => Self::#variants,)* _ => Self::ZERO } };
+        let codec = word(quote!(Self::#first), decode, quote!(self as u32));
+        return quote! {
+            const _: () = {
+                #(assert!(#name::#variants as u128 <= u32::MAX as u128, "ShaderData discriminants must fit in u32");)*
+            };
+            #codec
         };
-        return word(quote!(Self::#first), decode, quote!(self as u32));
     }
     let Data::Struct(data) = &input.data else {
-        return syn::Error::new_spanned(input, "ShaderData requires a struct or #[repr(u32)] unit enum")
-            .to_compile_error();
+        return syn::Error::new_spanned(input, "ShaderData requires a struct or unit enum").to_compile_error();
     };
     for attribute in data.fields.iter().flat_map(|field| &field.attrs) {
         let message = match attribute.path().get_ident().map(ToString::to_string).as_deref() {

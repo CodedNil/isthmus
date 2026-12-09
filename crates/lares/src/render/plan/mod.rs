@@ -13,7 +13,7 @@ use super::{
         Overlays, air_quality, airflow, badges, bulbs, dimmer, forecast, heater, monitor, power, presence, tower_fan,
     },
     scene::Scene,
-    surface::{FLOOR, FURNITURE, HEIGHT_SCALE, Mark, RUG, WALL, plants::is_plant},
+    surface::{HEIGHT_SCALE, Layer, Mark, plants::is_plant},
 };
 use crate::{
     home::{Kind, Object},
@@ -57,7 +57,7 @@ impl<T: ShaderData> Spatial<T> {
 }
 
 fn object_marks(item: Object, obstacles: &[Rect]) -> impl Iterator<Item = Mark> {
-    let mut mark = Mark::new(item, if item.kind == Kind::Rug { RUG } else { FURNITURE });
+    let mut mark = Mark::new(item, if item.kind == Kind::Rug { Layer::Rug } else { Layer::Furniture });
     if is_plant(mark.kind) {
         let reach = mark.quad.size.min_element() * 0.55 + 0.07;
         mark.plant_clearance = layout::plant_clearance(mark.quad.center, reach, obstacles);
@@ -67,7 +67,7 @@ fn object_marks(item: Object, obstacles: &[Rect]) -> impl Iterator<Item = Mark> 
 
 fn blocker(mark: Mark) -> Option<Blocker> {
     let solid = mark.solid
-        && mark.layer == FURNITURE
+        && mark.layer == Layer::Furniture
         && !matches!(mark.kind, Kind::GlassPane | Kind::Lamp | Kind::Bedcover | Kind::BedPillow)
         && mark.top - mark.base >= HEIGHT_SCALE * 0.045;
     (solid || mark.blocks_light()).then(|| {
@@ -171,18 +171,18 @@ impl View {
             tiles: (size / TILE).ceil().as_uvec2(),
             probes: pixels,
         };
-        let mut marks: Vec<_> = scene.floors.iter().map(|&item| (Mark::new(item, FLOOR), None)).collect();
+        let mut marks: Vec<_> = scene.floors.iter().map(|&item| (Mark::new(item, Layer::Floor), None)).collect();
         let floors = marks.iter().map(|(mark, _)| Floor {
             center: mark.quad.center,
             half: mark.quad.size * 0.5,
             reflectance: illumination::reflectance(mark.color),
         });
         let floors = gpu.resident(floors.collect());
-        marks.extend(scene.walls.iter().map(|&item| (Mark::new(item, WALL), None)));
+        marks.extend(scene.walls.iter().map(|&item| (Mark::new(item, Layer::Wall), None)));
         let architecture = uvec2(floors.len() as u32, marks.len() as u32);
-        marks.extend(scene.wall_faces.iter().map(|&item| (Mark::new(item, WALL), None)));
+        marks.extend(scene.wall_faces.iter().map(|&item| (Mark::new(item, Layer::Wall), None)));
         let panes = scene.objects.iter().filter(|item| item.kind == Kind::Window);
-        let panes = panes.map(|&item| Rect::from(Mark::new(item, FURNITURE).window()[1].quad));
+        let panes = panes.map(|&item| Rect::from(Mark::new(item, Layer::Furniture).window()[1].quad));
         let obstacles: Vec<_> = scene.walls.iter().map(layout::footprint).chain(panes).collect();
         let mut order: Vec<_> = scene.objects.iter().copied().enumerate().collect();
         let top = |item: Object| item.pos.z + item.size.z * 0.5;
@@ -202,7 +202,7 @@ impl View {
             .iter()
             .map(|&(mark, reach)| {
                 let blocker = blocker(mark)?;
-                let fixed = reach.is_none() && mark.layer == WALL && mark.blocks_light();
+                let fixed = reach.is_none() && mark.layer == Layer::Wall && mark.blocks_light();
                 walls.push((blocker, motion_bounds(blocker.quad, reach), fixed));
                 Some(walls.len() - 1)
             })
@@ -210,7 +210,11 @@ impl View {
         walls.extend(scene.opening_walls.iter().map(|wall| {
             let quad = Quad::new(wall.pos.truncate(), wall.size.truncate(), wall.axis);
             let heights = Vec2::splat(wall.pos.z) + vec2(-0.5, 0.5) * wall.size.z;
-            (Blocker { quad, radius: 0.0, heights, albedo: Mark::new(*wall, WALL).color }, Rect::from(quad), false)
+            (
+                Blocker { quad, radius: 0.0, heights, albedo: Mark::new(*wall, Layer::Wall).color },
+                Rect::from(quad),
+                false,
+            )
         }));
         let sources = sources(scene);
         let mut paths = shadows::paths(map, &sources, &walls);
@@ -221,9 +225,9 @@ impl View {
                 .map(|format| gpu.add_image_format(pixels.to_array(), format));
         let marks = marks.into_iter().map(|(mark, reach)| {
             let margin = match mark.layer {
-                WALL => 0.49,
-                FLOOR => 0.44,
-                _ => (mark.top * 0.525).max(0.18) + 0.04,
+                Layer::Wall => 0.49,
+                Layer::Floor => 0.44,
+                Layer::Rug | Layer::Furniture => (mark.top * 0.525).max(0.18) + 0.04,
             };
             (mark, motion_bounds(mark.quad, reach).expanded(margin))
         });

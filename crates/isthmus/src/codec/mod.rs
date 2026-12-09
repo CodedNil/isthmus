@@ -7,6 +7,36 @@ use spirv_std::arch::IndexUnchecked;
 mod inline;
 mod packed;
 
+#[cfg(test)]
+mod tests {
+    use super::ShaderData;
+
+    #[test]
+    fn enum_words() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, crate::ShaderData)]
+        enum Sequential {
+            First,
+            Second,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, crate::ShaderData)]
+        enum Explicit {
+            First = 7,
+            Second = 12,
+        }
+
+        let mut word = [0];
+        Sequential::Second.write(&mut word, 0);
+        assert_eq!(word, [1]);
+        assert_eq!(Sequential::read(&word, 0), Sequential::Second);
+        assert_eq!(Sequential::read(&[12], 0), Sequential::First);
+        Explicit::Second.write(&mut word, 0);
+        assert_eq!(word, [12]);
+        assert_eq!(Explicit::read(&word, 0), Explicit::Second);
+        assert_eq!(Explicit::read(&[0], 0), Explicit::First);
+    }
+}
+
 /// The words that a frame's draws share, such as text outlines, as the GPU reads them.
 pub type SharedWords<'frame> = &'frame [u32];
 

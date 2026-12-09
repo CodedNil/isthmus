@@ -9,7 +9,7 @@ use crate::{
         camera::Perspective,
         light::{photometry, sun::Sun},
         overlay::{history, power},
-        surface::{FURNITURE, Mark},
+        surface::{Layer, Mark},
     },
 };
 use isthmus::glam::{Vec2, Vec3, Vec4};
@@ -226,7 +226,7 @@ impl Scene {
 
     /// Where the top of an object is drawn, and its radius in pixels.
     pub fn marker(&self, view: Perspective, index: usize) -> (Vec2, f32) {
-        let mark = Mark::new(self.objects[index], FURNITURE);
+        let mark = Mark::new(self.objects[index], Layer::Furniture);
         let (center, scale) = view.project(mark.quad.center, mark.top);
         let radius = if mark.kind == Kind::StandingPurifier { mark.quad.size.x * 0.5 } else { mark.radius };
         (center, radius * scale)

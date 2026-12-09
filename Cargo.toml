@@ -21,7 +21,7 @@ image = { version = "0.25.10", default-features = false }
 
 # Wayland
 calloop = "0.14.5"
-calloop-wayland-source = "0.4.1"
+calloop-wayland-source = "0.4.2"
 wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
@@ -53,7 +53,7 @@ tracing-subscriber = "0.3.23"
 
 # Serialization and URL encoding
 form_urlencoded = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = { version = "1.2.3", default-features = false, features = [
     "parse",

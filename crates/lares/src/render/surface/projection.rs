@@ -1,6 +1,6 @@
 //! Analytic intersection of a 2D cap and the sides swept from its footprint.
 use super::{
-    HEIGHT_SCALE, Mark, RUG, WALL, cloth::woven, coverage, fixture_lens, fixtures, granite::sample, object_color,
+    HEIGHT_SCALE, Layer, Mark, cloth::woven, coverage, fixture_lens, fixtures, granite::sample, object_color,
     radiator_flutes, wood::furniture,
 };
 use crate::{
@@ -165,7 +165,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     }
     let cap_point = point - lean * mark.top;
     let distance = mark.distance(cap_point);
-    let edge_pixel = if mark.layer == RUG { pixel.max(0.0055) } else { pixel };
+    let edge_pixel = if mark.layer == Layer::Rug { pixel.max(0.0055) } else { pixel };
     let mut cap = coverage(distance, edge_pixel);
 
     // Loose decor can use a raised SDF cap alone. Thick furniture and walls also show their front faces.
@@ -194,7 +194,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         let facing = normal.dot(q.axis.perp());
         let along = if normal.dot(q.axis).abs() > 0.5 { local.y } else { local.x };
         let world_height = side_height / HEIGHT_SCALE;
-        if mark.layer == WALL {
+        if mark.layer == Layer::Wall {
             wall_paint(mark, side_height, orientation, pixel)
         } else if mark.kind == Kind::GlassPane {
             let relative = (local / q.size).abs();
@@ -276,7 +276,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     };
     let (cap_color, cap_response, finish) = if cap <= 0.0 {
         (Vec3::ZERO, Vec3::ZERO, Vec4::ZERO)
-    } else if mark.layer == WALL {
+    } else if mark.layer == Layer::Wall {
         (mark.color * 0.58, Vec3::ZERO, Vec4::ZERO)
     } else if mark.kind == Kind::GlassPane {
         cap *= 0.83;
@@ -290,7 +290,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         let (detail, finish) = object_color(mark, cap_point, distance, lean, pixel);
         cap *= detail.w;
         let albedo = detail.truncate();
-        let (color, response) = if mark.layer == RUG {
+        let (color, response) = if mark.layer == Layer::Rug {
             (albedo * ambient, albedo)
         } else if mark.is_maple() {
             (albedo * (ambient * 0.73 + 0.31), albedo * 0.39)
@@ -319,7 +319,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{home::Object, render::surface::FURNITURE};
+    use crate::{home::Object, render::surface::Layer};
 
     const PIXEL: f32 = 0.001;
 
@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn purifier_profile() {
         let object = Object::new(Kind::StandingPurifier, vec3(0.0, 0.0, 0.265), vec3(0.19, 0.46, 0.53));
-        let drum = Mark::new(object, FURNITURE).parts().last().unwrap();
+        let drum = Mark::new(object, Layer::Furniture).parts().last().unwrap();
         let sample = |point| paint_at(drum, point, Vec2::ZERO);
         let [center, shoulder, edge] = [Vec2::ZERO, vec2(0.0, 0.20), vec2(0.09, 0.0)].map(sample);
         assert!([center, shoulder, edge].iter().all(|sample| sample.alpha > 0.99));
@@ -348,7 +348,7 @@ mod tests {
     fn door_cap() {
         for angle in [-0.48f32, 0.0, 0.48] {
             let door = Object::new(Kind::Door, vec3(0.0, 0.0, 1.025), vec3(0.8, 0.044, 2.05));
-            let mark = Mark::new(Object { axis: Vec2::from_angle(angle), ..door }, FURNITURE);
+            let mark = Mark::new(Object { axis: Vec2::from_angle(angle), ..door }, Layer::Furniture);
             let across = mark.quad.axis.perp();
             let lean = across * 0.30;
             let cap = paint_at(mark, lean * mark.top, lean);
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn rounded_sides() {
-        let mut table = Mark::new(Object::new(Kind::PurifierTable, Vec3::ZERO, vec3(0.8, 0.8, 1.0)), FURNITURE);
+        let mut table = Mark::new(Object::new(Kind::PurifierTable, Vec3::ZERO, vec3(0.8, 0.8, 1.0)), Layer::Furniture);
         table.top = 0.45;
         let sweep = Vec2::X * 0.65;
         let (alpha, height, foot, normal) = curved_side(table, vec2(-0.06, 0.26), sweep, 0.001);
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn facing_side() {
-        let wall = Mark::new(Object::new(Kind::Box, Vec3::ZERO, vec3(0.2, 2.0, 2.4)), WALL);
+        let wall = Mark::new(Object::new(Kind::Box, Vec3::ZERO, vec3(0.2, 2.0, 2.4)), Layer::Wall);
         let half = wall.quad.size * 0.5;
         let sample = |x: f32, tilt: f32| face(wall, vec2(x, 0.0), Vec2::X * tilt, Vec2::X, half, 0.001);
         let left = sample(-0.02, 0.5);

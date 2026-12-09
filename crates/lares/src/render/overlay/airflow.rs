@@ -5,7 +5,7 @@ use crate::{
     render::{
         camera::Perspective,
         scene::Scene,
-        surface::{FURNITURE, HEIGHT_SCALE, Mark},
+        surface::{HEIGHT_SCALE, Layer, Mark},
     },
 };
 use isthmus_2d::prelude::*;
@@ -25,7 +25,7 @@ fn jets(scene: &Scene, camera: Perspective, levels: Vec4, yaw: f32) -> impl Iter
             Kind::DeskHeater => (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55),
             Kind::TowerFan => (object.size.x * 0.46, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 1.20),
             _ => {
-                let body = Mark::new(object, FURNITURE)
+                let body = Mark::new(object, Layer::Furniture)
                     .parts()
                     .find(|part| matches!(part.kind, Kind::PurifierDrum | Kind::StandingPurifier))?;
                 (body.quad.size.x * 0.5, f32::midpoint(body.base, body.top), 0.65)

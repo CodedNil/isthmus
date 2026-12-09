@@ -237,7 +237,7 @@ mod tests {
         home,
         render::{
             OPENING_HEAD,
-            surface::{FURNITURE, HEIGHT_SCALE, Mark},
+            surface::{HEIGHT_SCALE, Layer, Mark},
         },
     };
     use std::slice::from_ref;
@@ -285,7 +285,7 @@ mod tests {
     fn window_fit() {
         let room = square_room().window(vec2(0.0, -2.0), 0.0, 1.2, 0.9);
         let (_, walls, _) = compile(from_ref(&room), Vec2::ZERO);
-        let [sill, pane] = Mark::new(place(&room, room.furniture[0], Vec2::ZERO), FURNITURE).window();
+        let [sill, pane] = Mark::new(place(&room, room.furniture[0], Vec2::ZERO), Layer::Furniture).window();
         let wall = walls.iter().find(|wall| wall.pos.x > 0.7 && wall.pos.y > 2.0 && wall.size.x > 1.0).unwrap();
         let bounds = footprint(wall);
         let sill_bounds = Rect::from(sill.quad);
@@ -307,7 +307,9 @@ mod tests {
         let kitchen = &rooms[floor_plan::RoomId::Kitchen as usize];
         let placed = |kind| {
             let items = kitchen.furniture.iter().filter(move |item| item.kind == kind);
-            items.map(|&item| Rect::from(Mark::new(place(kitchen, item, origin), FURNITURE).quad)).collect::<Vec<_>>()
+            items
+                .map(|&item| Rect::from(Mark::new(place(kitchen, item, origin), Layer::Furniture).quad))
+                .collect::<Vec<_>>()
         };
         let uppers = placed(Kind::KitchenUpper);
         let [left, right, back_left, back_right] = uppers.as_slice() else { panic!("four kitchen upper runs") };

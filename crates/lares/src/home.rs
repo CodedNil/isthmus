@@ -9,7 +9,6 @@ use isthmus::ShaderData;
 use isthmus_2d::Rect;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ShaderData)]
-#[repr(u32)]
 pub enum Kind {
     /// Painted masonry, also used for interior walls.
     #[default]

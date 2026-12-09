@@ -323,6 +323,18 @@ impl Graph {
                     }
                 }
             }
+            if let Item::Enum(item) = &mut item
+                && !item.attrs.iter().any(|attribute| attribute.path().is_ident("repr"))
+                && item
+                    .attrs
+                    .iter()
+                    .filter_map(shader_derives)
+                    .flatten()
+                    .any(|path| path.segments.last().is_some_and(|segment| segment.ident == "ShaderData"))
+            {
+                // Rust's compact enum layout can require SPIR-V integer capabilities we do not enable.
+                item.attrs.push(syn::parse_quote!(#[repr(u32)]));
+            }
             if !matches!(item, Item::Macro(_))
                 && let Some(name) = item_name(&item)
             {
