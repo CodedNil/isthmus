@@ -48,7 +48,7 @@ in
       description = "Cantus Wayland music widget";
       wantedBy = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
-      after = [ "graphical-session-pre.target" ];
+      after = [ "graphical-session.target" ];
       enableDefaultPath = false;
       restartTriggers = lib.optional (cfg.settings != null) settingsFile;
 
