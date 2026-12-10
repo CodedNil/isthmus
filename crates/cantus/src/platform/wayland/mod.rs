@@ -79,10 +79,6 @@ macro_rules! dispatch {
 mod clipboard;
 
 /// Runs the Wayland application event loop.
-pub fn run() {
-    run_config(config::load());
-}
-
 pub fn run_config(config: config::Config) {
     let runtime = runtime::Builder::new_multi_thread()
         .worker_threads(2)

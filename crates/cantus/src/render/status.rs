@@ -70,11 +70,11 @@ fn with_halo(color: Vec3, alpha: f32, distance: f32, opacity: f32) -> Vec4 {
 }
 
 /// Action on release; `pull` runs from -1 (up) to 1 (down).
-fn power_action(pull: f32) -> Option<platform::PowerAction> {
+fn power_action(pull: f32) -> Option<platform::desktop::PowerAction> {
     if pull >= ARMED_PULL {
-        Some(platform::PowerAction::PowerOff)
+        Some(platform::desktop::PowerAction::PowerOff)
     } else if pull <= -ARMED_PULL {
-        Some(platform::PowerAction::Reboot)
+        Some(platform::desktop::PowerAction::Reboot)
     } else {
         None
     }
@@ -169,7 +169,7 @@ impl StatusPanel {
 
     pub(crate) fn new(background: &Background) -> Self {
         let panel = Self::default();
-        platform::start_status_monitor(background.updater.clone(), Arc::clone(&panel.audio_monitor));
+        platform::system::start_status_monitor(background.updater.clone(), Arc::clone(&panel.audio_monitor));
         platform::mpris::watch_osd(background.updater.clone());
         panel
     }
@@ -261,7 +261,11 @@ impl StatusPanel {
         }
 
         let temperature_blend = 1.0 - (-5.0 * context.frame.delta_time).exp();
-        self.history_scroll.approach_over(context.frame.time, 1.0, platform::STATUS_SAMPLE_INTERVAL.as_secs_f32());
+        self.history_scroll.approach_over(
+            context.frame.time,
+            1.0,
+            platform::system::STATUS_SAMPLE_INTERVAL.as_secs_f32(),
+        );
         for processor in &mut self.processors {
             processor.temperature += (processor.target_temperature - processor.temperature) * temperature_blend;
             let center = cursor + GRAPH_WIDTH * 0.5;
@@ -405,7 +409,7 @@ impl StatusPanel {
             let current = if volume.is_finite() { volume } else { 0.0 };
             volume = (current.abs() - scroll as f32 * 0.05).saturate().copysign(current);
             self.audio_monitor.volume.store(volume.to_bits(), Ordering::Relaxed);
-            platform::set_volume(volume.abs());
+            platform::system::set_volume(volume.abs());
             self.volume_pulse.set(1.0);
         }
         if volume.is_finite() {
@@ -481,7 +485,7 @@ impl StatusPanel {
         let pull: f32 =
             drag.map_or(0.0, |_| ((pointer_y - icon_home.y) / (context.config.height * 0.5)).clamp_num(-1.0, 1.0));
         if let Some(action) = power_action(pull).filter(|_| drag.is_some_and(|drag| drag.released)) {
-            platform::run_power_action(action);
+            platform::desktop::run_power_action(action);
         }
         let icon_y =
             drag.map_or(icon_home.y, |_| pointer_y.clamp_num(panel.min.y + ICON_RADIUS, panel.max.y - ICON_RADIUS));
@@ -614,10 +618,10 @@ mod tests {
 
     #[test]
     fn power_gestures() {
-        assert!(matches!(power_action(0.61), Some(platform::PowerAction::PowerOff)));
-        assert!(matches!(power_action(1.0), Some(platform::PowerAction::PowerOff)));
-        assert!(matches!(power_action(-0.61), Some(platform::PowerAction::Reboot)));
-        assert!(matches!(power_action(-1.0), Some(platform::PowerAction::Reboot)));
+        assert!(matches!(power_action(0.61), Some(platform::desktop::PowerAction::PowerOff)));
+        assert!(matches!(power_action(1.0), Some(platform::desktop::PowerAction::PowerOff)));
+        assert!(matches!(power_action(-0.61), Some(platform::desktop::PowerAction::Reboot)));
+        assert!(matches!(power_action(-1.0), Some(platform::desktop::PowerAction::Reboot)));
         for pull in [0.59, 0.0, -0.59] {
             assert!(power_action(pull).is_none());
         }

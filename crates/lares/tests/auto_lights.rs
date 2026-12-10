@@ -265,6 +265,7 @@ async fn setup_with_idle_feeds(initially_empty: [bool; 3]) -> (Server, Ha, [Sock
     let server = Server(
         Command::new(env!("CARGO_BIN_EXE_lares"))
             .arg("--server")
+            .env("LARES_STATE_FILE", "")
             .env("LARES_LISTEN_ADDR", "127.0.0.1:0")
             .env("LARES_ENV_FILE", "/dev/null")
             .env_remove("LARES_ACCESS_TOKEN")

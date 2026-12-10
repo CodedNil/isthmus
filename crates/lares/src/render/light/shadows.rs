@@ -608,7 +608,7 @@ impl Lights<'_> {
 mod tests {
     use super::*;
     use crate::{
-        home::{Kind, Object},
+        floor_plan::model::{Kind, Object},
         render::surface::{Layer, Mark},
     };
 

@@ -1,6 +1,6 @@
 //! Plan silhouettes for the plants in the room photographs.
 use super::{coverage, hash};
-use crate::home::Kind;
+use crate::floor_plan::model::Kind;
 use core::f32::consts::TAU;
 use isthmus_2d::prelude::*;
 

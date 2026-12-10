@@ -1,4 +1,8 @@
-use cantus::{platform, run, run_with_config};
+use cantus::{
+    app::{run, run_with_config},
+    config::generate_nix_options,
+    platform::desktop::trigger_launcher,
+};
 use std::{env, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
@@ -21,13 +25,13 @@ fn main() -> io::Result<()> {
         }
     }
     if generate {
-        return cantus::generate_nix_options();
+        return generate_nix_options();
     }
     if update_options {
-        cantus::generate_nix_options()?;
+        generate_nix_options()?;
     }
     if launcher {
-        return platform::trigger_launcher();
+        return trigger_launcher();
     }
     if let Some(path) = config {
         return run_with_config(&path);

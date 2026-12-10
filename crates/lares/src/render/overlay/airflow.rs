@@ -1,9 +1,10 @@
 //! Animated plumes from the heater, purifiers, and tower fan.
 use super::{Frame, Overlays};
 use crate::{
-    home::Kind,
+    floor_plan::model::Kind,
+    protocol::{DeviceId, Purifier},
     render::{
-        camera::Perspective,
+        geometry::camera::Perspective,
         scene::Scene,
         surface::{HEIGHT_SCALE, Layer, Mark},
     },
@@ -12,18 +13,23 @@ use isthmus_2d::prelude::*;
 
 /// The plumes in pixels: which one, its mouth, its direction and reach, and its bounds.
 fn jets(scene: &Scene, camera: Perspective, levels: Vec4, yaw: f32) -> impl Iterator<Item = (usize, Vec2, Vec2, Rect)> {
-    let sources =
-        [Kind::DeskHeater, Kind::PurifierTable, Kind::StandingPurifier, Kind::TowerFan].into_iter().enumerate();
-    sources.filter(move |(index, _)| levels[*index] > 0.0).filter_map(move |(index, kind)| {
-        let object = scene.objects[scene.locate(kind)?];
-        let forward = match kind {
-            Kind::PurifierTable => vec2(0.8, -0.6),
-            Kind::TowerFan => object.axis.perp().rotate(Vec2::from_angle(yaw)),
+    // In `Scene::airflow` order.
+    let sources = [
+        DeviceId::Heater,
+        DeviceId::Purifier(Purifier::Lounge),
+        DeviceId::Purifier(Purifier::Bedroom),
+        DeviceId::TowerFan,
+    ];
+    sources.into_iter().enumerate().filter(move |(index, _)| levels[*index] > 0.0).filter_map(move |(index, device)| {
+        let object = scene.objects[scene.device(device)?];
+        let forward = match device {
+            DeviceId::Purifier(Purifier::Lounge) => vec2(0.8, -0.6),
+            DeviceId::TowerFan => object.axis.perp().rotate(Vec2::from_angle(yaw)),
             _ => object.axis,
         };
-        let (offset, height, reach) = match kind {
-            Kind::DeskHeater => (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55),
-            Kind::TowerFan => (object.size.x * 0.46, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 1.20),
+        let (offset, height, reach) = match device {
+            DeviceId::Heater => (object.size.x * 0.45, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 0.55),
+            DeviceId::TowerFan => (object.size.x * 0.46, (object.pos.z + object.size.z * 0.22) * HEIGHT_SCALE, 1.20),
             _ => {
                 let body = Mark::new(object, Layer::Furniture)
                     .parts()

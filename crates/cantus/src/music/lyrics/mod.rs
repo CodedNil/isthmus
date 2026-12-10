@@ -1,7 +1,6 @@
 use super::{MusicResult, Track, spotify::Spotify};
 use core::ops::Range;
-pub(super) use lrclib::contributed_by_us;
-pub use musixmatch::Session;
+use musixmatch::Session;
 use reqwest::Client;
 use serde_json::Value;
 use strum_macros::{AsRefStr, Display, EnumIter, IntoStaticStr};
@@ -9,8 +8,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 mod apple;
-mod lrclib;
-mod musixmatch;
+pub(super) mod lrclib;
+pub(super) mod musixmatch;
 mod spotify;
 
 pub(super) fn items(value: &Value) -> &[Value] {
@@ -183,7 +182,7 @@ pub(super) async fn fetch(
     if let (Some(source), Ok(lyrics)) = (selected_source, &lyrics)
         && source != Source::Lrclib
         && publish_enabled
-        && !contributed_by_us(track, lyrics)
+        && !lrclib::contributed_by_us(track, lyrics)
     {
         match lrclib::publish_lrclib(track, lyrics, http, source.into()).await {
             Ok(status) => info!("LRCLIB upload succeeded: {title:.28} — {artist:.20} · HTTP {status}"),

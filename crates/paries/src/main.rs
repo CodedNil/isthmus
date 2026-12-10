@@ -1,3 +1,5 @@
+use paries::wayland;
+
 fn main() {
-    paries::run();
+    wayland::run();
 }

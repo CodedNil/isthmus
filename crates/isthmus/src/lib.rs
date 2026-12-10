@@ -5,14 +5,25 @@ extern crate self as isthmus;
 
 #[cfg(not(target_arch = "spirv"))]
 pub use ash::vk;
-pub use codec::{F16x2, InlineVec, Sent, ShaderData, SharedWords, Unorm8x4, Unorm16x2};
+pub use codec::{
+    Sent, ShaderData, SharedWords,
+    inline::InlineVec,
+    packed::{F16x2, Unorm8x4, Unorm16x2},
+};
 pub use frame::{FrameState, ShaderFrame};
 #[cfg(all(not(target_arch = "spirv"), feature = "wayland"))]
-pub use host::WaylandWindow;
+pub use host::wayland::WaylandWindow;
 #[cfg(not(target_arch = "spirv"))]
 pub use host::{
-    Arena, Frame, PaintOutput, Record, Render, RenderError, Renderer, Resident, SetupError, Shader, Shaped,
-    SurfaceHandle, TextureFormat, Upload, Window,
+    arena::Arena,
+    error::{RenderError, SetupError},
+    frame::Frame,
+    images::TextureFormat,
+    renderer::{Render, Renderer},
+    resident::Resident,
+    setup::Window,
+    shader::{PaintOutput, Record, Shader, Shaped, Upload},
+    surface::SurfaceHandle,
 };
 pub use image::Image;
 pub use isthmus_macros::{ShaderData, program};

@@ -1,27 +1,27 @@
 //! Authored rooms, runtime furniture poses and controllable light sources.
-use super::{layout, motion::Mover};
+use super::geometry::{layout, motion::Mover};
 use crate::{
-    floor_plan::{self, RoomId},
-    home::{Kind, Object, Room},
-    net::{AirMonitor, AirSensor, Fan, Purifier, Snapshot, TOWER_FAN, outdoor::Forecast},
-    presence::Presence,
+    client::{forecast::Forecast, presence::Presence},
+    floor_plan::{
+        self, RoomId,
+        model::{Kind, Object, Room},
+    },
+    protocol::{AirSensor, DeviceId, Fan, History, LightGroup, Snapshot, equipment::Device},
     render::{
-        camera::Perspective,
+        geometry::camera::Perspective,
         light::{photometry, sun::Sun},
         overlay::{history, power},
-        surface::{Layer, Mark},
+        surface::{Layer, Mark, projection},
     },
 };
 use isthmus::glam::{Vec2, Vec3, Vec4};
-use isthmus_2d::Rect;
+use isthmus_2d::{Quad, Rect};
 use std::sync::Arc;
 
-struct ControlledLight {
-    entity: &'static str,
-    index: usize,
-    dimmable: Option<bool>,
-    level: f32,
-    color: Vec3,
+/// An object that stands for a live device. A light also keeps the output its fixture fades toward.
+struct Fixture {
+    object: usize,
+    target: Vec4,
 }
 
 pub struct Scene {
@@ -34,12 +34,13 @@ pub struct Scene {
     pub objects: Vec<Object>,
     pub bounds: Rect,
     pub movers: Vec<Mover>,
-    lights: Vec<ControlledLight>,
+    fixtures: Vec<Fixture>,
     pub home: Snapshot,
-    pub air_monitors: [Option<usize>; AirMonitor::ALL.len()],
+    pub history: History,
     /// The smoothed plot of each sensor's history, in `AirSensor` order.
     pub air_curves: [Vec<Vec2>; AirSensor::COUNT],
     pub power: power::Trace,
+    pub equipment_power: [power::Trace; Device::ALL.len()],
     pub forecast: Option<Arc<Forecast>>,
     pub lighting_revision: u64,
     pub geometry_revision: u64,
@@ -81,22 +82,14 @@ impl Scene {
         let (floors, walls, wall_faces) = layout::compile(rooms, origin);
         let mut objects = Vec::new();
         let mut movers = Vec::new();
-        let mut lights = Vec::new();
-        let mut air_monitors = [None; AirMonitor::ALL.len()];
+        let mut fixtures = Vec::new();
         for room in rooms {
-            let first = objects.len();
-            if let Some((monitor, index)) = room.air_monitor {
-                air_monitors[monitor as usize] = Some(first + index);
-            }
-            lights.extend(room.lights.iter().map(|&(index, entity)| ControlledLight {
-                entity,
-                index: first + index,
-                dimmable: None,
-                level: 0.0,
-                color: room.furniture[index].emission_color,
-            }));
             for &item in &room.furniture {
                 let object = layout::place(room, item, origin);
+                if item.device.is_some() {
+                    let target = item.emission_color.extend(0.0);
+                    fixtures.push(Fixture { object: objects.len(), target });
+                }
                 movers.extend(Mover::new(objects.len(), object, layout::swing(room, object, origin)));
                 objects.push(object);
             }
@@ -119,11 +112,12 @@ impl Scene {
                 .collect(),
             objects,
             movers,
-            lights,
+            fixtures,
             home: Snapshot::default(),
-            air_monitors,
+            history: History::default(),
             air_curves: Default::default(),
             power: power::Trace::default(),
+            equipment_power: Default::default(),
             forecast: None,
             lighting_revision: 0,
             geometry_revision: 0,
@@ -141,18 +135,16 @@ impl Scene {
         self.rooms.get(RoomId::EntranceStorage as usize)
     }
 
-    pub fn locate(&self, kind: Kind) -> Option<usize> {
-        self.objects.iter().position(|item| item.kind == kind)
+    /// The object that stands for a device.
+    pub fn device(&self, device: DeviceId) -> Option<usize> {
+        self.fixtures().find(|&index| self.objects[index].device == Some(device))
     }
 
-    pub fn purifier(&self, fan: Purifier) -> Option<usize> {
-        self.locate(match fan {
-            Purifier::Lounge => Kind::PurifierTable,
-            Purifier::Bedroom => Kind::StandingPurifier,
-        })
+    /// Every object that stands for a device, in plan order.
+    fn fixtures(&self) -> impl Iterator<Item = usize> + '_ {
+        self.fixtures.iter().map(|fixture| fixture.object)
     }
 
-    /// Swings the door under the pointer and settles the desk chair. `pointer` is a sightline through the plan.
     pub fn advance_movers(&mut self, pointer: Option<(Vec2, Vec2, f32)>, presence: &Presence, dt: f32) {
         let hovered = pointer.and_then(|(ground, sweep, pixel)| {
             let doors = self.movers.iter().enumerate();
@@ -170,34 +162,25 @@ impl Scene {
         }
     }
 
-    pub fn light_fixtures(&self) -> impl Iterator<Item = usize> {
-        self.lights.iter().map(|light| light.index)
+    pub fn light_fixtures(&self) -> impl Iterator<Item = usize> + '_ {
+        self.fixtures().filter(|&index| self.bulb_group(index).is_some())
     }
 
-    pub fn bulb_group(&self, fixture: usize) -> Option<&'static str> {
-        self.lights
-            .iter()
-            .find(|light| light.index == fixture && self.objects[fixture].kind == Kind::Downlight)
-            .map(|light| light.entity)
+    pub fn bulb_group(&self, fixture: usize) -> Option<LightGroup> {
+        match self.objects.get(fixture)?.device? {
+            DeviceId::Light(group) => Some(group),
+            _ => None,
+        }
     }
 
     pub fn bulb_at(&self, view: Perspective, pointer: Vec2) -> Option<usize> {
-        self.lights
-            .iter()
-            .filter(|light| self.objects[light.index].kind == Kind::Downlight)
-            .filter_map(|light| {
-                let (center, radius) = self.marker(view, light.index);
-                let distance = center.distance(pointer);
-                (distance <= radius.max(13.0)).then_some((light.index, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index)
+        self.nearest(view, pointer, self.light_fixtures().map(|index| (index, ()))).map(|(index, ())| index)
     }
 
     pub fn lit_bulbs(&self) -> impl Iterator<Item = (usize, &Object)> {
         self.light_fixtures().filter_map(|index| {
             let bulb = &self.objects[index];
-            (bulb.kind == Kind::Downlight && bulb.emission > 0.001).then_some((index, bulb))
+            (bulb.emission > 0.001).then_some((index, bulb))
         })
     }
 
@@ -207,21 +190,64 @@ impl Scene {
         windows.chain(self.light_fixtures().map(|index| &self.objects[index]))
     }
 
-    /// The object, entity and dimmability of the control under the cursor.
-    pub fn control_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, &'static str, bool)> {
-        let lights = self.lights.iter().filter_map(|light| Some((light.index, light.entity, light.dimmable?)));
-        let fans = Purifier::ALL.into_iter().filter(|&fan| self.home.fans[fan as usize].available());
-        let tower = self.home.tower_fan.available().then(|| self.locate(Kind::TowerFan)).flatten();
-        lights
-            .chain(tower.map(|index| (index, TOWER_FAN, true)))
-            .chain(fans.filter_map(|fan| Some((self.purifier(fan)?, fan.entity(), true))))
-            .filter_map(|control| {
-                let (center, radius) = self.marker(view, control.0);
-                let distance = center.distance(cursor);
-                (distance <= radius.max(13.0)).then_some((control, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(control, _)| control)
+    /// What pressing an object would control: its device, and whether it takes a level.
+    pub fn control(&self, index: usize) -> Option<(DeviceId, bool)> {
+        let device = self.objects[index].device?;
+        let dimmable = match device {
+            DeviceId::Light(group) => self.home.light(group)?.dimmable,
+            DeviceId::Purifier(_) | DeviceId::TowerFan => true,
+            _ => return None,
+        };
+        self.home.controllable(device).then_some((device, dimmable))
+    }
+
+    /// The object, device and dimmability of the control under the cursor.
+    pub fn control_at(&self, view: Perspective, cursor: Vec2) -> Option<(usize, DeviceId, bool)> {
+        let controls = self.fixtures().filter_map(|index| Some((index, self.control(index)?)));
+        let (index, (device, dimmable)) = self.nearest(view, cursor, controls)?;
+        Some((index, device, dimmable))
+    }
+
+    /// How far the pointer is from an object's hit area, if it is inside it. Purifiers are hit by their
+    /// drawn shape, which is large and irregular; everything else by a disc around its marker.
+    pub fn hit(&self, view: Perspective, index: usize, pointer: Vec2) -> Option<f32> {
+        let (center, radius) = self.marker(view, index);
+        let distance = center.distance(pointer);
+        let inside = if matches!(self.objects[index].device, Some(DeviceId::Purifier(_))) {
+            let (point, lean, pixel) = view.sightline(pointer);
+            let mark = Mark::new(self.objects[index], Layer::Furniture);
+            mark.parts().any(|part| projection::paint(part, point, lean, pixel).alpha >= 0.5)
+        } else {
+            distance <= radius.max(13.0)
+        };
+        inside.then_some(distance)
+    }
+
+    fn nearest<T>(
+        &self,
+        view: Perspective,
+        pointer: Vec2,
+        candidates: impl Iterator<Item = (usize, T)>,
+    ) -> Option<(usize, T)> {
+        candidates
+            .filter_map(|(index, value)| Some((self.hit(view, index, pointer)?, index, value)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, index, value)| (index, value))
+    }
+
+    pub fn furniture_face(&self, view: Perspective, index: usize) -> Quad {
+        let mark = Mark::new(self.objects[index], Layer::Furniture);
+        let axis = view.direction(mark.quad.axis);
+        if matches!(mark.kind, Kind::Washer | Kind::Dishwasher) {
+            let front = mark.quad.point(Vec2::Y * (mark.quad.size.y * 0.5));
+            let (top, _) = view.project(front, mark.top);
+            let (base, scale) = view.project(front, mark.base);
+            let height = (base - top).dot(axis.perp()).abs();
+            Quad::new((top + base) * 0.5, Vec2::new(mark.quad.size.x * scale, height), axis)
+        } else {
+            let (center, scale) = view.project(mark.quad.center, mark.top);
+            Quad::new(center, mark.quad.size * scale, axis)
+        }
     }
 
     /// Where the top of an object is drawn, and its radius in pixels.
@@ -240,38 +266,47 @@ impl Scene {
     }
 
     pub fn sync_home(&mut self, snapshot: &Snapshot) {
-        for ((curve, old), new) in self.air_curves.iter_mut().zip(self.home.air_readings()).zip(snapshot.air_readings())
-        {
-            if old.history != new.history {
-                *curve = history::curve(new.history.as_deref().unwrap_or_default());
-            }
-        }
-        if self.home.power_history != snapshot.power_history {
-            self.power = power::Trace::new(snapshot.power_history.as_deref().unwrap_or_default());
-        }
         self.home.clone_from(snapshot);
-        for control in &mut self.lights {
-            let light = snapshot.light(control.entity);
-            let fixture = &mut self.objects[control.index];
-            control.dimmable = light.map(|light| light.dimmable);
+        for fixture in &mut self.fixtures {
+            let Some(DeviceId::Light(group)) = self.objects[fixture.object].device else { continue };
+            let light = snapshot.light(group);
+            let object = &mut self.objects[fixture.object];
             // A power-on report can arrive before the dimmer level.
             if light.is_some_and(|light| light.awaiting_brightness) {
                 continue;
             }
-            control.level = light.and_then(|light| light.level).unwrap_or_default();
-            if let Some(light) = light.filter(|_| control.level > 0.0) {
-                control.color = match (light.kelvin, light.rgb) {
+            fixture.target.w = light.and_then(|light| light.level).unwrap_or_default();
+            if let Some(light) = light.filter(|_| fixture.target.w > 0.0) {
+                let color = match (light.kelvin, light.rgb) {
                     (None, Some(rgb)) => photometry::linear_srgb(rgb),
                     (kelvin, _) => photometry::indoor_white(f32::from(kelvin.unwrap_or(2700))),
                 };
-                if fixture.emission <= 0.0 {
-                    fixture.emission_color = control.color;
+                fixture.target = color.extend(fixture.target.w);
+                if object.emission <= 0.0 {
+                    object.emission_color = color;
                 }
-            } else if light.is_none() && fixture.emission > 0.0 {
-                fixture.emission = 0.0;
+            } else if light.is_none() && object.emission > 0.0 {
+                object.emission = 0.0;
                 self.lighting_revision += 1;
             }
         }
+    }
+
+    pub fn sync_history(&mut self, history: &History) {
+        for ((curve, old), new) in self.air_curves.iter_mut().zip(&self.history.air).zip(&history.air) {
+            if old != new {
+                *curve = history::curve(new.as_deref().unwrap_or_default());
+            }
+        }
+        if self.history.power != history.power {
+            self.power = power::Trace::smoothed(history.power.as_deref().unwrap_or_default());
+        }
+        for ((trace, old), new) in self.equipment_power.iter_mut().zip(&self.history.devices).zip(&history.devices) {
+            if old != new {
+                *trace = power::Trace::new(new.as_deref().unwrap_or_default());
+            }
+        }
+        self.history.clone_from(history);
     }
 
     /// Fades each fixture toward its reported output, returning whether any has further to go.
@@ -279,15 +314,17 @@ impl Scene {
         let blend = 1.0 - (-elapsed * 28.0).exp();
         let mut changed = false;
         let mut fading = false;
-        for control in &self.lights {
-            let fixture = &mut self.objects[control.index];
-            let current = fixture.emission_color.extend(fixture.emission);
-            let target = control.color.extend(control.level);
-            let near = (current - target).abs().max_element() < 0.002;
-            let next = if near { target } else { current.lerp(target, blend) };
+        for fixture in &self.fixtures {
+            let object = &mut self.objects[fixture.object];
+            if !matches!(object.device, Some(DeviceId::Light(_))) {
+                continue;
+            }
+            let current = object.emission_color.extend(object.emission);
+            let near = (current - fixture.target).abs().max_element() < 0.002;
+            let next = if near { fixture.target } else { current.lerp(fixture.target, blend) };
             changed |= current != next;
-            fading |= target != next;
-            (fixture.emission_color, fixture.emission) = (next.truncate(), next.w);
+            fading |= fixture.target != next;
+            (object.emission_color, object.emission) = (next.truncate(), next.w);
         }
         self.lighting_revision += u64::from(changed);
         fading
@@ -308,12 +345,12 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::home;
+    use crate::floor_plan::model;
     use isthmus::glam::vec2;
 
     #[test]
     fn door_hinges() {
-        let rooms = home::rooms();
+        let rooms = model::rooms();
         let origin = layout::origin(&rooms);
         let scene = Scene::new(&rooms, 0.0);
         for (name, location, axis, direction) in [

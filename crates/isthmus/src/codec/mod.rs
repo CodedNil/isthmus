@@ -1,11 +1,10 @@
 //! `ShaderData`: fixed-size word records shared by the host and shader code.
 use crate::glam::{Mat4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
-pub use inline::InlineVec;
-pub use packed::{F16x2, Unorm8x4, Unorm16x2};
+use packed::{F16x2, Unorm8x4, Unorm16x2};
 use spirv_std::arch::IndexUnchecked;
 
-mod inline;
-mod packed;
+pub mod inline;
+pub mod packed;
 
 #[cfg(test)]
 mod tests {

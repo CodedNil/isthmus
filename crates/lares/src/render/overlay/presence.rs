@@ -1,10 +1,10 @@
 //! Room hover wash and tracked occupants, drawn over the lit plan.
 use super::{Frame, Overlays, smooth};
 use crate::{
-    presence::Ghost,
+    client::presence::Ghost,
     render::{
         WALL_HEIGHT,
-        camera::Perspective,
+        geometry::camera::Perspective,
         scene::Scene,
         surface::{HEIGHT_SCALE, coverage},
     },

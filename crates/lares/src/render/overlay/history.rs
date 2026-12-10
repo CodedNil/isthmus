@@ -1,6 +1,6 @@
 //! Render and inspect time-stamped readings without filling unavailable intervals.
-use super::Frame;
-use crate::{net::HistorySample, render::surface::coverage};
+use super::{Frame, draw_text, fit_line};
+use crate::{protocol::HistorySample, render::surface::coverage};
 use isthmus_2d::prelude::*;
 
 pub const MISSING: f32 = f32::MIN;
@@ -20,11 +20,83 @@ impl Panel {
         let half = extent * 0.5;
         let center = floor.center().clamp(half + 8.0, viewport - half - 8.0);
         let panel = Rect::from_center_size(center, extent * (0.965 + 0.035 * progress));
-        Some(Self { panel, plot: Rect::new(panel.point(vec2(0.065, 0.265)), panel.point(vec2(0.935, 0.86))) })
+        Some(Self::from_rect(panel))
     }
 
-    pub fn time_at(&self, point: Vec2) -> f32 {
-        self.plot.uv(point).x.clamp(0.0, 1.0)
+    pub fn anchored(anchor: Vec2, viewport: Vec2, gap: f32) -> Option<Self> {
+        if viewport.x < 160.0 || viewport.y < 120.0 {
+            return None;
+        }
+        let extent = vec2(328.0, 208.0).min(viewport - 18.0);
+        Some(Self::from_rect(beside(anchor, extent, viewport, gap)))
+    }
+
+    fn from_rect(panel: Rect) -> Self {
+        let plot = Rect::new(panel.min + vec2(14.0, 52.0), panel.max - vec2(14.0, 28.0));
+        Self { panel, plot }
+    }
+}
+
+pub fn probe(plot: Rect, point: Vec2) -> f32 {
+    plot.uv(point).x.clamp(0.0, 1.0)
+}
+
+/// Put a card beside the anchor, using the roomier side on small screens.
+pub fn beside(anchor: Vec2, extent: Vec2, viewport: Vec2, gap: f32) -> Rect {
+    let inset = Vec2::splat(8.0);
+    let fits = viewport - inset - extent;
+    let right = anchor.x + gap;
+    let left = anchor.x - gap - extent.x;
+    let below = anchor.y + gap;
+    let above = anchor.y - gap - extent.y;
+    let position = if right <= fits.x || left >= inset.x {
+        vec2(
+            if right <= fits.x && (left < inset.x || anchor.x <= viewport.x * 0.5) { right } else { left },
+            anchor.y - 22.0,
+        )
+    } else {
+        let y = if below <= fits.y || (above < inset.y && anchor.y < viewport.y * 0.5) { below } else { above };
+        vec2(anchor.x - extent.x * 0.5, y)
+    };
+    let min = position.clamp(inset, fits.max(inset));
+    Rect::new(min, min + extent)
+}
+
+pub fn card_hover(anchor: Vec2, card: Rect, point: Vec2) -> bool {
+    let edge = anchor.clamp(card.min, card.max);
+    let bridge = edge - anchor;
+    let fraction = ((point - anchor).dot(bridge) / bridge.length_squared().max(1.0)).clamp(0.0, 1.0);
+    card.expanded(5.0).contains(point) || (fraction > 0.0 && point.distance(anchor + bridge * fraction) <= 6.0)
+}
+
+const INK: Vec3 = vec3(0.96, 0.98, 0.97);
+const MUTED: Vec3 = vec3(0.80, 0.88, 0.86);
+
+pub fn heading(frame: &mut Frame<'_>, panel: Rect, title: &str, value: &str, opacity: f32) {
+    let row = panel.expanded(-14.0);
+    text_row(frame, row, panel.min.y + 20.0, title, value, opacity, 20.0, INK);
+}
+
+pub fn body(frame: &mut Frame<'_>, area: Rect, y: f32, left: &str, right: &str, opacity: f32) {
+    text_row(frame, area, y, left, right, opacity, 16.0, INK);
+}
+
+pub fn labels(frame: &mut Frame<'_>, area: Rect, y: f32, left: &str, right: &str, opacity: f32) {
+    text_row(frame, area, y, left, right, opacity, 14.0, MUTED);
+}
+
+fn text_row(frame: &mut Frame<'_>, area: Rect, y: f32, left: &str, right: &str, opacity: f32, size: f32, ink: Vec3) {
+    let width = area.size().x;
+    let gap = 10.0;
+    let right_width = if right.is_empty() { 0.0 } else { Line::new(right, size, 680.0).text.width.min(width * 0.45) };
+    let left_width = if right.is_empty() { width } else { width - right_width - gap };
+    let color = ink.extend(opacity);
+    if !left.is_empty() {
+        let weight = if size >= 20.0 { 720.0 } else { 580.0 };
+        draw_text(frame, fit_line(left, size, weight, left_width).at(vec2(area.min.x, y)), color);
+    }
+    if !right.is_empty() {
+        draw_text(frame, fit_line(right, size, 680.0, right_width).right(vec2(area.max.x, y)), color);
     }
 }
 
@@ -78,8 +150,16 @@ pub fn reading_at(history: &[HistorySample], time: f32) -> Option<f32> {
 }
 
 pub fn time_label(time: f32) -> String {
-    let minutes = ((1.0 - time) * 1440.0).round() as u32;
-    if minutes == 0 { "Now".into() } else { format!("{}h {:02}m ago", minutes / 60, minutes % 60) }
+    time_label_for(time, 1440.0)
+}
+
+pub fn time_label_for(time: f32, window_minutes: f32) -> String {
+    let minutes = ((1.0 - time) * window_minutes).round() as u32;
+    match minutes {
+        0 => "Now".into(),
+        1..60 => format!("{minutes}m ago"),
+        _ => format!("{}h {:02}m ago", minutes / 60, minutes % 60),
+    }
 }
 
 /// Shared stroke and underfill for both regular power buckets and sparse air readings.
@@ -121,9 +201,9 @@ pub fn draw(
                 (value, 0.0)
             };
             let grid_y = ((uv.y - 0.04) * 2.17).round().clamp(0.0, 2.0) / 2.17 + 0.04;
-            let grid = coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.22;
+            let grid = coverage((uv.y - grid_y).abs() * size.y - 0.45, 1.0) * 0.14;
             let y = 0.96 - (value - range.x) / span * 0.92;
-            let trace = if value > MISSING { trace_ink(uv.y, size.y, y, slope, 0.75, 0.40) } else { 0.0 };
+            let trace = if value > MISSING { trace_ink(uv.y, size.y, y, slope, 0.85, 0.22) } else { 0.0 };
             tint.extend(grid.max(cursor(time, size.x, probe) * 0.60).max(trace) * opacity)
         },
     );
@@ -139,7 +219,7 @@ pub fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
         .shape(|_| Shape::rounded_rect(panel, corner))
         .paint(|_, surface| {
             let local = panel.local(surface.pixel) / panel.size;
-            vec3(0.067, 0.092, 0.098).lerp(vec3(0.112, 0.148, 0.143), 0.5 - local.y).extend(opacity * 0.97)
+            vec3(0.051, 0.071, 0.077).lerp(vec3(0.087, 0.114, 0.114), 0.5 - local.y).extend(opacity)
         });
 }
 

@@ -196,8 +196,8 @@ impl<P: Program> Renderer<P> {
     }
 
     /// Keeps `data` on the GPU. Slices of the result sent to draws reference it instead of being copied each frame.
-    pub fn resident<T: ShaderData>(&mut self, data: Vec<T>) -> super::Resident<T> {
-        super::Resident::new(&self.gpu.resident, data)
+    pub fn resident<T: ShaderData>(&mut self, data: Vec<T>) -> super::resident::Resident<T> {
+        super::resident::Resident::new(&self.gpu.resident, data)
     }
 
     /// Copies a rendered offscreen image back to the host, waiting for the GPU. Pixels are in the image's format.

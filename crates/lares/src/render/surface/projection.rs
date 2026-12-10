@@ -4,7 +4,7 @@ use super::{
     radiator_flutes, wood::furniture,
 };
 use crate::{
-    home::Kind,
+    floor_plan::model::Kind,
     render::light::{
         illumination::TEXEL,
         rays::{rounded_span, slab},
@@ -319,7 +319,7 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{home::Object, render::surface::Layer};
+    use crate::{floor_plan::model::Object, render::surface::Layer};
 
     const PIXEL: f32 = 0.001;
 

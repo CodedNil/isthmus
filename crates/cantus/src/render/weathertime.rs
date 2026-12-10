@@ -413,7 +413,7 @@ mod monitor {
 
     pub(super) async fn run(timezones: Vec<String>, background: Background) {
         let local = tokio::select! {
-            result = platform::current_location() => result
+            result = platform::desktop::current_location() => result
                 .inspect_err(|error| warn!(%error, "Could not determine local weather location; using timezone"))
                 .ok(),
             () = sleep(Duration::from_secs(10)) => None,

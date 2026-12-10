@@ -20,8 +20,10 @@ for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     mkdir -p "$staging/lib/$abi"
     cp "target/$target/release/liblares.so" "$staging/lib/$abi/"
 done
+package_id=$(cargo pkgid --locked -p lares)
+version=${package_id##*[@#]}
 "$build/aapt2" link -o "$staging/base.apk" --manifest crates/lares/android/AndroidManifest.xml \
-    -I "$ANDROID_HOME/platforms/android-35/android.jar"
+    --version-name "$version" -I "$ANDROID_HOME/platforms/android-35/android.jar"
 # Native code is stored uncompressed and page aligned so it loads in place.
 (cd "$staging" && zip -q -0 base.apk lib/*/liblares.so)
 "$build/zipalign" -f -P 16 4 "$staging/base.apk" "$staging/aligned.apk"

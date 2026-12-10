@@ -1,10 +1,10 @@
 //! Two forecast rows in the margin above the plan.
 use super::{Frame, draw_text, fit_line};
 use crate::{
-    home::Kind,
-    net::outdoor::{ForecastSlot, WEEK_SLOTS},
+    client::forecast::{ForecastSlot, WEEK_SLOTS},
+    floor_plan::model::Kind,
     render::{
-        camera::Perspective,
+        geometry::camera::Perspective,
         scene::Scene,
         surface::WALL_TOP,
         weather::{self, WeatherCondition},

@@ -119,6 +119,8 @@ in
           ExecStart = "${lib.escapeShellArg (lib.getExe server.package)} --server";
           LoadCredential = lib.mapAttrsToList (name: file: "${name}:${file}") credentials;
           DynamicUser = true;
+          StateDirectory = "lares";
+          StateDirectoryMode = "0700";
           Restart = "on-failure";
           NoNewPrivileges = true;
           ProtectSystem = "strict";

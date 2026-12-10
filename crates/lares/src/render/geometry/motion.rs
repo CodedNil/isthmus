@@ -1,0 +1,95 @@
+//! Doors that swing open under the pointer, and the desk chair that rolls in under whoever sits in it.
+use crate::{
+    client::presence::Presence,
+    floor_plan::model::{Kind, Object},
+    render::surface::HEIGHT_SCALE,
+};
+use isthmus_2d::prelude::*;
+
+pub struct Mover {
+    pub index: usize,
+    rest: Object,
+    /// Where a door's hinge is; the chair slides instead.
+    hinge: Option<Vec2>,
+    /// Radians turned on the way to the moved pose.
+    turn: f32,
+    /// Seconds someone has been at the chair or pointing at the door.
+    dwell: f32,
+    /// How far the object is from its authored pose (0) to its moved one (1).
+    amount: f32,
+}
+
+impl Mover {
+    /// `swing` is the direction a door opens in, and `None` for objects that stay put.
+    pub fn new(index: usize, object: Object, swing: f32) -> Option<Self> {
+        let (hinge, turn) = match object.kind {
+            Kind::Door | Kind::EntryDoor => {
+                (Some(object.pos.truncate() - object.axis * (object.size.x * 0.5)), swing * 23.0)
+            }
+            Kind::Chair => (None, -4.0),
+            _ => return None,
+        };
+        Some(Self { index, rest: object, hinge, turn: turn.to_radians(), dwell: 0.0, amount: 0.0 })
+    }
+
+    pub fn pose(&self, amount: f32) -> Object {
+        let eased = amount * amount * (3.0 - 2.0 * amount);
+        let axis = Vec2::from_angle(self.turn * eased).rotate(self.rest.axis);
+        let pos = self.hinge.map_or_else(
+            || self.rest.pos.truncate() + Vec2::X * (0.08 * eased),
+            |hinge| hinge + axis * (self.rest.size.x * 0.5),
+        );
+        Object { pos: pos.extend(self.rest.pos.z), axis, ..self.rest }
+    }
+
+    pub fn reach(&self) -> f32 {
+        self.rest.pos.distance(self.pose(1.0).pos)
+    }
+
+    /// Distance from a sightline to the top of a door, both closed and where it is now.
+    pub fn pointer_distance(&self, ground: Vec2, sweep: Vec2) -> Option<f32> {
+        self.hinge?;
+        let point = ground - sweep * ((self.rest.pos.z + self.rest.size.z * 0.5) * HEIGHT_SCALE);
+        let distance = |door: Object| {
+            let half = door.axis * (door.size.x * 0.5);
+            Shape::segment(door.pos.truncate() - half, door.pos.truncate() + half, 0.0).distance_at(point)
+        };
+        Some(distance(self.rest).min(distance(self.pose(self.amount))))
+    }
+
+    /// Moves toward the moved pose while wanted, and back when not, returning the new pose if it changed.
+    pub fn advance(&mut self, hovered: bool, presence: &Presence, dt: f32) -> Option<Object> {
+        let (wanted, delay, duration) = if self.hinge.is_some() {
+            (hovered, 0.0, 0.29)
+        } else {
+            // A passer-by does not set it off.
+            (presence.occupied(self.pose(1.0).pos.truncate(), 0.45), 1.5, 1.2)
+        };
+        self.dwell = if wanted { self.dwell + dt } else { 0.0 };
+        let step = if wanted && self.dwell >= delay { dt } else { -dt } / duration;
+        let amount = (self.amount + step).clamp(0.0, 1.0);
+        let moved = self.amount.to_bits() != amount.to_bits();
+        self.amount = amount;
+        moved.then(|| self.pose(amount))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::tracks::{Track, room_position};
+
+    #[test]
+    fn the_chair_waits_for_someone_to_settle() {
+        let object = Object::new(Kind::Chair, room_position(vec2(1.49, 5.19)).extend(0.65), vec3(0.62, 0.66, 1.30));
+        let mut chair = Mover::new(0, object, 1.0).unwrap();
+        let mut presence = Presence::default();
+        assert!(chair.advance(true, &presence, 0.1).is_none(), "the pointer does not move it");
+        presence.ingest(&[Track { id: 1, position: object.pos.truncate(), height: None }]);
+        assert!(chair.advance(false, &presence, 1.4).is_none());
+        let moved = chair.advance(false, &presence, 1.3).unwrap();
+        assert!((moved.pos - object.pos - Vec3::X * 0.08).length() < 1.0e-5);
+        assert!((moved.axis.to_angle().to_degrees() + 4.0).abs() < 1.0e-3);
+        assert!((chair.pose(0.0).pos - object.pos).length() < 1.0e-6);
+    }
+}

@@ -1,12 +1,11 @@
 //! Electricity readings on the meter cupboard's floor, which open into a 24-hour graph.
 use super::{
-    Frame, Overlays, Readout, draw_text, fit_line,
+    Frame, Readout, draw_text, fit_line,
     history::{self, MISSING, Panel},
 };
 use crate::{
-    floor_plan::RoomId,
-    net::{EnergyReadings, POWER_BUCKETS},
-    render::{camera::Perspective, scene::Scene, surface::coverage},
+    protocol::EnergyReadings,
+    render::{geometry::camera::Perspective, scene::Scene, surface::coverage},
 };
 use isthmus_2d::prelude::*;
 
@@ -18,20 +17,44 @@ pub struct Trace {
 }
 
 impl Trace {
+    pub const fn available(&self) -> bool {
+        self.range.is_some()
+    }
+
+    pub fn reading(&self, time: f32) -> Option<f32> {
+        let (a, b, t) = segment(&self.samples, time);
+        (a > MISSING && b > MISSING).then(|| a.lerp(b, t))
+    }
+
+    pub fn smoothed(history: &[Option<f32>]) -> Self {
+        let mut trace = Self::new(history);
+        for (index, (reading, sample)) in history.iter().zip(&mut trace.samples).enumerate() {
+            let Some(center) = reading else { continue };
+            let before = history[..index].iter().rev();
+            let after = history[index + 1..].iter();
+            let mut sum = center * 5.0;
+            let mut weight = 5.0;
+            for (value, w) in before.zip([4.0, 3.0, 2.0, 1.0]).take_while(|(value, _)| value.is_some()) {
+                sum += value.unwrap_or(*center) * w;
+                weight += w;
+            }
+            for (value, w) in after.zip([4.0, 3.0, 2.0, 1.0]).take_while(|(value, _)| value.is_some()) {
+                sum += value.unwrap_or(*center) * w;
+                weight += w;
+            }
+            *sample = sum / weight;
+        }
+        trace
+    }
+
     pub fn new(history: &[Option<f32>]) -> Self {
-        if history.iter().all(Option::is_none) {
+        if history.len() < 2 || history.iter().all(Option::is_none) {
             return Self::default();
         }
-        let at = |index: usize| history.get(index).copied().flatten();
-        let samples = history.iter().enumerate().map(|(index, center)| {
-            center.map_or(MISSING, |center| {
-                let before = index.checked_sub(1).and_then(at).unwrap_or(center);
-                center * 0.5 + (before + at(index + 1).unwrap_or(center)) * 0.25
-            })
-        });
+        let samples = history.iter().map(|value| value.unwrap_or(MISSING)).collect();
         let (low, high) =
             history.iter().flatten().fold((0.0f32, 100.0f32), |(low, high), &watts| (low.min(watts), high.max(watts)));
-        Self { samples: samples.collect(), range: Some(vec2((low / 100.0).floor(), (high / 100.0).ceil()) * 100.0) }
+        Self { samples, range: Some(vec2((low / 100.0).floor(), (high / 100.0).ceil()) * 100.0) }
     }
 }
 
@@ -42,26 +65,14 @@ fn floor(scene: &Scene, camera: Perspective) -> Option<Rect> {
 
 /// Where the graph is while it is open.
 pub fn graph(scene: &Scene, camera: Perspective, readout: Readout) -> Option<Panel> {
-    let floor = floor(scene, camera).filter(|_| readout.amount > 0.0)?;
+    let floor = floor(scene, camera)?;
     Panel::new(floor, camera.viewport, readout.opacity())
 }
 
-/// Pins the graph if the press landed on it or the meter cupboard, and unpins it otherwise.
-pub fn press(readout: &mut Readout, scene: &Scene, camera: Perspective, pointer: Vec2) -> bool {
-    if let Some(graph) = graph(scene, camera, *readout).filter(|graph| graph.panel.contains(pointer)) {
-        *readout = Readout { pinned: true, probe: Some(graph.time_at(pointer)), ..*readout };
-    } else {
-        let room = scene.room_at(camera.sightline(pointer).0);
-        readout.pinned = scene.home.energy.watts.is_some() && room == Some(RoomId::EntranceStorage as usize);
-        readout.probe = readout.probe.filter(|_| !readout.pinned);
-    }
-    readout.pinned
-}
-
-pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays: &Overlays) {
+pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, readout: Readout) {
     let energy = scene.home.energy;
     let Some(floor) = floor(scene, camera).filter(|_| energy != EnergyReadings::default()) else { return };
-    let opacity: f32 = overlays.power.opacity();
+    let opacity: f32 = readout.opacity();
     if opacity < 1.0 && !floor.is_empty() {
         let usage = energy.today_kwh.map_or_else(|| "— kWh".into(), |v| format!("{v:.1} kWh"));
         let cost = energy.today_gbp.map_or_else(|| "£—".into(), |v| format!("£{v:.2}"));
@@ -83,12 +94,29 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
             draw_text(frame, line.centered(vec2(floor.center().x, y)), color.extend(1.0 - opacity));
         }
     }
-    let Some(Panel { panel, plot }) = graph(scene, camera, overlays.power) else { return };
+    let Some(Panel { panel, plot }) = graph(scene, camera, readout).filter(|_| opacity > 0.0) else { return };
     history::panel(frame, panel, opacity);
-    let power_samples: &[f32] = &scene.power.samples;
+    let probe = readout.probe.unwrap_or(-1.0);
+    draw_trace(frame, plot, &scene.power, opacity, probe);
+    let (reading, time) = readout.probe.filter(|_| scene.power.available()).map_or_else(
+        || (energy.watts, "Last 24 h".into()),
+        |probe| (scene.power.reading(probe), history::time_label(probe)),
+    );
+    history::heading(frame, panel, "Power", &watts(reading, "—"), opacity);
+    let caption = match (&scene.history.power, scene.power.available()) {
+        (_, true) => "5 min · smoothed",
+        (None, false) => "Loading history…",
+        (Some(_), false) => "No readings",
+    };
+    let ceiling = watts(scene.power.range.map(|range| range.y), "");
+    history::labels(frame, plot, plot.min.y - 10.0, &ceiling, "", opacity);
+    history::labels(frame, plot, plot.max.y + 14.0, caption, &time, opacity);
+}
+
+pub fn draw_trace(frame: &mut Frame<'_>, plot: Rect, trace: &Trace, opacity: f32, probe: f32) {
+    let power_samples: &[f32] = &trace.samples;
     let chart: Rect = plot;
-    let probe: f32 = overlays.power.probe.unwrap_or(-1.0);
-    if let Some(range) = scene.power.range {
+    if let Some(range) = trace.range {
         let vertical_range: Vec2 = range;
         frame
             .shader("power graph trace")
@@ -99,50 +127,18 @@ pub fn draw(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, overlays:
                 let size = chart.size();
                 let grid = ((uv.y * 3.0 + 0.5).fract_gl() - 0.5).abs() * size.y / 3.0;
                 let axis = history::cursor(uv.x, size.x, probe) * 0.70;
-                let grid = (coverage(grid - 0.42, 1.0) * 0.25).max(axis);
+                let grid = (coverage(grid - 0.42, 1.0) * 0.17).max(axis);
                 let (a, b, t) = segment(power_samples, uv.x);
                 if a <= MISSING || b <= MISSING {
                     return vec4(0.50, 0.65, 0.64, grid * opacity);
                 }
                 let span = vertical_range.y - vertical_range.x;
                 let y = 1.0 - (a.lerp(b, t) - vertical_range.x) / span;
-                let slope = (b - a) * size.y * (POWER_BUCKETS - 1) as f32 / (span * size.x);
+                let slope = (b - a) * size.y * (power_samples.len() - 1) as f32 / (span * size.x);
                 let reveal = ((opacity - uv.x) * size.x + 0.5).clamp(0.0, 1.0);
-                let trace = history::trace_ink(uv.y, size.y, y, slope, 1.2, 0.52) * reveal;
+                let trace = history::trace_ink(uv.y, size.y, y, slope, 0.85, 0.23) * reveal;
                 vec4(0.49, 0.91, 0.77, grid.max(trace) * opacity)
             });
-    }
-    let label = match (&scene.home.power_history, scene.power.range) {
-        (_, Some(_)) => "24-hour power",
-        (None, None) => "Loading power history…",
-        _ => "Power history unavailable",
-    };
-    let ceiling = watts(scene.power.range.map(|range| range.y), "");
-    let (current, clock, start) = match overlays.power.probe {
-        Some(probe) if scene.power.range.is_some() => {
-            let (a, b, t) = segment(power_samples, probe);
-            let reading = (a > MISSING && b > MISSING).then(|| a.lerp(b, t));
-            let minutes = ((1.0 - probe) * 24.0 * 60.0).round() as u32;
-            (watts(reading, "No reading"), format!("{} h {:02} m ago", minutes / 60, minutes % 60), "")
-        }
-        _ => (watts(energy.watts, ""), "Now".into(), "−24 h"),
-    };
-    let size = panel.size();
-    let title = (size.y * 0.089).clamp(9.0, 30.0);
-    let tick = (size.y * 0.066).clamp(8.0, 24.0);
-    for (label, y, font, weight, right) in [
-        (label, 0.115, title, 650.0, false),
-        (&current, 0.115, title, 700.0, true),
-        (&ceiling, 0.225, tick, 550.0, false),
-        (start, 0.927, tick, 550.0, false),
-        (&clock, 0.927, tick, 550.0, true),
-    ] {
-        let line = Line::new(label, font, weight);
-        if !label.is_empty() && line.text.width <= size.x * if font > tick { 0.60 } else { 0.85 } {
-            let at = panel.point(vec2(if right { 0.935 } else { 0.065 }, y));
-            let text = if right { line.right(at) } else { line.at(at) };
-            draw_text(frame, text, vec4(0.82, 0.91, 0.87, opacity));
-        }
     }
 }
 
@@ -152,7 +148,7 @@ fn watts(value: Option<f32>, missing: &str) -> String {
 
 /// Adjacent buckets and the fraction between them, shared by the plot and hover readout.
 fn segment(samples: &[f32], time: f32) -> (f32, f32, f32) {
-    let x = time * (POWER_BUCKETS - 1) as f32;
-    let index = (x as usize).min(POWER_BUCKETS - 2);
+    let x = time * (samples.len() - 1) as f32;
+    let index = (x as usize).min(samples.len() - 2);
     (samples[index], samples[index + 1], x - index as f32)
 }

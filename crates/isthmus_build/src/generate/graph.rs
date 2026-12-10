@@ -316,11 +316,14 @@ impl Graph {
             if let Item::Fn(function) = &mut item {
                 rewrite_slices(&mut function.sig, &mut function.block);
             }
-            if let Item::Struct(item) = &mut item {
-                for attribute in &mut item.attrs {
-                    if let Some(paths) = shader_derives(attribute) {
-                        *attribute = syn::parse_quote!(#[derive(#paths)]);
-                    }
+            let attributes = match &mut item {
+                Item::Struct(item) => Some(&mut item.attrs),
+                Item::Enum(item) => Some(&mut item.attrs),
+                _ => None,
+            };
+            for attribute in attributes.into_iter().flatten() {
+                if let Some(paths) = shader_derives(attribute) {
+                    *attribute = syn::parse_quote!(#[derive(#paths)]);
                 }
             }
             if let Item::Enum(item) = &mut item

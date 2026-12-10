@@ -2,7 +2,7 @@
 edition.workspace = true
 license.workspace = true
 name = "isthmus_2d"
-version = "0.1.0"
+version.workspace = true
 
 [dependencies]
 isthmus.workspace = true

@@ -95,7 +95,7 @@ pub struct TrackCache {
     visible_tracks: Vec<u64>,
     pub(crate) visibility_changed: bool,
     pub lyrics: HashMap<String, Fetch<PreparedLyrics>>,
-    lyrics_session: Arc<Mutex<lyrics::Session>>,
+    lyrics_session: Arc<Mutex<lyrics::musixmatch::Session>>,
 }
 
 impl TrackCache {
@@ -185,7 +185,7 @@ impl CantusApp {
                 track.uri.clone(),
                 async move {
                     lyrics::fetch(&track, &http, &session, &spotify, publish_lyrics).await.map(|source| {
-                        let contributed = lyrics::contributed_by_us(&track, &source);
+                        let contributed = lyrics::lrclib::contributed_by_us(&track, &source);
                         PreparedLyrics::new(source, contributed)
                     })
                 },

@@ -1,6 +1,6 @@
 //! Screen-resolution mineral detail and dielectric specular for polished worktops.
 use super::{Mark, coverage, fixtures, grain, hash};
-use crate::home::Kind;
+use crate::floor_plan::model::Kind;
 use core::f32::consts::PI;
 use isthmus::prelude::*;
 

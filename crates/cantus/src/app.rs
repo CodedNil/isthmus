@@ -76,7 +76,7 @@ fn start(path: Option<&Path>) -> io::Result<()> {
         .init();
 
     let config = path.map_or_else(|| Ok(config::load()), config::load_file)?;
-    platform::run_config(config);
+    platform::wayland::run_config(config);
     Ok(())
 }
 
@@ -115,10 +115,10 @@ impl CantusApp {
     pub(crate) fn new(updater: AppUpdater, config: Config) -> Self {
         let http = Client::builder().timeout(Duration::from_secs(15));
         let background = Background { updater, http: http.build().expect("failed to construct HTTP client") };
-        platform::start_launcher_listener(&background.updater);
+        platform::desktop::start_launcher_listener(&background.updater);
         let bar = Bar::new(&config, &background);
         let local_playback =
-            platform::monitor_audio(bar.status.as_ref().map(|status| Arc::clone(&status.audio_monitor)));
+            platform::system::monitor_audio(bar.status.as_ref().map(|status| Arc::clone(&status.audio_monitor)));
         Self {
             started: Instant::now(),
             launcher: LauncherState::new(&background, config.search_providers.iter().cloned()),

@@ -1,4 +1,4 @@
-use crate::platform::DesktopApp;
+use crate::platform::catalog::DesktopApp;
 use std::mem::replace;
 
 const MIN_CONFIDENCE: f32 = 0.6;

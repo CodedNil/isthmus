@@ -3,7 +3,10 @@ use crate::{
     catalog::AppCatalog,
     config::SearchProvider,
     interaction::key,
-    platform::{self, DesktopApp},
+    platform::{
+        catalog::{self, DesktopApp},
+        desktop,
+    },
     render::{
         GAP, PADDING, TEXT_COLOR, TEXT_HEADING, TEXT_SMALL, TEXT_TITLE, UNIT, UiContext,
         sdf::{deform, glass, presence},
@@ -233,7 +236,7 @@ impl LauncherState {
                 SearchEngine { config, label, icon: None, icon_requested_in: None, icon_loading: false }
             })
             .collect();
-        platform::start_app_catalog(&background.updater);
+        catalog::start_app_catalog(&background.updater);
         let mut launcher = Self { calc, providers, background: Some(background.clone()), ..Default::default() };
         for provider in 0..launcher.providers.len() {
             launcher.request_provider_icon(provider);
@@ -315,7 +318,7 @@ impl LauncherState {
         }
         let revision = self.icon_revision;
         background.spawn_update(async move {
-            let icons = platform::load_desktop_icons(sources).await;
+            let icons = catalog::load_desktop_icons(sources).await;
             Some(move |app: &mut CantusApp| {
                 if app.launcher.icon_revision == revision {
                     app.launcher.icons.extend(icons);
@@ -423,14 +426,14 @@ impl LauncherState {
         match self.entries.get(index) {
             Some(Entry::App(index)) => {
                 let app = &self.catalog.apps[*index];
-                platform::spawn(app.action.as_ref().filter(|_| alternate).map_or(&app.exec, |(_, exec)| exec));
+                desktop::spawn(app.action.as_ref().filter(|_| alternate).map_or(&app.exec, |(_, exec)| exec));
             }
             Some(Entry::Answer(answer)) => self.pending_copy = Some(answer.to_owned()),
             Some(Entry::Timer { request, .. }) => self.pending_timer = Some(*request),
             Some(Entry::Search { provider, query }) => {
                 let engine = &self.providers[*provider];
                 let encoded = form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
-                platform::open_url(&engine.config.url.replace("{searchTerms}", &encoded));
+                desktop::open_url(&engine.config.url.replace("{searchTerms}", &encoded));
             }
             None => return,
         }
@@ -668,7 +671,7 @@ static EXCHANGE_RATES: OnceLock<HashMap<String, f64>> = OnceLock::new();
 
 async fn load_provider_icon(http: &Client, url: &str) -> Option<Image> {
     let response = http.get(url).header(USER_AGENT, ICON_USER_AGENT).send().await.ok()?.error_for_status().ok()?;
-    platform::decode_icon(&response.bytes().await.ok()?)
+    catalog::decode_icon(&response.bytes().await.ok()?)
 }
 
 fn calculator(http: &Client) -> Context {
@@ -719,15 +722,15 @@ mod tests {
     fn provider_icons() {
         let svg =
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48"/></svg>"#;
-        let icon = platform::decode_icon(svg).unwrap();
+        let icon = catalog::decode_icon(svg).unwrap();
         assert_eq!(icon.size(), [64, 64]);
         assert_eq!(icon.pixels().unwrap()[3], 255);
         for format in [image::ImageFormat::Ico, image::ImageFormat::Png] {
             let mut bytes = Cursor::new(Vec::new());
             image::DynamicImage::new_rgba8(1, 1).write_to(&mut bytes, format).unwrap();
-            assert_eq!(platform::decode_icon(bytes.get_ref()).unwrap().size(), icon.size());
+            assert_eq!(catalog::decode_icon(bytes.get_ref()).unwrap().size(), icon.size());
         }
-        assert!(platform::decode_icon(b"invalid").is_none());
+        assert!(catalog::decode_icon(b"invalid").is_none());
     }
 
     #[test]

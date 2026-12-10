@@ -6,7 +6,7 @@ use self::{
     wood::{floorboards, furniture},
 };
 use crate::{
-    home::{Kind, Object},
+    floor_plan::model::{Kind, Object},
     render::{WALL_HEIGHT, WALL_THICKNESS},
 };
 use isthmus_2d::prelude::*;
@@ -87,7 +87,11 @@ impl Mark {
             Kind::PresenceSensor => (vec3(0.96, 0.96, 0.94), 0.025, true),
             Kind::Dresser | Kind::Nightstand => (vec3(0.22, 0.19, 0.17), edge, kind == Kind::Dresser),
             Kind::ShoeStorage => (vec3(0.27, 0.31, 0.35), edge, false),
-            Kind::DeskMonitor => (vec3(0.15, 0.20, 0.26), 0.006, true),
+            Kind::DeskMonitor | Kind::MonitorStand => (vec3(0.15, 0.20, 0.26), 0.006, true),
+            Kind::DesktopCase => (vec3(0.19, 0.22, 0.24), 0.017, true),
+            Kind::ServerCase => (vec3(0.24, 0.27, 0.30), 0.014, true),
+            Kind::Washer => (vec3(0.47, 0.52, 0.55), edge, true),
+            Kind::Dishwasher => (vec3(0.39, 0.43, 0.47), edge, true),
             Kind::DeskHeater => (vec3(0.055, 0.061, 0.069), round, true),
             Kind::DiningChair => (oak, 0.095, true),
             Kind::Workstation | Kind::Table => (oak, edge, true),
@@ -566,18 +570,21 @@ pub fn object_color(mark: Mark, point: Vec2, distance: f32, lean: Vec2, pixel: f
             let d = (p.abs() - q.size * 0.22).length();
             color += Vec3::splat(0.17) * band(d - 0.071, 0.007, pixel);
         }
+        Kind::DesktopCase | Kind::ServerCase | Kind::Washer | Kind::Dishwasher => {
+            let rim = band(distance + 0.007, 0.0025, pixel);
+            color *= 1.0 + 0.18 * rim;
+        }
         Kind::Workstation => {
             let mat = inset(q.size * vec2(0.0, 0.16), q.size * vec2(0.77, 0.51), 0.015);
-            let stand = inset(vec2(-0.10, -0.17), vec2(0.22, 0.11), 0.025);
             let keyboard = inset(vec2(-0.095, 0.045), vec2(0.40, 0.125), 0.014);
             let mouse = inset(vec2(0.32, 0.066), vec2(0.066, 0.105), 0.031);
             let keys = inset(vec2(-0.095, 0.045), vec2(0.36, 0.093), 0.006);
             let grid = ((p + vec2(0.095, -0.045)) / vec2(0.023, 0.019)).fract_gl() - 0.5;
             let key_gap = band((grid.abs() * vec2(0.023, 0.019)).min_element(), 0.0012, pixel);
             color = color.lerp(vec3(0.32, 0.14, 0.10), mat);
-            color = color.lerp(vec3(0.038, 0.046, 0.051), stand.max(keyboard).max(mouse));
+            color = color.lerp(vec3(0.038, 0.046, 0.051), keyboard.max(mouse));
             color = color.lerp(vec3(0.53, 0.49, 0.43), keys * (1.0 - key_gap));
-            if mat.max(stand) > 0.5 {
+            if mat > 0.5 {
                 finish = Vec4::ZERO;
             }
         }

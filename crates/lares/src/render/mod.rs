@@ -1,22 +1,14 @@
 //! The perspective floor plan and its world-space 2D light field.
-use camera::Perspective;
+use geometry::camera::Perspective;
 use isthmus::prelude::*;
 use light::sun::Sun;
 use weather::WeatherCondition;
 
-pub mod camera;
-pub mod layout;
+pub mod geometry;
 /// Direct shadows, diffuse probes and the photometry they share.
-pub mod light {
-    pub mod illumination;
-    pub mod photometry;
-    pub mod rays;
-    pub mod shadows;
-    pub mod sun;
-}
-pub mod motion;
+pub mod light;
 pub mod overlay;
-pub mod plan;
+pub mod pipeline;
 pub mod scene;
 pub mod surface;
 pub mod weather;

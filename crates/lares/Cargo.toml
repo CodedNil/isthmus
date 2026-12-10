@@ -2,11 +2,11 @@
 edition.workspace = true
 license.workspace = true
 name = "lares"
-version = "0.1.0"
+version.workspace = true
 
 [features]
 default = ["server", "client"]
-server = ["dep:jiff", "dep:subtle", "jiff/tzdb-zoneinfo"]
+server = ["dep:jiff", "dep:subtle", "dep:tempfile", "jiff/tzdb-zoneinfo"]
 client = [
     "dep:isthmus",
     "dep:isthmus_2d",
@@ -44,8 +44,10 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 
 serde.workspace = true
 serde_json.workspace = true
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+tempfile = { workspace = true, optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }
-jiff = { version = "1.1.0", default-features = false, features = [
+jiff = { version = "1.1.1", default-features = false, features = [
     "std",
 ], optional = true }
 

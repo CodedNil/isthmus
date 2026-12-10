@@ -1,8 +1,8 @@
 [package]
+name = "cantus"
 edition.workspace = true
 license.workspace = true
-name = "cantus"
-version = "0.10.0"
+version.workspace = true
 
 [features]
 rebuild-shaders = ["dep:isthmus_build", "dep:tempfile"]

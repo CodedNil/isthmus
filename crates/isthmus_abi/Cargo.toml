@@ -2,7 +2,7 @@
 edition.workspace = true
 license.workspace = true
 name = "isthmus_abi"
-version = "0.1.0"
+version.workspace = true
 
 [lints]
 workspace = true
