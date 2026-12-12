@@ -163,6 +163,10 @@ impl Gpu {
         self.sampled.clear();
     }
 
+    pub fn pipelines_ready(&mut self) -> Result<bool, RenderError> {
+        self.pipelines.ready()
+    }
+
     pub(crate) fn fail(&mut self, error: RenderError) {
         self.record_error.get_or_insert(error);
     }
@@ -223,6 +227,12 @@ impl Gpu {
             .inspect_err(|error| self.device.report_fault(error))
     }
 
+    pub fn frame_pending(&self) -> bool {
+        let latest = (self.cursor + FRAMES - 1) % FRAMES;
+        // SAFETY: the fence belongs to a live submission. Errors go through normal frame recovery.
+        unsafe { self.device.raw.get_fence_status(self.frames[latest].fence) }.is_ok_and(|signalled| !signalled)
+    }
+
     pub fn submit<P: Program>(
         &mut self,
         surfaces: &mut SlotMap<SurfaceHandle, SurfaceTarget>,
@@ -230,6 +240,11 @@ impl Gpu {
     ) -> Result<(), RenderError> {
         if let Some(error) = self.record_error.take() {
             return Err(error);
+        }
+        if order.iter().any(|handle| {
+            surfaces[*handle].paints.iter().any(|paint| self.pipelines.shaders[paint.shader] == vk::Pipeline::null())
+        }) {
+            self.pipelines.finish()?;
         }
         let mut targets = SmallVec::<[Option<Rc<Texture>>; 4]>::new();
         for &handle in order {

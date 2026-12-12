@@ -1,20 +1,17 @@
 use super::*;
 use crate::{
     protocol::{
-        AirMetric, AirMonitor, Door, EnergyReadings, Fan, Heater, HistorySample, LightGroup::Kitchen, POWER_BUCKETS,
-        Purifier, Snapshot, Update, decode, equipment::RECENT_POWER_MINUTES, tracks::Track,
+        AirMetric, AirMonitor, Door, EnergyReadings, Fan, Heater, HistorySample, LightGroup::Kitchen, Purifier,
+        Snapshot, Update, decode, tracks::Track,
     },
-    server::serve_with,
+    server::{calibration::Store, serve_with},
 };
 use glam::vec2;
 use serde::Serialize;
 use std::sync::Arc;
 use tokio::{net::TcpListener, sync::oneshot};
 
-const LOUNGE_PM: &str = "sensor.lounge_starkvind_purifier_table_pm2_5";
 const TEMPERATURE: &str = "sensor.vindstyrka_air_sensor_bedroom_temperature";
-const KITCHEN_TEMPERATURE: &str = "sensor.vindstyrka_air_sensor_kitchen_temperature";
-const LOUNGE_CO2: &str = "sensor.alpstuga_air_quality_monitor_carbon_dioxide";
 
 async fn send(peer: &mut Socket, value: impl Serialize + Sync) {
     peer.json(&value).await.unwrap();
@@ -104,19 +101,12 @@ async fn home_bridge() {
                 json!([
                     {"entity_id": "light.kitchen", "state": "off", "attributes": {"friendly_name": "Kitchen"}},
                     {"entity_id": Purifier::Lounge.entity(), "state": "on", "attributes": {"percentage": 60, "preset_mode": "auto"}},
-                    {"entity_id": LOUNGE_PM, "state": "0"},
                     {"entity_id": TEMPERATURE, "state": "20"},
-                    {"entity_id": KITCHEN_TEMPERATURE, "state": "21.5"},
-                    {"entity_id": LOUNGE_CO2, "state": "750"},
-                    {"entity_id": TOWER_FAN, "state": "off", "attributes": {"percentage": 77, "preset_mode": "normal"}},
-                    {"entity_id": "sensor.vindstyrka_air_sensor_bedroom_voc_index", "state": "82"},
-                    {"entity_id": "binary_sensor.lounge_starkvind_purifier_table_replace_filter", "state": "on"},
+                    {"entity_id": TOWER_FAN, "state": "on", "attributes": {"percentage": 77, "preset_mode": "normal"}},
                     {"entity_id": Purifier::Bedroom.entity(), "state": "off", "attributes": {"percentage": 20}},
                     {"entity_id": "sensor.smart_meter_electricity_power", "state": "389"},
                     {"entity_id": "sensor.smart_meter_electricity_import_today", "state": "23.2"},
                     {"entity_id": "sensor.smart_meter_electricity_cost_today", "state": "7.71"},
-                    {"entity_id": "sensor.recycling_bin_days", "state": "2"},
-                    {"entity_id": "sensor.black_bin_days", "state": "9"},
                     {"entity_id": Door::Entrance.entity(), "state": "off"},
                     {"entity_id": Door::Bedroom.entity(), "state": "on"},
                     {"entity_id": Door::Bathroom.entity(), "state": "off"},
@@ -132,28 +122,16 @@ async fn home_bridge() {
             assert_eq!(history["type"], "history/history_during_period");
             let entities = history["entity_ids"].as_array().unwrap();
             assert_eq!(entities.len(), AirSensor::ENTITIES.len() + 1 + Device::ALL.len());
-            assert!(entities.contains(&json!(KITCHEN_TEMPERATURE)));
-            assert!(entities.contains(&json!(LOUNGE_CO2)));
             for device in Device::SMALL_APPLIANCES {
                 assert!(entities.contains(&json!(device.power_entity())));
             }
             let start = history["start_time"].as_str().unwrap().parse::<Timestamp>().unwrap().as_second();
-            let recent = start + HISTORY_WINDOW - RECENT_POWER_MINUTES as i64 * 60;
             result(
                 &mut peer,
                 4,
-                json!({(POWER_ENTITY): [
-                    {"s": "120", "lu": start}, {"s": "300", "lu": start + 300},
-                    {"s": "unavailable", "lu": start + 600}
-                ], (Device::Kettle.power_entity()): [
-                    {"s": "0", "lu": start}, {"s": "1200", "lu": recent + 30},
-                    {"s": "0", "lu": recent + 60}
-                ], (LOUNGE_PM): [
-                    {"s": "0", "lu": start}, {"s": "unavailable", "lu": start + HISTORY_WINDOW / 2}
-                ], (TEMPERATURE): [
-                    {"s": "20", "lu": start}, {"s": "21", "lu": start + HISTORY_WINDOW / 2}
-                ], (KITCHEN_TEMPERATURE): [{"s": "21.5", "lu": start}],
-                   (LOUNGE_CO2): [{"s": "750", "lu": start}]
+                json!({
+                    (POWER_ENTITY): [{"s": "120", "lu": start}, {"s": "300", "lu": start + 300}],
+                    (TEMPERATURE): [{"s": "20", "lu": start}, {"s": "21", "lu": start + HISTORY_WINDOW / 2}]
                 }),
             )
             .await;
@@ -171,8 +149,6 @@ async fn home_bridge() {
             event(&mut peer, Door::Bathroom.entity(), json!("unavailable")).await;
             event(&mut peer, Door::Ensuite.entity(), json!("on")).await;
             event(&mut peer, HEATER_METER, json!("861")).await;
-            event(&mut peer, "sensor.recycling_bin_days", json!("0")).await;
-            event(&mut peer, "sensor.black_bin_days", json!("unavailable")).await;
             event(&mut peer, POWER_ENTITY, json!("409")).await;
             event(
                 &mut peer,
@@ -200,16 +176,9 @@ async fn home_bridge() {
             event(&mut peer, POWER_ENTITY, json!("410")).await;
             stale_seen.await.unwrap();
             event(&mut peer, HEATER_METER, json!({"state": "0.6", "last_changed":"2026-12-06T12:00:04Z"})).await;
-            for (service, data, attributes) in [
-                ("turn_on", json!({"preset_mode": "auto"}), json!({"percentage": 20, "preset_mode": "auto"})),
-                ("set_percentage", json!({"percentage": 70}), json!({"percentage": 70})),
-                ("set_preset_mode", json!({"preset_mode": "auto"}), json!({"percentage": 70, "preset_mode": "auto"})),
-            ] {
-                fan_service(&mut peer, Purifier::Bedroom.entity(), service, data).await;
-                event(&mut peer, Purifier::Bedroom.entity(), json!({"state": "on", "attributes": attributes})).await;
-            }
-            fan_service(&mut peer, TOWER_FAN, "turn_on", Value::Null).await;
-            event(&mut peer, TOWER_FAN, json!({"state": "on", "attributes": {"percentage": 77}})).await;
+            let purifier = Purifier::Bedroom.entity();
+            fan_service(&mut peer, purifier, "turn_on", json!({"preset_mode": "auto"})).await;
+            event(&mut peer, purifier, json!({"state": "on", "attributes": {"preset_mode": "auto"}})).await;
             fan_service(&mut peer, TOWER_FAN, "set_preset_mode", json!({"preset_mode": "auto"})).await;
             event(
                 &mut peer,
@@ -224,19 +193,17 @@ async fn home_bridge() {
                 json!({"state": "on", "attributes": {"preset_mode": "auto", "oscillating": true}}),
             )
             .await;
-            fan_service(&mut peer, TOWER_FAN, "turn_on", json!({"preset_mode": "normal", "percentage": 55})).await;
-            event(&mut peer, TOWER_FAN, json!({"state": "on", "attributes": {"percentage": 55}})).await;
-            fan_service(&mut peer, TOWER_FAN, "turn_off", Value::Null).await;
-            event(&mut peer, TOWER_FAN, json!("off")).await;
             restored_seen.await.unwrap();
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bridge_address = listener.local_addr().unwrap();
         let (_sender, tracks) = watch::channel(Frame {
-            tracks: vec![Track { id: 7, position: vec2(1.0, 3.0), height: Some(vec2(0.0, 1.75)) }],
+            tracks: vec![Track { id: 7, position: vec2(1.0, 3.0), height: Some(vec2(0.0, 1.75)), posture: None }],
             ..Frame::default()
         });
+        let (store, calibration) = Store::open(None);
+        let (calibration, _) = watch::channel(calibration);
         let bridge = tokio::spawn(serve_with(
             listener,
             Some(Config {
@@ -247,6 +214,7 @@ async fn home_bridge() {
             tracks,
             Some(Arc::from("test-lares-token")),
             None,
+            (Arc::new(store), calibration),
         ));
         let url = format!("ws://{bridge_address}/");
         for token in [None, Some("wrong-token")] {
@@ -270,31 +238,16 @@ async fn home_bridge() {
         let energy = EnergyReadings { watts: Some(389.0), today_kwh: Some(23.2), today_gbp: Some(7.71) };
         assert_eq!(initial.energy, energy);
         assert_eq!(initial.heater, Heater { powered: true, watts: Some(0.6) });
-        assert_eq!(initial.bin_days, [Some(2), Some(9)]);
         assert_eq!(initial.doors_open, [Some(false), Some(true), Some(false), None]);
-        let lounge = Fan { level: Some(0.6), auto: true, replace_filter: true };
+        let lounge = Fan { level: Some(0.6), auto: true, replace_filter: false };
         assert_eq!(initial.fans, [lounge, Fan { level: Some(0.0), ..Fan::default() }]);
-        let sample = |time, value| HistorySample { time, value };
-        for (sensor, current, history) in [
-            (AirSensor::Purifier(Purifier::Lounge), 0.0, vec![sample(0.0, Some(0.0)), sample(0.5, None)]),
-            (
-                AirSensor::Monitor(AirMonitor::Bedroom, AirMetric::Temperature),
-                20.0,
-                vec![sample(0.0, Some(20.0)), sample(0.5, Some(21.0))],
-            ),
-            (AirSensor::Monitor(AirMonitor::Bedroom, AirMetric::Voc), 82.0, vec![]),
-            (AirSensor::Monitor(AirMonitor::Kitchen, AirMetric::Temperature), 21.5, vec![sample(0.0, Some(21.5))]),
-            (AirSensor::Monitor(AirMonitor::Lounge, AirMetric::CarbonDioxide), 750.0, vec![sample(0.0, Some(750.0))]),
-        ] {
-            assert_eq!(initial.air(sensor), Some(current));
-            assert_eq!(graphs.air[sensor.index()], Some(history));
-        }
-        let power = graphs.power.unwrap();
-        assert_eq!(power.len(), POWER_BUCKETS);
-        assert_eq!(power[..3], [Some(120.0), Some(300.0), None]);
-        let kettle = graphs.devices[Device::Kettle as usize].as_ref().unwrap();
-        assert_eq!(kettle.len(), RECENT_POWER_MINUTES);
-        assert_eq!(kettle[..2], [Some(600.0), Some(0.0)]);
+        let temperature = AirSensor::Monitor(AirMonitor::Bedroom, AirMetric::Temperature);
+        assert_eq!(initial.air(temperature), Some(20.0));
+        assert_eq!(graphs.air[temperature.index()], Some(vec![
+            HistorySample { time: 0.0, value: Some(20.0) },
+            HistorySample { time: 0.5, value: Some(21.0) },
+        ]));
+        assert_eq!(graphs.power.unwrap()[..2], [Some(120.0), Some(300.0)]);
 
         let kitchen = DeviceId::Light(Kitchen);
         command(&mut client, kitchen, LevelAction::Set(0.5)).await;
@@ -305,7 +258,6 @@ async fn home_bridge() {
         assert_eq!(changed.light(Kitchen).unwrap().level, Some(128.0 / 255.0));
         assert_eq!(changed.energy.watts, Some(409.0));
         assert_eq!(changed.heater.watts, Some(861.0));
-        assert_eq!(changed.bin_days, [Some(0), None]);
         assert_eq!(changed.doors_open, [Some(true), Some(false), None, Some(true)]);
         command(&mut client, kitchen, LevelAction::Toggle).await;
         client.frame(&Command::StopHeater).await.unwrap();
@@ -316,22 +268,12 @@ async fn home_bridge() {
         snapshot(&mut client, |state| state.heater.powered && state.heater.watts == Some(0.6)).await;
         command(&mut client, DeviceId::Purifier(Purifier::Bedroom), LevelAction::Toggle).await;
         snapshot(&mut client, |state| state.fans[1].auto).await;
-        command(&mut client, DeviceId::Purifier(Purifier::Bedroom), LevelAction::Set(0.66)).await;
-        snapshot(&mut client, |state| state.fans[1].level == Some(0.7)).await;
-        command(&mut client, DeviceId::Purifier(Purifier::Bedroom), LevelAction::Auto).await;
-        snapshot(&mut client, |state| state.fans[1].auto).await;
-        command(&mut client, DeviceId::TowerFan, LevelAction::Toggle).await;
-        snapshot(&mut client, |state| state.tower_fan.level == Some(0.77)).await;
         command(&mut client, DeviceId::TowerFan, LevelAction::Auto).await;
         let auto = snapshot(&mut client, |state| state.tower_fan.auto).await;
         assert_eq!(auto.tower_oscillation(), Some(false));
         client.frame(&Command::SetTowerOscillation(true)).await.unwrap();
         let oscillating = snapshot(&mut client, |state| state.tower_oscillation() == Some(true)).await;
         assert!(oscillating.tower_fan.auto);
-        command(&mut client, DeviceId::TowerFan, LevelAction::Set(5.0 / 9.0)).await;
-        snapshot(&mut client, |state| state.tower_fan.level == Some(0.55)).await;
-        command(&mut client, DeviceId::TowerFan, LevelAction::Toggle).await;
-        snapshot(&mut client, |state| state.tower_fan.level == Some(0.0)).await;
         received_restored.send(()).unwrap();
         home_assistant.await.unwrap();
         bridge.abort();

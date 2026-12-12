@@ -98,11 +98,8 @@ in
     (lib.mkIf server.enable {
       assertions = [
         {
-          assertion =
-            lib.hasPrefix "127." server.listenAddress
-            || lib.hasPrefix "[::1]:" server.listenAddress
-            || server.accessTokenFile != null;
-          message = "services.lares.accessTokenFile is required for a non-loopback listenAddress.";
+          assertion = server.accessTokenFile != null;
+          message = "services.lares.accessTokenFile is required when services.lares.enable is set.";
         }
       ];
       systemd.services.lares = {

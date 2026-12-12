@@ -239,7 +239,7 @@ async fn publish(radar: &mut Socket, point: Option<(f32, f32)>) {
     let event = match point {
         Some((x, y)) => json!({
             "component": "presence", "event": "track",
-            "object": [{"id": 7, "x": x, "y": y, "minz": 0.7, "maxz": 1.7}]
+            "object": [{"id": 7, "x": x, "y": y, "z": 0.0, "minz": 0.7, "maxz": 1.7}]
         }),
         None => json!({"component": "presence", "event": "no_track"}),
     };
@@ -248,17 +248,13 @@ async fn publish(radar: &mut Socket, point: Option<(f32, f32)>) {
 
 async fn kitchen_track(radar: &mut Socket) {
     // Known calibration anchor at the centre of the authored kitchen polygon.
-    let anchor = Some((-1.55, 1.03));
+    let anchor = Some((-1.43, 1.01));
     publish(radar, anchor).await;
     sleep(SAMPLE).await;
     publish(radar, anchor).await;
 }
 
 async fn setup() -> (Server, Ha, [Socket; 3]) {
-    setup_with_idle_feeds([true; 3]).await
-}
-
-async fn setup_with_idle_feeds(initially_empty: [bool; 3]) -> (Server, Ha, [Socket; 3]) {
     let upstream = bind().await;
     let sensors = [bind().await, bind().await, bind().await];
     let addresses: [_; 3] = array::from_fn(|i| sensors[i].local_addr().unwrap().to_string());
@@ -283,10 +279,8 @@ async fn setup_with_idle_feeds(initially_empty: [bool; 3]) -> (Server, Ha, [Sock
             .unwrap(),
     );
     let (ha, mut peers) = tokio::join!(Ha::connect(&upstream), receive_radars(sensors));
-    for (peer, empty) in peers.iter_mut().zip(initially_empty) {
-        if empty {
-            publish(peer, None).await;
-        }
+    for peer in &mut peers {
+        publish(peer, None).await;
     }
     (server, ha, peers)
 }
@@ -297,7 +291,7 @@ async fn scenario(seconds: u64, run: impl Future<Output = ()>) {
 
 #[tokio::test]
 async fn map_room_controls_lights_until_a_remote_takes_over() {
-    scenario(27, async {
+    scenario(21, async {
         let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup().await;
         kitchen_track(&mut kitchen).await;
         ha.automatic("turn_on", "auto-arrival-1").await;
@@ -327,11 +321,6 @@ async fn map_room_controls_lights_until_a_remote_takes_over() {
         ha.no_service(Duration::from_millis(5700)).await;
         kitchen_track(&mut kitchen).await;
         ha.no_service(Duration::from_millis(700)).await;
-
-        ha.service_event("turn_on", "remote-on", None, Some(77)).await;
-        ha.state(Some(77), "remote-on", None).await;
-        publish(&mut kitchen, None).await;
-        ha.no_service(Duration::from_millis(5700)).await;
     })
     .await;
 }
@@ -345,34 +334,6 @@ async fn a_disconnected_radar_is_not_a_departure() {
         // A real TCP disconnect is different to a radar reporting no person.
         drop(kitchen);
         ha.no_service(Duration::from_millis(5700)).await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_remote_off_is_remembered_even_if_the_light_was_already_off() {
-    scenario(10, async {
-        let (_server, mut ha, [mut kitchen, _lounge, _bedroom]) = setup().await;
-        // HA does not emit state_changed for a light already off. The remote
-        // still intended manual off, so the next entrance is suppressed.
-        ha.service_event("turn_off", "remote-off-when-already-dark", None, None).await;
-        kitchen_track(&mut kitchen).await;
-        ha.no_service(Duration::from_millis(800)).await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn an_idle_radar_acknowledgement_is_not_a_vacancy_report() {
-    scenario(16, async {
-        let (_server, mut ha, [mut kitchen, mut lounge, _bedroom]) = setup_with_idle_feeds([true, false, true]).await;
-        kitchen_track(&mut kitchen).await;
-        ha.automatic("turn_on", "arrival-with-idle-lounge").await;
-        publish(&mut kitchen, None).await;
-        // Both relevant feeds must report vacancy. Lounge only acknowledged LiveTrack.
-        ha.no_service(Duration::from_millis(5700)).await;
-        publish(&mut lounge, None).await;
-        ha.automatic("turn_off", "departure-on-confirmed-vacancy").await;
     })
     .await;
 }

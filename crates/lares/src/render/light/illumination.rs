@@ -331,58 +331,33 @@ pub fn transport(lights: Lights<'_>, floors: Grid<'_, Floor>, heights: &Image, h
     (irradiance * (1.65 / PATHS as f32)).extend(1.0 - occlusion / PATHS as f32)
 }
 
-/// Gather neighboring probes through the same occlusion check. The world-space cache uses a
-/// height-aware radial filter, while a surface near an obstruction reconstructs from a 3×3 grid.
-fn gather<const FILTER: bool>(
-    map: Map,
-    grid: Grid<'_, Blocker>,
-    heights: &Image,
-    cache: &Image,
-    point: Vec3,
-    level: f32,
-    center: Vec4,
-) -> Vec4 {
-    let radius = if FILTER { 4i32 } else { 1 };
+/// Reconstruct lighting near an obstruction from the probes the surface can see.
+fn gather(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
     let site = (point.truncate() - map.origin) / TEXEL - 0.5;
     let cell = site.round();
     let fraction = site - cell;
-    let mut value = center;
-    let mut weight = if FILTER { 1.0 } else { 0.0 };
-    for y in -radius..=radius {
-        for x in -radius..=radius {
-            let r2 = x * x + y * y;
-            if FILTER && (r2 == 0 || r2 > 18) {
-                continue;
-            }
+    let mut value = Vec4::ZERO;
+    let mut weight = 0.0;
+    for y in -1..=1 {
+        for x in -1..=1 {
             let corner = vec2(x as f32, y as f32);
-            let (target, delta) = if FILTER {
-                let delta = corner * TEXEL;
-                (point.truncate() + delta, delta)
-            } else {
-                let target = map.origin + (cell + corner + 0.5) * TEXEL;
-                (target, target - point.truncate())
-            };
+            let target = map.origin + (cell + corner + 0.5) * TEXEL;
             let sample = cache.sample_raw(map.uv(target));
             if sample.w <= 0.0 {
                 continue;
             }
-            let height = map.probe_height(heights, target);
-            let dz = if FILTER { height - level } else { height + RAY_BIAS - point.z };
-            if (FILTER && dz.abs() > 0.09) || trace::<true>(map, grid, point, delta.extend(dz), 1.0).0 < 1.0 {
+            let dz = map.probe_height(heights, target) + RAY_BIAS - point.z;
+            if trace::<true>(map, grid, point, (target - point.truncate()).extend(dz), 1.0).0 < 1.0 {
                 continue;
             }
-            let blend = if FILTER {
-                (1.0 - r2 as f32 / 19.0).powi(2)
-            } else {
-                let distance = (fraction - corner).abs();
-                let shoulder = (Vec2::splat(1.5) - distance).max(Vec2::ZERO);
-                let axis = Vec2::select(
-                    distance.cmplt(Vec2::splat(0.5)),
-                    Vec2::splat(0.75) - distance * distance,
-                    shoulder * shoulder * 0.5,
-                );
-                axis.x * axis.y
-            };
+            let distance = (fraction - corner).abs();
+            let shoulder = (Vec2::splat(1.5) - distance).max(Vec2::ZERO);
+            let axis = Vec2::select(
+                distance.cmplt(Vec2::splat(0.5)),
+                Vec2::splat(0.75) - distance * distance,
+                shoulder * shoulder * 0.5,
+            );
+            let blend = axis.x * axis.y;
             value += sample * blend;
             weight += blend;
         }
@@ -390,13 +365,72 @@ fn gather<const FILTER: bool>(
     if weight > 0.0 { value / weight } else { Vec4::W }
 }
 
-pub fn filter(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec2) -> Vec4 {
+// Sixty neighbors fit in four 15-bit masks, stored exactly in the float attachment.
+fn filter_bit(index: u32) -> UVec4 {
+    let lane = UVec4::splat(index / 15).cmpeq(uvec4(0, 1, 2, 3));
+    UVec4::select(lane, UVec4::splat(1 << (index % 15)), UVec4::ZERO)
+}
+
+pub fn filter_visibility(
+    map: Map,
+    grid: Grid<'_, Blocker>,
+    floors: Grid<'_, Floor>,
+    heights: &Image,
+    point: Vec2,
+) -> Vec4 {
+    let height = map.probe_height(heights, point);
+    if height >= WALL_HEIGHT - RAY_BIAS || floor_albedo(map, floors, point) == Vec3::ZERO {
+        return Vec4::ZERO;
+    }
+    let origin = point.extend(height + RAY_BIAS);
+    let mut mask = UVec4::ZERO;
+    let mut index = 0;
+    for y in -4..=4 {
+        for x in -4..=4 {
+            let r2 = x * x + y * y;
+            if r2 == 0 || r2 > 18 {
+                continue;
+            }
+            let delta = vec2(x as f32, y as f32) * TEXEL;
+            let dz = map.probe_height(heights, point + delta) - height;
+            if dz.abs() <= 0.09 && trace::<true>(map, grid, origin, delta.extend(dz), 1.0).0 >= 1.0 {
+                mask |= filter_bit(index);
+            }
+            index += 1;
+        }
+    }
+    mask.as_vec4()
+}
+
+pub fn filter(map: Map, visibility: &Image, cache: &Image, point: Vec2, cell: IVec2) -> Vec4 {
     let center = cache.sample_raw(map.uv(point));
     if center.w == 0.0 {
         return center;
     }
-    let height = map.probe_height(heights, point);
-    gather::<true>(map, grid, heights, cache, point.extend(height + RAY_BIAS), height, center)
+    let mask = visibility.texel(cell).as_uvec4();
+    let mut value = center;
+    let mut weight = 1.0;
+    let mut index = 0;
+    for y in -4..=4 {
+        for x in -4..=4 {
+            let r2 = x * x + y * y;
+            if r2 == 0 || r2 > 18 {
+                continue;
+            }
+            let visible = (mask & filter_bit(index)).max_element() != 0;
+            index += 1;
+            if !visible {
+                continue;
+            }
+            let sample = cache.sample_raw(map.uv(point + vec2(x as f32, y as f32) * TEXEL));
+            if sample.w > 0.0 {
+                let blend = (1.0 - r2 as f32 / 19.0).powi(2);
+                value += sample * blend;
+                weight += blend;
+            }
+        }
+    }
+    value / weight
 }
 
 pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
@@ -413,7 +447,7 @@ pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image,
     if edge >= 1.42 * TEXEL {
         return smooth;
     }
-    let visible = gather::<false>(map, grid, heights, cache, point, 0.0, Vec4::ZERO);
+    let visible = gather(map, grid, heights, cache, point);
     visible.lerp(smooth, (edge / TEXEL - 0.7).clamp(0.0, 0.72) / 0.72)
 }
 

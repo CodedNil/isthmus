@@ -1,5 +1,8 @@
 //! Radar sensors, and their tracks mapped onto the centred plan.
-use glam::{Mat2, Vec2, vec2};
+use super::calibration::Posture;
+use glam::Vec2;
+#[cfg(feature = "server")]
+use glam::vec2;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -8,6 +11,7 @@ pub struct Track {
     pub position: Vec2,
     /// The sensor's reported height range in metres.
     pub height: Option<Vec2>,
+    pub posture: Option<Posture>,
 }
 
 #[cfg(feature = "server")]
@@ -16,7 +20,6 @@ pub struct RadarTrack {
     pub id: u32,
     pub x: f32,
     pub y: f32,
-    #[serde(default)]
     pub z: f32,
     pub minz: Option<f32>,
     pub maxz: Option<f32>,
@@ -30,24 +33,9 @@ impl RadarTrack {
 
     pub(crate) fn height_bounds(&self) -> Option<Vec2> {
         let max = self.maxz.filter(|max| (0.01..=3.0).contains(max))?;
-        let min = self.minz.unwrap_or(0.0);
+        let min = self.minz?;
         (-0.25..=max).contains(&min).then(|| vec2(min.max(0.0), max))
     }
-}
-
-/// Carries a point across by the positions of three calibration samples.
-fn remap(point: Vec2, from: [Vec2; 3], to: [Vec2; 3]) -> Vec2 {
-    let basis = |[a, b, c]: [Vec2; 3]| Mat2::from_cols(b - a, c - a);
-    to[0] + basis(to) * (basis(from).inverse() * (point - from[0]))
-}
-
-/// Map kitchen radar coordinates to the centred plan in metres.
-pub fn room_position(point: Vec2) -> Vec2 {
-    remap(point, [vec2(1.49, 5.19), vec2(-1.55, 1.03), vec2(-1.49, 4.85)], [
-        vec2(-0.52, 1.98),
-        vec2(-4.2, -1.35),
-        vec2(-0.35, -0.35),
-    ])
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -64,27 +52,16 @@ pub enum Sensor {
     Bedroom,
 }
 
+#[cfg(feature = "server")]
 impl Sensor {
-    pub fn to_plan(self, point: Vec2) -> Vec2 {
-        match self {
-            Self::Kitchen => room_position(point),
-            Self::Lounge => room_position(remap(point, [vec2(0.09, 1.16), vec2(-0.10, 5.97), vec2(2.47, 2.72)], [
-                vec2(1.54, 5.11),
-                vec2(-1.62, 1.07),
-                vec2(-1.38, 4.87),
-            ])),
-            Self::Bedroom => {
-                // Initial alignment from the mount by the headboard and the aim toward the hall.
-                let mount = vec2(5.67, 0.51);
-                let forward = (vec2(3.60, -0.25) - mount).normalize();
-                mount + forward * point.y - forward.perp() * point.x
-            }
-        }
-    }
+    pub const ALL: [Self; 3] = [Self::Kitchen, Self::Lounge, Self::Bedroom];
 }
 
 #[cfg(feature = "server")]
-pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, (T, Detection))> {
+pub fn fuse<T: Copy + Ord>(
+    frames: [(&[RadarTrack], T); 3],
+    project: impl Fn(Sensor, &RadarTrack) -> (Vec2, Option<Posture>),
+) -> Vec<(Track, (T, Detection))> {
     let mut tracks: Vec<(Track, (T, Detection))> = Vec::new();
     let sensors = [(Sensor::Kitchen, 0), (Sensor::Lounge, 1 << 31), (Sensor::Bedroom, 1 << 30)];
     for ((sensor, ids), (source, seen)) in sensors.into_iter().zip(frames) {
@@ -92,8 +69,8 @@ pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, (T, D
             .iter()
             .filter(|track| track.in_range())
             .map(|track| {
-                let position = sensor.to_plan(vec2(track.x, track.y));
-                Some(Track { position, id: (track.id & 0x3fff_ffff) | ids, height: track.height_bounds() })
+                let (position, posture) = project(sensor, track);
+                Some(Track { position, id: (track.id & 0x3fff_ffff) | ids, height: track.height_bounds(), posture })
             })
             .collect();
         // People seen by two sensors are within 75 cm. Pair the closest first.
@@ -120,6 +97,10 @@ pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, (T, D
                     *detection = Detection { sensor, position: other.position };
                 }
                 track.position = track.position.midpoint(other.position);
+                track.posture = match (track.posture, other.posture) {
+                    (Some(a), Some(b)) if a != b => None,
+                    (a, b) => a.or(b),
+                };
                 track.height = match (track.height, other.height) {
                     (Some(a), Some(b)) => Some(vec2(a.x.min(b.x), a.y.max(b.y))),
                     (a, b) => a.or(b),
@@ -139,36 +120,19 @@ pub fn fuse<T: Copy + Ord>(frames: [(&[RadarTrack], T); 3]) -> Vec<(Track, (T, D
 mod tests {
     use super::*;
 
-    fn merged(frames: [&[RadarTrack]; 3]) -> Vec<Track> {
-        fuse(frames.map(|tracks| (tracks, ()))).into_iter().map(|(track, _)| track).collect()
-    }
-
     #[test]
-    fn radar_fusion() {
-        let first =
-            [RadarTrack { id: 1, x: -1.62, y: 1.07, minz: Some(0.7), maxz: Some(1.5), ..RadarTrack::default() }];
-        let lounge =
-            [RadarTrack { id: 1, x: -0.10, y: 5.97, minz: Some(0.8), maxz: Some(1.7), ..RadarTrack::default() }];
-        let both = merged([&first, &lounge, &[]]);
-        assert_eq!((both.len(), both[0].id), (1, 1));
-        assert!(both[0].position.abs_diff_eq(room_position(vec2(-1.62, 1.07)), 0.001));
-        assert!(both[0].height.unwrap().abs_diff_eq(vec2(0.7, 1.7), 0.001));
-        let fused = fuse([(&first, 1), (&lounge, 2), (&[], 0)]);
-        let (_, (seen, detection)) = &fused[0];
-        assert_eq!(*seen, 2);
-        assert_eq!(detection.sensor, Sensor::Lounge);
-        assert!(detection.position.abs_diff_eq(Sensor::Lounge.to_plan(vec2(lounge[0].x, lounge[0].y)), 0.001));
-        assert_eq!(merged([&first, &[], &[]]).len(), 1);
-        assert_eq!(merged([&[], &lounge, &[]]).len(), 1);
-    }
-
-    #[test]
-    fn bedroom_tracks() {
-        let track = [RadarTrack { id: 1, y: 1.0, ..RadarTrack::default() }];
-        let both = merged([&track, &[], &track]);
-        assert_eq!(both.len(), 2);
-        assert_ne!(both[0].id, both[1].id);
-        let Vec2 { x, y } = both[1].position;
-        assert!((4.6..4.8).contains(&x) && (0.1..0.2).contains(&y));
+    fn radar_fusion_preserves_distinct_ids_and_reconciles_posture() {
+        let sample = [RadarTrack { id: 1, y: 1.0, minz: Some(0.7), maxz: Some(1.5), ..RadarTrack::default() }];
+        let source = [(&sample[..], 1), (&sample[..], 2), (&sample[..], 0)];
+        let tracks = fuse(source, |sensor, _| match sensor {
+            Sensor::Kitchen => (Vec2::ZERO, Some(Posture::Standing)),
+            Sensor::Lounge => (Vec2::X * 0.2, Some(Posture::Sitting)),
+            Sensor::Bedroom => (Vec2::X * 3.0, Some(Posture::Lying)),
+        });
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks[0].0.position.abs_diff_eq(Vec2::X * 0.1, 0.001));
+        assert_eq!((tracks[0].1.0, tracks[0].1.1.sensor, tracks[0].0.posture), (2, Sensor::Lounge, None));
+        assert_eq!(tracks[1].0.posture, Some(Posture::Lying));
+        assert_ne!(tracks[0].0.id, tracks[1].0.id);
     }
 }

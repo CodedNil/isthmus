@@ -6,6 +6,7 @@ version.workspace = true
 
 [features]
 default = ["server", "client"]
+android = ["client"]
 server = ["dep:jiff", "dep:subtle", "dep:tempfile", "jiff/tzdb-zoneinfo"]
 client = [
     "dep:isthmus",

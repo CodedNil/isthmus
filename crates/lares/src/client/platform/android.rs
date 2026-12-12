@@ -1,8 +1,9 @@
 //! The Android app and its touch controls.
+use super::ServerSetup;
 use crate::client::{App, runtime::Runtime};
 use android_activity::{
     AndroidApp, InputStatus, MainEvent, PollEvent,
-    input::{InputEvent, MotionAction},
+    input::{InputEvent, KeyAction, KeyMapChar, Keycode, MotionAction},
 };
 use isthmus::glam::Vec2;
 use ndk::native_window::NativeWindow;
@@ -12,6 +13,7 @@ use std::{
     io::{self, Write},
     time::{Duration, Instant},
 };
+use tokio::runtime::Builder;
 use tracing::error;
 
 /// The activity's window, with the display handle Vulkan's Android surface expects.
@@ -35,9 +37,9 @@ impl HasDisplayHandle for Window {
 struct Logcat(Vec<u8>);
 
 impl Write for Logcat {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -59,7 +61,7 @@ impl Write for Logcat {
 
 impl Drop for Logcat {
     fn drop(&mut self) {
-        let _ = self.flush();
+        drop(self.flush());
     }
 }
 
@@ -84,16 +86,21 @@ fn touch(app: &mut App, event: &InputEvent<'_>) {
 }
 
 #[unsafe(no_mangle)]
-fn android_main(app: AndroidApp) {
+#[expect(clippy::needless_pass_by_value, reason = "android-activity calls this entry point with an owned AndroidApp")]
+extern "Rust" fn android_main(app: AndroidApp) {
     // The process outlives its activity, so a recreated activity finds logging already set up.
-    let _ = tracing_subscriber::fmt()
-        .with_target(false)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(Logcat::default)
-        .try_init();
-    let cache = app.internal_data_path().map(|directory| directory.join("pipelines.bin"));
-    let background = match tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() {
+    drop(
+        tracing_subscriber::fmt()
+            .with_target(false)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(Logcat::default)
+            .try_init(),
+    );
+    let directory = app.internal_data_path();
+    let cache = directory.as_ref().map(|directory| directory.join("pipelines.bin"));
+    let mut setup = ServerSetup::new(directory.as_deref());
+    let background = match Builder::new_multi_thread().worker_threads(1).enable_all().build() {
         Ok(background) => background,
         Err(error) => {
             error!(%error, "could not start the network runtime");
@@ -103,10 +110,18 @@ fn android_main(app: AndroidApp) {
     let _background = background.enter();
     let mut window: Option<Window> = None;
     let mut runtime: Option<Runtime> = None;
+    let mut resumed = false;
     let mut running = true;
     while running {
-        let wait = runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait);
-        app.poll_events(Some(wait), |event| match event {
+        let wait = resumed.then(|| runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait));
+        app.poll_events(wait, |event| match event {
+            PollEvent::Main(MainEvent::Resume { .. }) => {
+                resumed = true;
+                if let Some(active) = &mut runtime {
+                    active.redraw();
+                }
+            }
+            PollEvent::Main(MainEvent::Pause) => resumed = false,
             PollEvent::Main(MainEvent::InitWindow { .. }) => {
                 window = app.native_window().map(Window);
             }
@@ -117,11 +132,14 @@ fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Destroy) => running = false,
             _ => {}
         });
+        if !running || !resumed {
+            continue;
+        }
         let Some(surface) = &window else { continue };
         let size = [surface.0.width().max(1) as u32, surface.0.height().max(1) as u32];
         let active = match &mut runtime {
             Some(active) => active,
-            None => match Runtime::new(surface.clone(), size, cache.clone(), None) {
+            None => match Runtime::with_connection(surface.clone(), size, cache.clone(), setup.subscribe()) {
                 Ok(started) => runtime.insert(started),
                 Err(error) => {
                     error!(%error, "Lares could not start");
@@ -129,18 +147,55 @@ fn android_main(app: AndroidApp) {
                 }
             },
         };
-        active.app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
+        let viewport = Vec2::from_array(size.map(|pixels| pixels as f32));
+        active.app.resize(viewport);
+        if setup.sync(active.connection()) {
+            active.redraw();
+        }
         if let Ok(mut events) = app.input_events_iter() {
             // Input asks for a frame at once, as the desktop app does, rather than at the idle refresh.
             while events.next(|event| {
-                touch(&mut active.app, event);
+                if setup.is_open() {
+                    match event {
+                        InputEvent::MotionEvent(motion) if motion.action() == MotionAction::Up => {
+                            let point = motion.pointer_at_index(0);
+                            setup.tap(viewport, Vec2::new(point.x(), point.y()), active.connection());
+                        }
+                        InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => match key.key_code() {
+                            Keycode::Enter => setup.submit(active.connection()),
+                            Keycode::Del => setup.edit('\u{8}'),
+                            Keycode::Back => return InputStatus::Unhandled,
+                            code => {
+                                if let Ok(map) = app.device_key_character_map(key.device_id())
+                                    && let Ok(KeyMapChar::Unicode(character)) = map.get(code, key.meta_state())
+                                {
+                                    setup.edit(character);
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                } else if matches!(event, InputEvent::MotionEvent(_)) {
+                    touch(&mut active.app, event);
+                } else {
+                    return InputStatus::Unhandled;
+                }
                 active.redraw();
                 InputStatus::Handled
             }) {}
         }
-        if active.wait().is_zero()
-            && let Err(error) = active.draw(surface, size, || {})
-        {
+        active.send_commands();
+        if !active.ready_to_draw() {
+            continue;
+        }
+        let result = active.ready().map_err(Into::into).and_then(|ready| {
+            if setup.is_open() || !ready {
+                active.draw_setup(size, setup.is_open().then_some(&setup)).map_err(Into::into)
+            } else {
+                active.draw(surface, size, || {}).map(|_| ())
+            }
+        });
+        if let Err(error) = result {
             error!(%error, "Lares stopped");
             return;
         }

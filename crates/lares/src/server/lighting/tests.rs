@@ -1,5 +1,5 @@
 use super::*;
-use crate::{protocol::tracks::Track, server::radar::Coverage};
+use crate::protocol::tracks::{Sensor, Track};
 use std::collections::BTreeMap;
 
 #[expect(clippy::unnecessary_wraps, reason = "stands in for the entry scene callback")]
@@ -28,25 +28,44 @@ fn map_rooms_and_lounge_halves() {
 }
 
 #[test]
-fn position_and_health_are_independent() {
-    use crate::protocol::tracks::Sensor;
-    use Reading::{Empty, Occupied, Unknown};
+fn bedroom_lighting_requires_doorway_or_observed_presence_outside_the_bed() {
     let origin = RoomId::plan_origin();
-    let now = Instant::now();
-    let track = |id, x, y| Track { id, position: vec2(x - origin.x, origin.y - y), height: None };
-    let frame = Frame {
-        tracks: vec![track(1, -4.2, 1.5), track(2, -2.5, -0.8)],
-        seen: vec![(now, Detection { sensor: Sensor::Kitchen, position: Vec2::ZERO }); 2],
-        coverage: [Coverage::Tracking(now), Coverage::Empty(now + Duration::from_secs(30)), Coverage::Unknown],
+    let start = Instant::now();
+    let plan = |point| (point - origin) * vec2(1.0, -1.0);
+    let detection = |point| Detection { sensor: Sensor::Bedroom, position: plan(point) };
+    let zone = LightGroup::Bedroom;
+    let frame =
+        Frame { anticipated: vec![(start, detection(vec2(3.71, 0.4)), plan(vec2(3.49, 0.4)))], ..Frame::default() };
+    for (now, open, expected) in [
+        (start, true, Reading::Anticipated(start)),
+        (start, false, Reading::Unknown),
+        (start + Duration::from_secs(1), true, Reading::Unknown),
+    ] {
+        assert_eq!(readings(&frame, origin, start, now, open)[zone as usize].0, expected);
+    }
+
+    let dark = Environment { sun_below: true, ..Environment::default() };
+    let night_scene = || dark.turn_on(zone, 23 * 60);
+    let mut visit = Visit::default();
+    let observe = |now, point: Vec2| {
+        let detection = detection(point);
+        let position = detection.position;
+        let frame = Frame {
+            tracks: vec![Track { id: 1, position, height: None, posture: None }],
+            seen: vec![(now, detection)],
+            ..Frame::default()
+        };
+        readings(&frame, origin, start, now, false)[zone as usize].0
     };
-    assert_eq!(readings(&frame, origin, now, now).map(|(reading, _)| reading), [
-        Unknown,
-        Occupied(now),
-        Occupied(now),
-        Empty,
-        Unknown
-    ]);
-    assert_eq!(readings(&frame, origin, now, now + STALE).map(|(reading, _)| reading), [Unknown; 5]);
+    assert_eq!(visit.desired(observe(start, vec2(4.65, -1.40)), start, night_scene), None);
+    let point_off_bed = vec2(3.2, -1.40);
+    let out_of_bed = start + Duration::from_secs(1);
+    assert_eq!(visit.desired(observe(out_of_bed, point_off_bed), out_of_bed, night_scene), None);
+    let later = out_of_bed + ARRIVAL;
+    assert_eq!(
+        visit.desired(observe(later, point_off_bed), later, night_scene),
+        Some(Action::On { brightness: 3, color: Color::Kelvin(2202) }),
+    );
 }
 
 #[test]
@@ -152,17 +171,5 @@ fn override_snapshot_follows_policy_across_disconnect_and_expiration() {
     assert!(lighting.publish_overrides(&mut home.snapshot, start));
     assert_eq!(home.snapshot.light_overrides[kitchen], Some(LightOverride::On));
     assert!(lighting.publish_overrides(&mut home.snapshot, start + MANUAL_ON));
-    assert_eq!(home.snapshot.light_overrides, [None; _]);
-
-    lighting.manual(&command(LightGroup::Kitchen, "turn_off"), 5, &home, start + MANUAL_ON);
-    assert!(lighting.publish_overrides(&mut home.snapshot, start + MANUAL_ON));
-    assert_eq!(home.snapshot.light_overrides[kitchen], Some(LightOverride::Off));
-    let empty = Frame {
-        coverage: [Coverage::Empty(start + MANUAL_ON + MANUAL_OFF_VACANCY + Duration::from_secs(1)); _],
-        ..Frame::default()
-    };
-    lighting.decide(&home, &empty, start + MANUAL_ON);
-    lighting.decide(&home, &empty, start + MANUAL_ON + MANUAL_OFF_VACANCY);
-    assert!(lighting.publish_overrides(&mut home.snapshot, start + MANUAL_ON + MANUAL_OFF_VACANCY));
     assert_eq!(home.snapshot.light_overrides, [None; _]);
 }

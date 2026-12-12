@@ -207,9 +207,15 @@ impl Room {
         self
     }
 
-    fn sensor(mut self, sensor: Sensor, pos: Vec3, size: Vec3) -> Self {
-        let axis = (sensor.to_plan(Vec2::Y) - sensor.to_plan(Vec2::ZERO)).normalize();
-        self.furniture.push(Object { axis, ..Object::new(Kind::PresenceSensor, pos, size) });
+    fn sensor(mut self, sensor: Sensor, size: Vec3) -> Self {
+        let mount = sensor.mount();
+        debug_assert_eq!(
+            self.position,
+            mount.room.footprint().0,
+            "the radar mount must be placed in its modelled room"
+        );
+        self.furniture
+            .push(Object { axis: mount.forward(), ..Object::new(Kind::PresenceSensor, mount.position, size) });
         self
     }
 
@@ -296,7 +302,7 @@ fn furnished(id: RoomId) -> Room {
             .furniture(Kind::WhiteBlossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0)
             .device(DeviceId::TowerFan, Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
             .door(vec2(-0.25, 1.35), 90.0, 0.8, Door::Bedroom)
-            .sensor(Sensor::Bedroom, vec3(1.84, 0.126, 1.26), vec3(0.075, 0.09, 0.055)),
+            .sensor(Sensor::Bedroom, vec3(0.075, 0.09, 0.055)),
         RoomId::Ensuite => room
             .downlights(None, &[(0.0, -0.4), (-0.4, 0.7)])
             .door(vec2(0.8, -0.85), -90.0, 0.8, Door::Ensuite)
@@ -337,10 +343,6 @@ fn furnished(id: RoomId) -> Room {
 
 fn lounge(room: Room) -> Room {
     let dining_chair = (0.44, 0.49, 0.94);
-    // The sensor hangs 3.5 cm off the wall where its calibration puts it.
-    let mount = Sensor::Lounge.to_plan(Vec2::ZERO);
-    let off_wall = (Sensor::Lounge.to_plan(Vec2::Y) - mount).normalize() * 0.035;
-    let sensor = RoomId::plan_origin() + (mount + off_wall) * vec2(1.0, -1.0) - room.position;
     room.walls(&[Side::Left, Side::Bottom])
         .downlights(LightGroup::LoungeLeft, &[(0.70, -0.65), (2.10, -0.65), (0.70, 0.65), (2.10, 0.65)])
         .downlights(LightGroup::LoungeRight, &[(-2.10, -0.65), (-0.70, -0.65), (-2.10, 0.65), (-0.70, 0.65)])
@@ -392,7 +394,7 @@ fn lounge(room: Room) -> Room {
         .furniture(Kind::DisplayShelf, (0.85, 2.04, 0.0), (0.64, 0.32, 1.90), 0.0)
         .device(DeviceId::Bin(0), Kind::BlueBin, (-0.12, 2.08, 0.0), (0.205, 0.28, 0.57), 0.0)
         .device(DeviceId::Bin(1), Kind::BlackBin, (0.107, 2.08, 0.0), (0.205, 0.28, 0.57), 0.0)
-        .sensor(Sensor::Lounge, (sensor + Vec2::Y * 0.09).extend(1.2725), vec3(0.095, 0.12, 0.055))
+        .sensor(Sensor::Lounge, vec3(0.095, 0.12, 0.055))
 }
 
 fn kitchen(room: Room) -> Room {
@@ -423,7 +425,7 @@ fn kitchen(room: Room) -> Room {
         .equipment(Device::Toaster, Kind::Toaster, (1.36, 0.13, 0.905), (0.28, 0.18, 0.18), 90.0)
         .furniture(Kind::KitchenUpper, (-0.99, 1.35, 1.45), upper(1.12), 0.0)
         .furniture(Kind::KitchenUpper, (1.39, 1.35, 1.45), upper(0.72), 0.0)
-        .sensor(Sensor::Kitchen, vec3(-1.33, -1.16, joinery_top), vec3(0.095, 0.12, 0.055))
+        .sensor(Sensor::Kitchen, vec3(0.095, 0.12, 0.055))
 }
 
 #[cfg(test)]

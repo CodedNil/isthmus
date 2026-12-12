@@ -89,7 +89,20 @@ impl Consumer {
     }
 
     /// Where the shader crate and its build artifacts are cached.
-    pub fn cache(&self) -> PathBuf {
-        self.metadata.target_directory.join("isthmus").join(self.package.name.as_str()).into_std_path_buf()
+    pub fn cache(&self) -> Result<PathBuf> {
+        // Different profiles can load different Rust-GPU backends. Keep their generated
+        // files and SPIR-V artifacts separate, as Cargo does for the host crate.
+        let target = env::var("TARGET")?;
+        let profile = env::var("PROFILE")?;
+        let features = self.enabled_features().join(",");
+        Ok(self
+            .metadata
+            .target_directory
+            .join("isthmus")
+            .join(self.package.name.as_str())
+            .join(target)
+            .join(profile)
+            .join(format!("features={features}"))
+            .into_std_path_buf())
     }
 }

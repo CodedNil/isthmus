@@ -54,6 +54,10 @@ fn current_shaders(dir: &Path, inputs: &Sha256) -> Option<Artifacts> {
 }
 
 fn hash_input(root: &Path, relative: &Path, hash: &mut Sha256) -> io::Result<()> {
+    // These modules are compiled only into the host renderer, never into the shipped SPIR-V.
+    if relative == Path::new("crates/isthmus/src/host") || relative == Path::new("crates/isthmus/src/image/host.rs") {
+        return Ok(());
+    }
     let path = root.join(relative);
     println!("cargo:rerun-if-changed={}", path.display());
     if path.is_dir() {

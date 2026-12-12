@@ -12,7 +12,7 @@ use super::{
     surface::{HEIGHT_SCALE, Layer, Mark, plants::is_plant},
 };
 use crate::{
-    client::presence::Ghost,
+    client::{calibration::Calibration, presence::Ghost},
     floor_plan::model::{Kind, Object},
 };
 use isthmus::{RenderError, Resident, SurfaceHandle};
@@ -112,7 +112,7 @@ fn sources(scene: &Scene) -> Vec<Source> {
 }
 
 struct PlanImage {
-    viewport: Vec2,
+    camera: Perspective,
     region: Rect,
     surface: SurfaceHandle,
     image: Image,
@@ -125,11 +125,16 @@ impl PlanImage {
         let bounds = Rect::new(map.origin, map.origin + map.tiles.as_vec2() * TILE);
         let projected = camera.project_rect(bounds, 0.0);
         let region = Rect::new(projected.min.floor(), projected.max.ceil()).intersection(camera.screen());
-        let (surface, image) = gpu.add_image_format(region.size().as_uvec2().to_array(), TextureFormat::Rgba16Float);
+        // Keep the costly floor-plan pass within the mobile fragment budget. The final
+        // composite and controls still use the window's native resolution.
+        let size = region.size();
+        let raster = if cfg!(feature = "android") { size * (1100.0 / size.max_element()).min(1.0) } else { size };
+        let (surface, image) =
+            gpu.add_image_format(raster.round().max(Vec2::ONE).as_uvec2().to_array(), TextureFormat::Rgba16Float);
         // Cloud and fog colour are smooth across several pixels. Keep grid and precipitation at full resolution.
         let sky_size = camera.viewport.as_uvec2().to_array().map(|length| length.div_ceil(4));
         let sky = gpu.add_image_format(sky_size, TextureFormat::Rgba16Float);
-        Self { viewport: camera.viewport, region, surface, image, sky, sky_stamp: None }
+        Self { camera, region, surface, image, sky, sky_stamp: None }
     }
 }
 
@@ -145,6 +150,7 @@ pub struct View {
     /// The blocker for each mark.
     blocker_slots: Vec<Option<usize>>,
     probe_heights: (SurfaceHandle, Image),
+    probe_visibility: (SurfaceHandle, Image),
     transport: (SurfaceHandle, Image),
     indirect: (SurfaceHandle, Image),
     plan: Option<PlanImage>,
@@ -220,9 +226,13 @@ impl View {
         let mut paths = shadows::paths(map, &sources, &walls);
         let headers = shadows::active_headers(map, &paths, &sources);
         paths[..headers.len()].copy_from_slice(&headers);
-        let [probe_heights, transport, indirect] =
-            [TextureFormat::Rgba32Float, TextureFormat::Rgba16Float, TextureFormat::Rgba16Float]
-                .map(|format| gpu.add_image_format(pixels.to_array(), format));
+        let [probe_heights, probe_visibility, transport, indirect] = [
+            TextureFormat::Rgba32Float,
+            TextureFormat::Rgba32Float,
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgba16Float,
+        ]
+        .map(|format| gpu.add_image_format(pixels.to_array(), format));
         let marks = marks.into_iter().map(|(mark, reach)| {
             let margin = match mark.layer {
                 Layer::Wall => 0.49,
@@ -241,11 +251,19 @@ impl View {
             blockers: Spatial::new(gpu, map, walls.into_iter().map(|(wall, rect, _)| (wall, rect.expanded(0.13)))),
             blocker_slots,
             probe_heights,
+            probe_visibility,
             transport,
             indirect,
             plan: None,
             rendered: None,
             dynamic_objects,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.rendered = None;
+        if let Some(plan) = &mut self.plan {
+            plan.sky_stamp = None;
         }
     }
 
@@ -257,6 +275,7 @@ impl View {
         overlays: &Overlays,
         people: &[Ghost],
         output: SurfaceHandle,
+        calibration: &Calibration,
     ) -> Result<(), RenderError> {
         let camera = globals.camera;
         let size = camera.viewport;
@@ -293,7 +312,7 @@ impl View {
         }
         let map: Map = self.map;
         let house_bounds: Rect = scene.bounds;
-        let resized = self.plan.as_ref().is_none_or(|plan| plan.viewport != size);
+        let resized = self.plan.as_ref().is_none_or(|plan| plan.camera != camera);
         if resized {
             if let Some(plan) = self.plan.take() {
                 gpu.remove_surface(plan.surface);
@@ -304,6 +323,8 @@ impl View {
         let plan = self.plan.as_mut().expect("a plan target for this viewport");
         let plan_region: Rect = plan.region;
         let interior: &Image = &plan.image;
+        let plan_size: Vec2 = UVec2::from_array(interior.size()).as_vec2();
+        let plan_scale: Vec2 = plan_region.size() / plan_size;
         let sky: &Image = &plan.sky.1;
         let sky_size: Vec2 = UVec2::from_array(sky.size()).as_vec2();
         let weather = globals.weather;
@@ -318,6 +339,7 @@ impl View {
         let blockers: &[Blocker] = &self.blockers.items;
         let blocker_tiles: &[u32] = &self.blockers.tiles;
         let heights: &Image = &self.probe_heights.1;
+        let visibility: &Image = &self.probe_visibility.1;
         let floors: &[Floor] = &self.floors;
         let architecture: UVec2 = self.architecture;
         let result = gpu.render(|render| {
@@ -335,6 +357,29 @@ impl View {
                             vec4(height, 0.0, 0.0, 0.0)
                         });
                 });
+                render.surface(
+                    "Probe visibility",
+                    self.probe_visibility.0,
+                    map.size,
+                    globals,
+                    |mut frame: Frame<'_>| {
+                        frame
+                            .shader("plan probe visibility")
+                            .format(TextureFormat::Rgba32Float)
+                            .blend(Blend::Raw)
+                            .with((map, blockers, blocker_tiles, floors, tiles, heights))
+                            .bounds(Rect::new(Vec2::ZERO, map.size))
+                            .paint(|_, surface| {
+                                illumination::filter_visibility(
+                                    map,
+                                    Grid::new(blockers, blocker_tiles),
+                                    Grid::new(floors, tiles),
+                                    heights,
+                                    map.origin + surface.pixel,
+                                )
+                            });
+                    },
+                );
             }
             if blockers_changed || lights_changed {
                 let has_light: bool = sources.iter().any(|source| source.color.max_element() > 0.0)
@@ -360,17 +405,17 @@ impl View {
                         .shader("plan filter")
                         .format(TextureFormat::Rgba16Float)
                         .blend(Blend::Raw)
-                        .with((map, blockers, blocker_tiles, heights, transport))
+                        .with((map, visibility, transport))
                         .bounds(Rect::new(Vec2::ZERO, map.size))
                         .paint(|_frame, surface| {
-                            let geometry = Grid::new(blockers, blocker_tiles);
-                            illumination::filter(map, geometry, heights, transport, map.origin + surface.pixel)
+                            let cell = (surface.pixel / illumination::TEXEL).as_ivec2();
+                            illumination::filter(map, visibility, transport, map.origin + surface.pixel, cell)
                         });
                 });
             }
             let light: &Image = &self.indirect.1;
             if redraw_plan {
-                render.surface("Lit floor plan", plan.surface, plan_region.size(), globals, |mut frame: Frame<'_>| {
+                render.surface("Lit floor plan", plan.surface, plan_size, globals, |mut frame: Frame<'_>| {
                     frame
                         .shader("plan color")
                         .format(TextureFormat::Rgba16Float)
@@ -386,14 +431,23 @@ impl View {
                             blocker_tiles,
                             heights,
                             plan_region,
+                            plan_scale,
                             architecture,
                         ))
-                        .bounds(Rect::new(Vec2::ZERO, plan_region.size()))
+                        .bounds(Rect::new(Vec2::ZERO, plan_size))
                         .paint(|frame, surface| {
                             let geometry = Grid::new(blockers, blocker_tiles);
                             let lights = Lights { map, geometry, paths, sources, sun: frame.globals.sun };
-                            let ray = frame.globals.camera.sightline(surface.pixel + plan_region.min);
-                            shade(lights, Grid::new(marks, tiles), light, heights, ray, architecture)
+                            let (point, lean, pixel) =
+                                frame.globals.camera.sightline(surface.pixel * plan_scale + plan_region.min);
+                            shade(
+                                lights,
+                                Grid::new(marks, tiles),
+                                light,
+                                heights,
+                                (point, lean, pixel * plan_scale.max_element()),
+                                architecture,
+                            )
                         });
                 });
             }
@@ -420,7 +474,11 @@ impl View {
                     .bounds(camera.screen())
                     .paint(|frame, surface| {
                         let plan = if plan_region.contains(surface.pixel) {
-                            interior.texel((surface.pixel - plan_region.min).as_ivec2())
+                            #[cfg(feature = "android")]
+                            let sample = interior.sample_raw(plan_region.uv(surface.pixel));
+                            #[cfg(not(feature = "android"))]
+                            let sample = interior.texel((surface.pixel - plan_region.min).as_ivec2());
+                            sample
                         } else {
                             Vec4::W
                         };
@@ -446,6 +504,7 @@ impl View {
                 monitor::draw_badges(&mut frame, scene, camera);
                 overlays.draw_details(&mut frame, scene, camera);
                 dimmer::draw(&mut frame, overlays.dimmer);
+                calibration.draw(&mut frame, camera);
             });
         });
         plan.sky_stamp = result.is_ok().then_some(sky_stamp);

@@ -17,6 +17,7 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
+    process,
     rc::Rc,
     sync::{
         OnceLock,
@@ -29,6 +30,16 @@ use std::{
 pub struct Pipelines {
     device: Rc<Device>,
     pub shaders: Vec<vk::Pipeline>,
+    pending: Option<Pending>,
+}
+
+type Compiled = (usize, &'static str, Result<vk::Pipeline, RenderError>);
+
+struct Pending {
+    worker: thread::JoinHandle<Vec<Compiled>>,
+    cache: vk::PipelineCache,
+    path: Option<PathBuf>,
+    initial: Vec<u8>,
 }
 
 impl Pipelines {
@@ -37,7 +48,7 @@ impl Pipelines {
         format: TextureFormat,
         pipeline_cache: Option<&Path>,
     ) -> Result<Self, RenderError> {
-        let mut pipelines = Self { device: Rc::clone(device), shaders: Vec::new() };
+        let mut pipelines = Self { device: Rc::clone(device), shaders: Vec::new(), pending: None };
         let mappings = device.heap.as_ref().map(|(_, properties)| Layout::new(properties).mappings());
         let layout = device.classic.as_ref().map_or(vk::PipelineLayout::null(), |classic| classic.layout);
         // A cache kept on disk, where `ISTHMUS_PIPELINE_CACHE` names it, so drivers compile each shader once.
@@ -54,7 +65,16 @@ impl Pipelines {
         let statistics = device.statistics.is_some();
         let mut jobs: Vec<_> = P::SHADERS.iter().enumerate().collect();
         jobs.sort_unstable_by_key(|(_, entry)| Reverse(entry.code[0].len() + entry.code[1].len()));
-        let count = thread::available_parallelism().map_or(1, usize::from).min(4).min(jobs.len());
+        // Compile text and controls first so Android can show setup while the floor shaders build.
+        let first_small = jobs
+            .iter()
+            .take_while(|(_, entry)| {
+                cfg!(target_os = "android") && entry.code[0].len() + entry.code[1].len() > 128 * 1024
+            })
+            .count();
+        let (deferred, jobs) = jobs.split_at(first_small);
+        let parallelism = if cfg!(target_os = "android") { 1 } else { 4 };
+        let count = thread::available_parallelism().map_or(1, usize::from).min(parallelism).min(jobs.len());
         let next = AtomicUsize::new(0);
         let compiled: Vec<_> = P::SHADERS.iter().map(|_| OnceLock::new()).collect();
         thread::scope(|scope| {
@@ -75,7 +95,11 @@ impl Pipelines {
             }
         });
         let mut failure = None;
-        for (entry, result) in P::SHADERS.iter().zip(compiled) {
+        for (index, (entry, result)) in P::SHADERS.iter().zip(compiled).enumerate() {
+            if result.get().is_none() && deferred.iter().any(|(pending, _)| *pending == index) {
+                pipelines.shaders.push(vk::Pipeline::null());
+                continue;
+            }
             match result
                 .into_inner()
                 .unwrap_or_else(|| Err(RenderError::Gpu("pipeline compilation panicked".to_owned())))
@@ -94,31 +118,84 @@ impl Pipelines {
             }
             return Err(error);
         }
-        tracing::info!("{} pipelines in {:?}", P::SHADERS.len(), started.elapsed());
-        if let Some(path) = path
-            // SAFETY: the cache is live and no longer in use.
-            && let Ok(data) = unsafe { device.raw.get_pipeline_cache_data(cache) }
-            && data.len() != initial.len()
-            && let Err(error) = fs::write(path, data)
-        {
-            tracing::warn!(%error, "could not save the pipeline cache");
-        }
-        // SAFETY: every pipeline using the cache has been created.
-        unsafe {
-            device.raw.destroy_pipeline_cache(cache, None);
+        tracing::info!("{} pipelines ready in {:?}", jobs.len(), started.elapsed());
+        if deferred.is_empty() {
+            save_cache(&device.raw, cache, path, &initial);
+        } else {
+            let raw = device.raw.clone();
+            let properties = device.heap.as_ref().map(|(_, properties)| *properties);
+            let deferred = deferred.to_vec();
+            let worker = thread::spawn(move || {
+                let mappings = properties.as_ref().map(|properties| Layout::new(properties).mappings());
+                deferred
+                    .into_iter()
+                    .map(|(index, entry)| {
+                        let result =
+                            compile(&raw, cache, format, mappings.as_ref().map(|m| &m[..]), layout, entry, statistics);
+                        (index, entry.name, result)
+                    })
+                    .collect()
+            });
+            pipelines.pending = Some(Pending { worker, cache, path: path.map(Path::to_owned), initial });
         }
         Ok(pipelines)
+    }
+
+    pub fn ready(&mut self) -> Result<bool, RenderError> {
+        if self.pending.as_ref().is_some_and(|pending| !pending.worker.is_finished()) {
+            return Ok(false);
+        }
+        self.finish()?;
+        Ok(true)
+    }
+
+    pub fn finish(&mut self) -> Result<(), RenderError> {
+        let Some(Pending { worker, cache, path, initial }) = self.pending.take() else { return Ok(()) };
+        let results = worker.join();
+        save_cache(&self.device.raw, cache, path.as_deref(), &initial);
+        let mut failure = None;
+        for (index, name, result) in
+            results.map_err(|_panic| RenderError::Gpu("pipeline compilation panicked".into()))?
+        {
+            match result {
+                Ok(pipeline) => {
+                    report(&self.device, pipeline, name);
+                    self.shaders[index] = pipeline;
+                }
+                Err(error) => failure = failure.or(Some(error)),
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for Pipelines {
     fn drop(&mut self) {
+        // The worker holds a Vulkan handle, so it must finish before the owning device is dropped.
+        drop(self.finish());
         for &shader in &self.shaders {
             // SAFETY: Gpu waits for pending commands before dropping its pipelines.
             unsafe {
                 self.device.raw.destroy_pipeline(shader, None);
             }
         }
+    }
+}
+
+fn save_cache(device: &ash::Device, cache: vk::PipelineCache, path: Option<&Path>, initial: &[u8]) {
+    if let Some(path) = path
+        // SAFETY: no pipeline is being created with the cache after the worker has joined.
+        && let Ok(data) = unsafe { device.get_pipeline_cache_data(cache) }
+        && data != initial
+    {
+        let temp = path.with_extension(format!("{}.tmp", process::id()));
+        if let Err(error) = fs::write(&temp, data).and_then(|()| fs::rename(&temp, path)) {
+            tracing::warn!(%error, "could not save the pipeline cache");
+        }
+    }
+    // SAFETY: every pipeline creation using the cache has completed.
+    unsafe {
+        device.destroy_pipeline_cache(cache, None);
     }
 }
 
@@ -136,7 +213,11 @@ fn compile(
         .map(|name| CStr::from_bytes_with_nul(name.as_bytes()).map_err(|error| RenderError::Gpu(error.to_string())));
     let [vertex_code, fragment_code] =
         entry.code.map(|code| read_spv(&mut Cursor::new(code)).map_err(|error| RenderError::Gpu(error.to_string())));
-    let (vertex_code, fragment_code) = (vertex_code?, fragment_code?);
+    let (vertex_code, mut fragment_code) = (vertex_code?, fragment_code?);
+    let large_android_shader = cfg!(target_os = "android") && fragment_code.len() > 128 * 1024;
+    if large_android_shader {
+        keep_shader_loops(&mut fragment_code);
+    }
     let mut vertex_module = vk::ShaderModuleCreateInfo::default().code(&vertex_code);
     let mut fragment_module = vk::ShaderModuleCreateInfo::default().code(&fragment_code);
     let mut vertex_mapping =
@@ -180,14 +261,17 @@ fn compile(
         .depth_stencil_state(&depth)
         .dynamic_state(&dynamic)
         .layout(layout);
-    let mut flags = vk::PipelineCreateFlags2CreateInfo::default().flags(if statistics {
-        vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT | vk::PipelineCreateFlags2::CAPTURE_STATISTICS_KHR
-    } else {
-        vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT
-    });
-    // Heaps say so in the extended flags, which replace these plain ones.
-    let info = if statistics { info.flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) } else { info };
-    extend!(info, true => rendering, heaps => flags);
+    let mut flags =
+        if statistics { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() };
+    if large_android_shader {
+        flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+    }
+    // The extended flags replace the plain flags when using descriptor heaps.
+    let mut heap_flags = vk::PipelineCreateFlags2CreateInfo::default().flags(
+        vk::PipelineCreateFlags2::DESCRIPTOR_HEAP_EXT | vk::PipelineCreateFlags2::from_raw(u64::from(flags.as_raw())),
+    );
+    let info = info.flags(flags);
+    extend!(info, true => rendering, heaps => heap_flags);
     // SAFETY: all referenced state is live and the layout matches the shader ABI.
     match unsafe { device.create_graphics_pipelines(cache, &[info], None) } {
         Ok(pipelines) => Ok(pipelines[0]),
@@ -200,6 +284,23 @@ fn compile(
             }
             Err(RenderError::Gpu(format!("pipeline {:?}: {error}", entry.name)))
         }
+    }
+}
+
+/// Preserve the structure of large fragment shaders on mobile compilers.
+fn keep_shader_loops(words: &mut [u32]) {
+    const OP_LOOP_MERGE: u32 = 246;
+    const DONT_UNROLL: u32 = 2;
+    let mut index = 5;
+    while let Some(&instruction) = words.get(index) {
+        let length = (instruction >> 16) as usize;
+        if length == 0 || length > words.len() - index {
+            break;
+        }
+        if instruction & 0xffff == OP_LOOP_MERGE && length >= 4 && words[index + 3] == 0 {
+            words[index + 3] = DONT_UNROLL;
+        }
+        index += length;
     }
 }
 

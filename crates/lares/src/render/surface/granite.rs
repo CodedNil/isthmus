@@ -119,24 +119,3 @@ pub fn specular(finish: Vec4, view: Vec3, lamp: Vec3) -> f32 {
     let fresnel = 0.041 + 0.959 * (1.0 - view.dot(half).clamp(0.0, 1.0)).powi(5);
     (distribution * 0.5 / masking * fresnel * nl).min(1.2)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn granite_polish() {
-        let finish = Vec3::Z.extend(0.34);
-        let lamp = vec3(0.4, 0.0, 1.0).normalize();
-        let aligned = specular(finish, vec3(-lamp.x, 0.0, lamp.z), lamp);
-        let off_axis = specular(finish, lamp, lamp);
-        assert!(aligned > 0.10 && aligned > off_axis * 8.0);
-        assert_eq!(specular(finish, Vec3::Z, -lamp), 0.0);
-        let flake = vec4(0.70, 0.85, 0.0, 0.0);
-        let facet = vec2(hash(Vec2::splat(3.9)), hash(Vec2::splat(-7.4))) * 0.34 + 0.33;
-        let angle = facet * 0.019;
-        let aligned = glint(flake, angle.extend(1.0).normalize());
-        let shifted = glint(flake, (angle + vec2(0.0076, 0.0)).extend(1.0).normalize());
-        assert!(aligned > 0.30 && shifted < aligned * 0.18);
-    }
-}

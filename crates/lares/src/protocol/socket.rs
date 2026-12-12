@@ -26,6 +26,7 @@ use {
     },
 };
 
+#[cfg(any(not(target_os = "android"), feature = "server"))]
 pub const LOCAL_ADDRESS: &str = "127.0.0.1:8765";
 
 pub fn secret(name: &str) -> io::Result<Option<String>> {

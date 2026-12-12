@@ -35,16 +35,20 @@ pub fn run(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     }
     #[cfg(feature = "server")]
     if mode == Some("--server") || !cfg!(feature = "client") {
-        return Ok(runtime.block_on(async { server::serve(server::bind().await?).await })?);
+        return Ok(runtime.block_on(async { server::serve(server::bind().await?, true).await })?);
     }
     #[cfg(all(feature = "client", feature = "server"))]
     let local = if mode == Some("--client") {
         None
     } else {
-        let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+        let listener = if cfg!(debug_assertions) {
+            runtime.block_on(server::bind_development())?
+        } else {
+            runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?
+        };
         let address = listener.local_addr()?;
         runtime.spawn(async move {
-            if let Err(error) = server::serve(listener).await {
+            if let Err(error) = server::serve(listener, false).await {
                 tracing::error!(%error, "Lares server stopped");
             }
         });

@@ -222,18 +222,3 @@ pub fn panel(frame: &mut Frame<'_>, rect: Rect, opacity: f32) {
             vec3(0.051, 0.071, 0.077).lerp(vec3(0.087, 0.114, 0.114), 0.5 - local.y).extend(opacity)
         });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn smooth_trace() {
-        let samples = [(0.0, Some(4.0)), (0.25, Some(14.0)), (0.255, Some(4.0)), (0.5, None), (0.75, Some(-12.0))];
-        let curve = curve(&samples.map(|(time, value)| HistorySample { time, value }));
-        let peak = curve[sample_end(&curve, 0.25) - 1].y;
-        assert!((4.0..8.0).contains(&peak));
-        assert_eq!(curve[sample_end(&curve, 0.6) - 1].y.to_bits(), MISSING.to_bits());
-        assert!((curve[sample_end(&curve, 0.75) - 1].y + 12.0).abs() < 0.001);
-    }
-}

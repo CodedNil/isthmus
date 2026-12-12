@@ -3,6 +3,7 @@ use equipment::{Device, Equipment, PowerSeries};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io;
 
+pub mod calibration;
 pub mod equipment;
 pub mod socket;
 pub mod tracks;
@@ -339,6 +340,7 @@ pub enum Update<State = Snapshot, Graphs = History, Tracks = Vec<tracks::Track>>
     Snapshot(State),
     History(Graphs),
     Presence(Tracks),
+    Calibration(calibration::Status),
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -347,6 +349,7 @@ pub enum Command {
     Level(DeviceId, LevelAction),
     StopHeater,
     SetTowerOscillation(bool),
+    Calibration(calibration::Action),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]

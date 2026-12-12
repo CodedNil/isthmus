@@ -1,11 +1,46 @@
 //! Authored room footprints, shared by the headless controller and the rendered floor plan.
-use glam::{Vec2, vec2};
+use crate::protocol::tracks::Sensor;
+use glam::{Vec2, Vec3, vec2, vec3};
 
 #[cfg(feature = "client")]
 pub mod model;
 
 /// The bed's centre and footprint in the bedroom, as it lies along the room's x axis.
 pub const BED: (Vec2, Vec2) = (vec2(0.8, -0.45), vec2(2.1, 1.4));
+
+/// The modelled mounting point and aim, in the room's authored coordinates.
+pub struct RadarMount {
+    pub room: RoomId,
+    pub position: Vec3,
+    aim: Vec2,
+}
+
+impl RadarMount {
+    pub fn forward(&self) -> Vec2 {
+        ((self.aim - self.position.truncate()) * vec2(1.0, -1.0)).normalize()
+    }
+
+    #[cfg(feature = "server")]
+    pub fn center(&self) -> Vec2 {
+        world(self.room.footprint().0 + self.position.truncate(), RoomId::plan_origin())
+    }
+}
+
+impl Sensor {
+    pub const fn mount(self) -> RadarMount {
+        match self {
+            Self::Kitchen => {
+                RadarMount { room: RoomId::Kitchen, position: vec3(-1.33, -1.16, 2.32), aim: vec2(0.85, -1.66) }
+            }
+            Self::Lounge => {
+                RadarMount { room: RoomId::Lounge, position: vec3(2.89, -1.19, 1.2725), aim: vec2(-0.1, 1.80) }
+            }
+            Self::Bedroom => {
+                RadarMount { room: RoomId::Bedroom, position: vec3(1.84, 0.126, 1.26), aim: vec2(-0.25, 0.95) }
+            }
+        }
+    }
+}
 
 // The declaration order is also the scene’s room-index order.
 macro_rules! plan {
@@ -51,6 +86,7 @@ impl RoomId {
         })
     }
 
+    #[cfg(any(feature = "server", test))]
     pub fn plan_origin() -> Vec2 {
         origin(Self::ALL.iter().flat_map(|room| {
             let (position, outline) = room.footprint();
@@ -62,6 +98,11 @@ impl RoomId {
 pub fn origin(points: impl Iterator<Item = Vec2>) -> Vec2 {
     let (min, max) = points.map(|p| (p, p)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or_default();
     min.midpoint(max)
+}
+
+/// Converts authored coordinates to plan coordinates centred on the house.
+pub fn world(point: Vec2, origin: Vec2) -> Vec2 {
+    (point - origin) * vec2(1.0, -1.0)
 }
 
 pub fn contains(outline: &[Vec2], point: Vec2) -> bool {

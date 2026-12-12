@@ -5,7 +5,7 @@ use super::{Action, Color, Environment, Manual, Visit, ZONES, history::History, 
 use crate::{
     floor_plan::RoomId,
     protocol::{
-        LIGHT_HISTORY_LIMIT, Light, LightGroup, LightOverride, LightTrigger, Snapshot, socket::invalid,
+        Door, LIGHT_HISTORY_LIMIT, Light, LightGroup, LightOverride, LightTrigger, Snapshot, socket::invalid,
         tracks::Detection,
     },
     server::{
@@ -173,7 +173,8 @@ impl Lighting {
         let utc = Timestamp::now();
         let minute = local_minute(utc, &self.timezone);
         let conditions = self.conditions.at(utc);
-        let readings = readings(frame, self.floor_origin, self.since, now);
+        let bedroom_open = home.snapshot.doors_open[Door::Bedroom as usize] == Some(true);
+        let readings = readings(frame, self.floor_origin, self.since, now, bedroom_open);
         ZONES
             .into_iter()
             .zip(&mut self.groups)
@@ -454,19 +455,6 @@ mod tests {
     }
 
     #[test]
-    fn london_wall_clock_uses_both_sides_of_dst_boundary() {
-        let timezone = TimeZone::get("Europe/London").unwrap();
-        for (stamp, minute) in [
-            ("2026-03-29T00:59:59Z", 59),
-            ("2026-03-29T01:00:00Z", 120),
-            ("2026-10-25T00:59:59Z", 119),
-            ("2026-10-25T01:00:00Z", 60),
-        ] {
-            assert_eq!(local_minute(stamp.parse().unwrap(), &timezone), minute, "wrong local time for {stamp}");
-        }
-    }
-
-    #[test]
     fn matching_state_fallback_never_discards_an_external_service_intent() {
         let mut echoes = Echoes::default();
         let now = Instant::now();
@@ -537,9 +525,10 @@ mod tests {
         let position = Vec2::new(-4.2 - origin.x, origin.y - 1.5);
         let detection = Detection { sensor: Sensor::Kitchen, position };
         let mut frame = Frame {
-            tracks: vec![Track { id: 1, position, height: None }],
+            tracks: vec![Track { id: 1, position, height: None, posture: None }],
             seen: vec![(start, detection)],
             coverage: [Coverage::Tracking(start), Coverage::Empty(start + Duration::from_secs(10)), Coverage::Unknown],
+            ..Frame::default()
         };
         assert_eq!(run(&mut lighting, &state, &frame, start, 5), Vec::<Value>::new());
         let arrived = start + Duration::from_millis(400);

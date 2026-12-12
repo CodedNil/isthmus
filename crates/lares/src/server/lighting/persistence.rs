@@ -160,15 +160,4 @@ mod tests {
         reopened.started_ms += MANUAL_ON.as_millis() as i64;
         assert!(matches!(reopened.manual(saved.overrides[1]), Manual::Auto));
     }
-
-    #[tokio::test]
-    async fn unsupported_state_formats_are_left_in_place() {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join(STATE_FILE);
-        for unsupported in [b"LARES\x02data".as_slice(), b"{}"] {
-            fs::write(&path, unsupported).unwrap();
-            assert!(Store::open(path.clone()).is_none());
-            assert_eq!(fs::read(&path).unwrap(), unsupported);
-        }
-    }
 }

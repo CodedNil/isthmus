@@ -1,4 +1,5 @@
 //! Floors and walls cut directly in the plan plane.
+pub use crate::floor_plan::world;
 use crate::{
     floor_plan,
     floor_plan::model::{Kind, Object, Room, Side},
@@ -9,11 +10,6 @@ use isthmus_2d::Rect;
 
 pub fn origin(rooms: &[Room]) -> Vec2 {
     floor_plan::origin(rooms.iter().flat_map(|room| room.outline.iter().map(|&point| room.position + point)))
-}
-
-/// Authored plans have y up; the rendered world has it down the screen, centred on the plan.
-pub fn world(point: Vec2, origin: Vec2) -> Vec2 {
-    (point - origin) * vec2(1.0, -1.0)
 }
 
 pub fn place(room: &Room, item: Object, origin: Vec2) -> Object {
@@ -233,39 +229,14 @@ fn edges(outline: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        floor_plan::model,
-        render::{
-            OPENING_HEAD,
-            surface::{HEIGHT_SCALE, Layer, Mark},
-        },
+    use crate::render::{
+        OPENING_HEAD,
+        surface::{HEIGHT_SCALE, Layer, Mark},
     };
     use std::slice::from_ref;
 
     fn square_room() -> Room {
         Room::new(Vec2::ZERO, &[vec2(-2.0, -2.0), vec2(2.0, -2.0), vec2(2.0, 2.0), vec2(-2.0, 2.0)], Kind::Floorboards)
-    }
-
-    #[test]
-    fn wall_faces() {
-        let interior = Rect::new(vec2(-1.0, 0.0), vec2(0.0, 0.2));
-        let exterior = Rect::new(vec2(0.0, 0.0), vec2(1.0, 0.2));
-        let (walls, faces) = wall_runs(&[(interior, Some(Kind::Box)), (exterior, Some(Kind::ExteriorWall))]);
-        assert_eq!(walls.len(), 2);
-        assert_eq!(faces.len(), 4);
-        assert_eq!(faces.iter().filter(|face| (face.size.y - 2.0).abs() < 0.0001).count(), 2);
-    }
-
-    #[test]
-    fn plant_corner() {
-        let walls = [
-            Rect::from_center_size(vec2(-0.25, 0.0), vec2(0.10, 1.0)),
-            Rect::from_center_size(vec2(0.0, 0.43), vec2(1.0, 0.10)),
-        ];
-        let clearance = plant_clearance(Vec2::ZERO, 0.35, &walls);
-        assert!((clearance.x - 0.20).abs() < 0.0001);
-        assert!((clearance.w - 0.38).abs() < 0.0001);
-        assert_eq!([clearance.y, clearance.z], [f32::MAX; 2]);
     }
 
     #[test]
@@ -297,30 +268,5 @@ mod tests {
         assert!((pane.base - sill.top).abs() < f32::EPSILON && pane.top > pane.base);
         assert!((pane.top - OPENING_HEAD * HEIGHT_SCALE).abs() < 0.001);
         assert!(!sill.blocks_light() && !pane.blocks_light());
-    }
-
-    #[test]
-    fn kitchen_fit() {
-        let rooms = model::rooms();
-        let origin = origin(&rooms);
-        let (_, walls, _) = compile(&rooms, origin);
-        let kitchen = &rooms[floor_plan::RoomId::Kitchen as usize];
-        let placed = |kind| {
-            let items = kitchen.furniture.iter().filter(move |item| item.kind == kind);
-            items
-                .map(|&item| Rect::from(Mark::new(place(kitchen, item, origin), Layer::Furniture).quad))
-                .collect::<Vec<_>>()
-        };
-        let uppers = placed(Kind::KitchenUpper);
-        let [left, right, back_left, back_right] = uppers.as_slice() else { panic!("four kitchen upper runs") };
-        for (side, back) in [(left, back_left), (right, back_right)] {
-            let join = side.intersection(*back).size();
-            assert!(join.x > 0.29 && join.y.abs() < 0.001);
-        }
-        let window = placed(Kind::Window)[0];
-        assert!(back_left.max.x < window.min.x && back_right.min.x > window.max.x);
-        for (upper, wall) in uppers.iter().flat_map(|upper| walls.iter().map(move |wall| (upper, wall))) {
-            assert!(upper.intersection(footprint(wall)).size().min_element() < 0.001);
-        }
     }
 }

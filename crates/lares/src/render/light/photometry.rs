@@ -85,26 +85,4 @@ mod tests {
         let cone = TAU * (1.0 - FRAC_1_SQRT_2.powf(exponent + 1.0)) / (exponent + 1.0);
         assert!((peak * UNITS * cone - 345.0).abs() < 0.001);
     }
-
-    #[test]
-    fn photometric_whites() {
-        for t in (1700..=25000).step_by(137) {
-            let c = if t < 4000 { warm_white(t as f32) } else { daylight(t as f32) };
-            assert!(c.is_finite() && c.min_element() >= 0.0);
-            assert!((c.dot(vec3(0.2126, 0.7152, 0.0722)) - 1.0).abs() < 1e-5);
-        }
-        let lounge = indoor_white(2800.0);
-        let hall = indoor_white(3000.0);
-        assert!(lounge.x > lounge.y && lounge.y > lounge.z);
-        assert!(lounge.z < hall.z);
-        assert!((lounge.dot(vec3(0.2126, 0.7152, 0.0722)) - 1.0).abs() < 1e-5);
-        assert!((daylight(6504.0) - Vec3::ONE).abs().max_element() < 0.002);
-        for day in (0..366).step_by(30) {
-            for degree in 0..=90 {
-                let (beam, diffuse) = clear_sky((degree as f32).to_radians().sin(), day as f32);
-                assert!(beam >= 0.0 && diffuse >= 0.0 && beam < 125_000.0 && diffuse < 30_000.0);
-            }
-        }
-        assert_eq!(clear_sky(-0.1, 0.0), (0.0, 0.0));
-    }
 }

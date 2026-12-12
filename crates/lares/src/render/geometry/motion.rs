@@ -98,15 +98,15 @@ impl Mover {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::tracks::{Track, room_position};
+    use crate::protocol::tracks::Track;
 
     #[test]
     fn the_chair_waits_for_someone_to_settle() {
-        let object = Object::new(Kind::Chair, room_position(vec2(1.49, 5.19)).extend(0.65), vec3(0.62, 0.66, 1.30));
+        let object = Object::new(Kind::Chair, vec3(0.0, 0.0, 0.65), vec3(0.62, 0.66, 1.30));
         let mut chair = Mover::new(0, object, 1.0).unwrap();
         let mut presence = Presence::default();
         assert!(chair.advance(true, None, &presence, 0.1).is_none(), "the pointer does not move it");
-        presence.ingest(&[Track { id: 1, position: object.pos.truncate(), height: None }]);
+        presence.ingest(&[Track { id: 1, position: object.pos.truncate(), height: None, posture: None }]);
         assert!(chair.advance(false, None, &presence, 1.4).is_none());
         let moved = chair.advance(false, None, &presence, 1.3).unwrap();
         assert!((moved.pos - object.pos - Vec3::X * 0.08).length() < 1.0e-5);

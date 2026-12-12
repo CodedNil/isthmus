@@ -146,6 +146,11 @@ impl<P: Program> Renderer<P> {
         result
     }
 
+    /// Polls deferred pipeline compilation without waiting for the driver.
+    pub fn pipelines_ready(&mut self) -> Result<bool, RenderError> {
+        self.gpu.pipelines_ready()
+    }
+
     /// Recreates the device and keeps offscreen image identities and surface handles.
     pub fn recover(&mut self) -> Result<(), SetupError> {
         let surface = self.surfaces.values().find_map(|target| match &target.target {
@@ -193,6 +198,11 @@ impl<P: Program> Renderer<P> {
     /// Waits for the most recently submitted frame.
     pub fn wait(&self, timeout: Duration) -> Result<(), RenderError> {
         self.gpu.wait(timeout)
+    }
+
+    /// Checks whether the most recent graphics submission is still running without waiting for it.
+    pub fn frame_pending(&self) -> bool {
+        self.gpu.frame_pending()
     }
 
     /// Keeps `data` on the GPU. Slices of the result sent to draws reference it instead of being copied each frame.

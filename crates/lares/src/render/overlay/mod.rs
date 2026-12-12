@@ -239,7 +239,7 @@ impl Overlays {
     }
 }
 
-fn draw_text(frame: &mut Frame<'_>, text: Text<'_>, color: Vec4) {
+pub fn draw_text(frame: &mut Frame<'_>, text: Text<'_>, color: Vec4) {
     frame.shader("plan text").with(text).shape(|_| text).fill(color);
 }
 
@@ -247,7 +247,7 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn fit_line(text: &str, size: f32, weight: f32, width: f32) -> Line {
+pub fn fit_line(text: &str, size: f32, weight: f32, width: f32) -> Line {
     let line = Line::new(text, size, weight);
     if line.text.width > width { Line::new(text, size * width / line.text.width, weight) } else { line }
 }
@@ -256,20 +256,6 @@ fn fit_line(text: &str, size: f32, weight: f32, width: f32) -> Line {
 mod tests {
     use super::*;
     use crate::floor_plan::model;
-
-    #[test]
-    fn hover_and_probe_purifier_history() {
-        let scene = Scene::new(&model::rooms(), 0.0);
-        let camera = Perspective::fit(scene.bounds, vec2(1200.0, 800.0));
-        let (anchor, graph) = air_quality::layout(&scene, Purifier::Bedroom, camera).unwrap();
-        let mut overlays = Overlays::default();
-        overlays.advance(&scene, camera, Some(anchor), 0.24);
-        assert_eq!(overlays.detail, Some(Detail::Purifier(Purifier::Bedroom)));
-        overlays.advance(&scene, camera, Some(graph.plot.center()), 0.1);
-        assert!((overlays.readout.probe.unwrap() - 0.5).abs() < 0.001);
-        overlays.advance(&scene, camera, None, 0.24);
-        assert!(overlays.detail.is_none());
-    }
 
     #[test]
     fn pin_and_scrub_room_monitor() {

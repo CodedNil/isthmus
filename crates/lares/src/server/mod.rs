@@ -17,10 +17,11 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
-    time::timeout,
+    time::{Instant, sleep_until, timeout},
 };
 use tracing::debug;
 
+mod calibration;
 mod home;
 mod home_assistant;
 mod lighting;
@@ -30,6 +31,27 @@ const STATE_FILE: &str = "state.postcard";
 
 pub async fn bind() -> io::Result<TcpListener> {
     TcpListener::bind(env::var("LARES_LISTEN_ADDR").as_deref().unwrap_or(LOCAL_ADDRESS)).await
+}
+
+#[cfg(feature = "client")]
+pub async fn bind_development() -> io::Result<TcpListener> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+    // UDP connect selects the route and source address without sending a packet.
+    let address = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| {
+            socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
+            socket.local_addr()
+        })
+        .map_or(Ipv4Addr::LOCALHOST, |address| match address.ip() {
+            IpAddr::V4(ip) if ip.is_private() => ip,
+            _ => Ipv4Addr::LOCALHOST,
+        });
+    let port = LOCAL_ADDRESS.parse::<SocketAddr>().expect("default Lares socket address").port();
+    match TcpListener::bind((address, port)).await {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => TcpListener::bind((address, 0)).await,
+        result => result,
+    }
 }
 
 fn state_path() -> Option<PathBuf> {
@@ -45,12 +67,23 @@ fn state_path() -> Option<PathBuf> {
     Some(state.join("lares").join(STATE_FILE))
 }
 
-pub async fn serve(listener: TcpListener) -> io::Result<()> {
-    let token = access_token()?.map(Arc::from);
-    if !listener.local_addr()?.ip().is_loopback() && token.is_none() {
-        return Err(invalid("a non-loopback Lares listener requires LARES_ACCESS_TOKEN or LARES_ACCESS_TOKEN_FILE"));
-    }
-    serve_with(listener, Config::load()?, radar::subscribe(), token, state_path()).await
+pub async fn serve(listener: TcpListener, service: bool) -> io::Result<()> {
+    let address = listener.local_addr()?;
+    let token = if cfg!(debug_assertions) {
+        None
+    } else {
+        let token = access_token()?.map(Arc::from);
+        if token.is_none() && (service || !address.ip().is_loopback()) {
+            return Err(invalid("the Lares server requires LARES_ACCESS_TOKEN or LARES_ACCESS_TOKEN_FILE"));
+        }
+        token
+    };
+    let path = state_path();
+    let (calibration, model) = calibration::Store::open(path.as_deref());
+    let (model, changes) = watch::channel(model);
+    let config = Config::load()?;
+    tracing::info!(%address, "Lares server listening");
+    serve_with(listener, config, radar::subscribe(changes), token, path, (Arc::new(calibration), model)).await
 }
 
 async fn serve_with(
@@ -59,6 +92,7 @@ async fn serve_with(
     radar: watch::Receiver<Frame>,
     token: Option<Arc<str>>,
     state_path: Option<PathBuf>,
+    calibration: Calibration,
 ) -> io::Result<()> {
     let (latest, subscription) = watch::channel(Home::default());
     let (graphs, graph_subscription) = watch::channel(History::default());
@@ -77,7 +111,7 @@ async fn serve_with(
     loop {
         let (stream, _) = listener.accept().await?;
         let feeds = (subscription.clone(), graph_subscription.clone(), radar.clone());
-        let subscriber = publish(stream, feeds, commands.clone(), token.clone());
+        let subscriber = publish(stream, feeds, commands.clone(), token.clone(), calibration.clone());
         tokio::spawn(async move {
             if let Err(error) = subscriber.await {
                 debug!(%error, "Lares subscriber disconnected");
@@ -87,6 +121,7 @@ async fn serve_with(
 }
 
 type Feeds = (watch::Receiver<Home>, watch::Receiver<History>, watch::Receiver<Frame>);
+type Calibration = (Arc<calibration::Store>, watch::Sender<calibration::Model>);
 /// What a subscriber is sent, borrowed from the latest state.
 type Outgoing<'state> = Update<&'state Snapshot, &'state History, &'state [Track]>;
 
@@ -95,13 +130,16 @@ async fn publish(
     (mut home, mut history, mut tracks): Feeds,
     commands: mpsc::Sender<Command>,
     token: Option<Arc<str>>,
+    (store, model): Calibration,
 ) -> io::Result<()> {
     let mut socket = timeout(TIMEOUT, Socket::accept(stream, "/", token.as_deref())).await??;
     // A new subscriber starts with the current snapshot, then the graphs, then the current tracks.
     home.mark_changed();
     history.mark_changed();
     tracks.mark_changed();
+    let mut calibration = calibration::Session::default();
     loop {
+        let deadline = calibration.deadline();
         let update = tokio::select! {
             biased;
             changed = home.changed() => {
@@ -114,11 +152,23 @@ async fn publish(
             }
             changed = tracks.changed() => {
                 changed.map_err(io::Error::other)?;
-                encode(&Outgoing::Presence(&tracks.borrow_and_update().tracks))?
+                let frame = tracks.borrow_and_update();
+                calibration.sample(&frame.observations);
+                encode(&Outgoing::Presence(&frame.tracks))?
+            }
+            () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                let Some(status) = calibration.finish(&model).await else { continue };
+                encode(&Outgoing::Calibration(status))?
             }
             frame = socket.next() => {
                 let Some(frame) = frame? else { return Ok(()) };
                 let Ok(command) = decode(&frame) else { return socket.reject().await };
+                if let Command::Calibration(action) = command {
+                    let Some(status) = calibration.action(action, &store, &model).await else { continue };
+                    let update = encode(&Outgoing::Calibration(status))?;
+                    timeout(TIMEOUT, socket.binary(update)).await??;
+                    continue;
+                }
                 if home.borrow().snapshot.connected {
                     commands.try_send(command).map_err(io::Error::other)?;
                 }

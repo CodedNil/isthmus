@@ -227,7 +227,7 @@ impl Bridge {
                             *restore_at = Some(Instant::now() + HEATER_CYCLE);
                             Some(heater_command("turn_off"))
                         }
-                        Command::StopHeater => None,
+                        Command::StopHeater | Command::Calibration(_) => None,
                         Command::SetTowerOscillation(oscillating) => home
                             .borrow()
                             .snapshot

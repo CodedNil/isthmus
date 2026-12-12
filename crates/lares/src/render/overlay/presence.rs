@@ -87,3 +87,19 @@ pub fn people(frame: &mut Frame<'_>, camera: Perspective, people: &[Ghost]) {
         }
     }
 }
+
+pub fn calibration_mark(frame: &mut Frame<'_>, center: Vec2, radius: f32, tint: Vec4) {
+    frame
+        .shader("calibration marker")
+        .with((center, radius, tint))
+        .bounds(Rect::from_center_size(center, Vec2::splat(radius * 2.0 + 7.0)))
+        .paint(|_, surface| {
+            let distance = (surface.pixel - center).length();
+            let outer = coverage(distance - radius - 1.6, 1.0);
+            let ring = coverage(distance - radius, 1.0);
+            let inside = coverage(distance - radius + 2.8, 1.0);
+            let center = coverage(distance - radius * 0.44, 1.0);
+            let dark = vec3(0.08, 0.10, 0.11);
+            dark.lerp(tint.truncate(), (ring - inside + center).min(1.0)).extend(outer * tint.w)
+        });
+}

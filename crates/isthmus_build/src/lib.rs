@@ -7,7 +7,8 @@ use quote::{format_ident, quote};
 use spirv_builder::{Capability, ModuleResult, SpirvBuilder, SpirvMetadata};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
@@ -30,19 +31,29 @@ pub fn build_to(source: &str, output: &Path) -> Result<()> {
     let generated =
         generate::generate(&source, consumer.module_path(&source)?, &isthmus).map_err(anyhow::Error::msg)?;
 
-    let cache = consumer.cache();
+    let cache = consumer.cache()?;
     let shader_crate = cache.join("source");
     fs::create_dir_all(&shader_crate)?;
+    let lockfile = File::options().write(true).create(true).truncate(false).open(cache.join("build.lock"))?;
+    lockfile.lock()?;
     write_if_changed(&shader_crate.join("Cargo.toml"), &manifest::render(&consumer, &generated.identifiers)?)?;
     generate::split::write(&shader_crate.join("lib.rs"), &generated.source)?;
     let workspace = &consumer.metadata.workspace_root;
     let lock = workspace.join("Cargo.lock");
-    write_if_changed(&shader_crate.join("Cargo.lock"), &fs::read_to_string(&lock)?)?;
+    let workspace_lock = fs::read(&lock)?;
+    let previous_lock = cache.join("workspace.lock");
+    let shader_lock = shader_crate.join("Cargo.lock");
+    // Cargo prunes the seed lockfile to the generated dependency graph. Replacing
+    // that result every build invalidates the next Cargo run's inputs.
+    if !shader_lock.is_file() || !fs::read(&previous_lock).is_ok_and(|previous| previous == workspace_lock) {
+        write_if_changed(&shader_lock, &workspace_lock)?;
+    }
     for watched in [workspace.join("Cargo.toml"), lock, consumer.package.manifest_path.clone()] {
         directive(format_args!("rerun-if-changed={watched}"));
     }
 
     let modules = compile(&shader_crate, &cache)?;
+    write_if_changed(&previous_lock, &workspace_lock)?;
     let entries: Vec<_> =
         generated.shaders.iter().flat_map(|shader| [shader.vertex_entry(), shader.fragment_entry()]).collect();
     for entry in entries {

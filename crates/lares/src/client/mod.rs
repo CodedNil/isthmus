@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod calibration;
 pub mod connection;
 pub mod forecast;
 pub mod platform;
@@ -65,6 +66,7 @@ struct LightSlider {
 }
 
 pub struct App {
+    pub calibration: calibration::Calibration,
     pub presence: Presence,
     pub scene: Scene,
     view: Perspective,
@@ -79,6 +81,7 @@ pub struct App {
 impl App {
     pub fn new(scene: Scene, viewport: Vec2) -> Self {
         Self {
+            calibration: calibration::Calibration::default(),
             presence: Presence::default(),
             view: Perspective::fit(scene.bounds, viewport),
             scene,
@@ -93,17 +96,22 @@ impl App {
 
     pub fn resize(&mut self, viewport: Vec2) {
         if self.view.viewport != viewport {
-            self.view = Perspective::fit(self.scene.bounds, viewport);
+            self.fit_view(viewport);
             self.gesture = Gesture::Idle;
             self.slider = None;
             self.overlays.dismiss();
         }
     }
 
+    fn fit_view(&mut self, viewport: Vec2) {
+        self.view = Perspective::fit_with_footer(self.scene.bounds, viewport, self.calibration.footer(viewport));
+    }
+
     /// Advances moving objects and overlays.
     pub fn advance(&mut self, now: Instant, dt: f32) {
+        self.calibration.tick(now, &mut self.commands);
         self.advance_slider(now);
-        let pointer = (self.hovering && !self.is_pressing()).then_some(self.pointer);
+        let pointer = (self.hovering && !self.is_pressing() && !self.calibration.open()).then_some(self.pointer);
         let (view, dt) = (self.view, dt.clamp(0.0, 0.1));
         self.scene.advance_movers(pointer.map(|pointer| view.sightline(pointer)), &self.presence, dt);
         self.overlays.advance(&self.scene, view, pointer, dt);
@@ -112,6 +120,11 @@ impl App {
     }
 
     pub fn pointer_moved(&mut self, position: Vec2) {
+        if self.calibration.open() {
+            self.pointer = position;
+            self.calibration.point(self.view, &self.scene, position);
+            return;
+        }
         let now = Instant::now();
         self.advance_slider(now);
         self.hovering = true;
@@ -137,7 +150,7 @@ impl App {
     }
 
     pub const fn is_pressing(&self) -> bool {
-        !matches!(self.gesture, Gesture::Idle)
+        !matches!(self.gesture, Gesture::Idle) || self.calibration.dragging()
     }
 
     #[cfg(not(target_os = "android"))]
@@ -158,6 +171,12 @@ impl App {
             return;
         }
         let (view, pointer) = (self.view, self.pointer);
+        if self.calibration.press(view, &self.scene, pointer, &mut self.commands) {
+            self.fit_view(view.viewport);
+            self.overlays.dismiss();
+            self.slider = None;
+            return;
+        }
         match self.overlays.press_card(&self.scene, view, pointer) {
             Some(CardPress::Scrub(plot)) => {
                 self.gesture = Gesture::Chart(plot);
@@ -199,6 +218,10 @@ impl App {
 
     /// Ends a press, acting on it unless it was cancelled.
     pub fn release(&mut self, now: Instant, commit: bool) {
+        if self.calibration.open() {
+            self.calibration.release();
+            return;
+        }
         if commit {
             self.advance_slider(now);
         } else if self.is_pressing() {

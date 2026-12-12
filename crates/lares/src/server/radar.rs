@@ -1,12 +1,14 @@
 //! The local Shelly live tracking stream.
+use super::calibration::Model;
 use crate::protocol::{
     socket::Socket,
-    tracks::{Detection, RadarTrack, Track, fuse},
+    tracks::{Detection, RadarTrack, Sensor, Track, fuse},
 };
+use glam::{Vec2, vec2};
 use jiff::Timestamp;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
-use std::{env, process, time::Duration};
+use std::{array, collections::BTreeMap, env, mem, process, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, interval, sleep, timeout},
@@ -24,6 +26,7 @@ struct Sample {
     seen: Option<Instant>,
     known: bool,
     empty_until: Option<Instant>,
+    delay: Duration,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -78,6 +81,23 @@ pub(super) struct Frame {
     pub(super) tracks: Vec<Track>,
     pub(super) seen: Vec<(Instant, Detection)>,
     pub(super) coverage: [Coverage; 3],
+    pub(super) observations: Vec<Observation>,
+    pub(super) anticipated: Vec<(Instant, Detection, Vec2)>,
+    pub(super) confirmed: Vec<Confirmation>,
+}
+
+#[derive(Debug)]
+pub(super) struct Confirmation {
+    pub(super) seen: Instant,
+    pub(super) detection: Detection,
+    pub(super) previous: Vec2,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Observation {
+    pub(super) sensor: Sensor,
+    pub(super) seen: Instant,
+    pub(super) tracks: Vec<RadarTrack>,
 }
 
 type Samples = watch::Sender<[Sample; 3]>;
@@ -194,10 +214,96 @@ fn parse_tracks(events: &Value) -> Option<Sample> {
         .filter_map(|value| RadarTrack::deserialize(value).ok())
         .filter(RadarTrack::in_range)
         .collect();
-    Some(Sample { known: objects.len() == tracks.len(), tracks, ..Sample::default() })
+    let delay = event["ts"].as_f64().map_or(Duration::ZERO, |time| {
+        let age = Timestamp::now().as_millisecond() as f64 / 1000.0 - time;
+        Duration::from_secs_f64(if (0.0..=0.5).contains(&age) { age } else { 0.0 })
+    });
+    Some(Sample { known: objects.len() == tracks.len(), tracks, delay, ..Sample::default() })
 }
 
-pub(super) fn subscribe() -> watch::Receiver<Frame> {
+#[derive(Default)]
+struct Movement {
+    reading: Option<Instant>,
+    tracks: BTreeMap<u32, Motion>,
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    position: Vec2,
+    velocity: Vec2,
+    samples: u8,
+    consistent: bool,
+    previous: Option<Vec2>,
+}
+
+impl Movement {
+    fn record(&mut self, sample: &Sample, sensor: Sensor, model: &Model) {
+        if self.reading == sample.seen {
+            return;
+        }
+        let elapsed = sample
+            .seen
+            .zip(self.reading)
+            .map_or(0.0, |(current, previous)| current.saturating_duration_since(previous).as_secs_f32());
+        self.reading = sample.seen;
+        let old = mem::take(&mut self.tracks);
+        for track in &sample.tracks {
+            let raw = vec2(track.x, track.y);
+            let position = model.map(sensor, raw);
+            let next = old.get(&track.id).and_then(|last| {
+                if !(0.12..=2.5).contains(&elapsed) {
+                    return None;
+                }
+                let measured = (position - last.position) / elapsed;
+                if measured.length() > 3.3 {
+                    return None;
+                }
+                let consistent = last.samples >= 2
+                    && measured.dot(last.velocity) > measured.length() * last.velocity.length() * 0.80
+                    && measured.length() >= 0.45
+                    && last.velocity.length() >= 0.45;
+                let velocity = if consistent { last.velocity.lerp(measured, 0.55) } else { measured };
+                Some(Motion {
+                    position,
+                    velocity,
+                    samples: last.samples.saturating_add(1),
+                    consistent,
+                    previous: (elapsed >= 0.35).then_some(last.position),
+                })
+            });
+            self.tracks.insert(
+                track.id,
+                next.unwrap_or(Motion {
+                    position,
+                    velocity: Vec2::ZERO,
+                    samples: 1,
+                    consistent: false,
+                    previous: None,
+                }),
+            );
+        }
+    }
+
+    fn anticipate<'tracks>(
+        &'tracks self,
+        sensor: Sensor,
+        accepted: &'tracks [RadarTrack],
+        delay: Duration,
+    ) -> impl Iterator<Item = (Instant, Detection, Vec2)> + 'tracks {
+        accepted.iter().filter_map(move |track| {
+            let motion = self.tracks.get(&track.id)?;
+            let seen = self.reading?;
+            if !motion.consistent || seen.elapsed() > Duration::from_millis(350) {
+                return None;
+            }
+            let horizon = (0.2 + delay.as_secs_f32()).min(0.45);
+            let position = motion.position + (motion.velocity * horizon).clamp_length_max(0.65);
+            Some((seen, Detection { sensor, position }, motion.position))
+        })
+    }
+}
+
+pub(super) fn subscribe(mut calibration: watch::Receiver<Model>) -> watch::Receiver<Frame> {
     let (samples, mut changes) = watch::channel(Default::default());
     // In `Sensor` order.
     for (index, (key, default)) in [
@@ -214,6 +320,7 @@ pub(super) fn subscribe() -> watch::Receiver<Frame> {
     drop(samples);
     let (latest, updates) = watch::channel(Frame::default());
     tokio::spawn(async move {
+        let mut motion: [Movement; 3] = Default::default();
         loop {
             tokio::select! {
                 result = changes.changed() => if result.is_err() { break },
@@ -222,14 +329,83 @@ pub(super) fn subscribe() -> watch::Receiver<Frame> {
             // Coalesce near-simultaneous radar frames into one animation update.
             sleep(Duration::from_millis(50)).await;
             let samples = changes.borrow_and_update();
-            let (tracks, seen) = fuse(samples.each_ref().map(|sample| (sample.tracks.as_slice(), sample.seen)))
-                .into_iter()
-                .filter_map(|(track, (seen, detection))| Some((track, (seen?, detection))))
-                .unzip();
-            latest.send_replace(Frame { tracks, seen, coverage: samples.each_ref().map(Sample::coverage) });
+            if calibration.has_changed().unwrap_or_default() {
+                motion = Default::default();
+            }
+            let model = calibration.borrow_and_update();
+            let mut accepted: [Vec<RadarTrack>; 3] = Default::default();
+            let mut observations = Vec::new();
+            let mut confirmed = Vec::new();
+            for ((movement, sample), sensor) in motion.iter_mut().zip(samples.iter()).zip(Sensor::ALL) {
+                movement.record(sample, sensor, &model);
+            }
+            for (index, sensor) in Sensor::ALL.into_iter().enumerate() {
+                let sample = &samples[index];
+                if let Some(seen) = sample.seen {
+                    observations.push(Observation { sensor, seen: seen - sample.delay, tracks: sample.tracks.clone() });
+                }
+                accepted[index].extend(
+                    sample
+                        .tracks
+                        .iter()
+                        .filter(|track| {
+                            let raw = vec2(track.x, track.y);
+                            let suspect = model.suspect(sensor, raw);
+                            let required = if suspect { 4 } else { 2 };
+                            motion[index].tracks.get(&track.id).is_some_and(|track| {
+                                track.samples >= required || (!suspect && corroborated(index, track.position, &motion))
+                            })
+                        })
+                        .cloned(),
+                );
+                if let Some(seen) = sample.seen {
+                    confirmed.extend(accepted[index].iter().filter_map(|track| {
+                        let motion = motion[index].tracks.get(&track.id)?;
+                        Some(Confirmation {
+                            seen,
+                            detection: Detection { sensor, position: motion.position },
+                            previous: motion.previous?,
+                        })
+                    }));
+                }
+            }
+            let frames = array::from_fn(|index| (accepted[index].as_slice(), samples[index].seen));
+            let (tracks, seen) = fuse(frames, |sensor, track| {
+                (model.map(sensor, vec2(track.x, track.y)), model.posture(sensor, track.height_bounds()))
+            })
+            .into_iter()
+            .filter_map(|(track, (seen, detection))| Some((track, (seen?, detection))))
+            .unzip();
+            let anticipated = motion
+                .iter()
+                .zip(Sensor::ALL)
+                .zip(&accepted)
+                .flat_map(|((movement, sensor), tracks)| {
+                    movement.anticipate(sensor, tracks, model.delay(sensor) + samples[sensor as usize].delay)
+                })
+                .collect();
+            latest.send_replace(Frame {
+                tracks,
+                seen,
+                observations,
+                anticipated,
+                confirmed,
+                coverage: samples.each_ref().map(Sample::coverage),
+            });
         }
     });
     updates
+}
+
+fn corroborated(index: usize, position: Vec2, motion: &[Movement; 3]) -> bool {
+    motion.iter().enumerate().any(|(other_index, other)| {
+        other_index != index
+            && motion[index]
+                .reading
+                .zip(other.reading)
+                .is_some_and(|(a, b)| a.max(b).duration_since(a.min(b)) <= Duration::from_millis(300))
+            && other.tracks.values().any(|track| track.position.distance_squared(position) <= 0.45 * 0.45)
+    })
 }
 
 #[cfg(test)]
@@ -239,6 +415,28 @@ mod tests {
 
     fn sample(message: &str) -> Option<Sample> {
         if let Packet::Sample(sample) = packet(message) { Some(sample) } else { None }
+    }
+
+    #[test]
+    fn projects_only_after_consistent_motion() {
+        let sensor = Sensor::Lounge;
+        let model = Model::default();
+        let now = Instant::now();
+        let mut movement = Movement::default();
+        for (step, y) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+            let track = RadarTrack { id: 1, y, ..RadarTrack::default() };
+            let sample = Sample {
+                seen: Some(now - Duration::from_secs(2 - step as u64)),
+                tracks: vec![track],
+                ..Sample::default()
+            };
+            movement.record(&sample, sensor, &model);
+            let forecast = movement.anticipate(sensor, &sample.tracks, Duration::ZERO).next();
+            assert_eq!(forecast.is_some(), step == 2);
+            if let Some((_, detection, current)) = forecast {
+                assert!(detection.position.abs_diff_eq(current + sensor.mount().forward() * 0.2, 0.001));
+            }
+        }
     }
 
     #[test]

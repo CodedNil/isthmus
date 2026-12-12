@@ -157,6 +157,7 @@ pub(super) fn shade(
         (2, front_weight)
     };
     let mut highlight = Vec3::ZERO;
+    #[cfg(not(feature = "android"))]
     let view = (-lean).extend(1.0).normalize();
     for index in 0..4 {
         let mut surface = match index {
@@ -174,6 +175,9 @@ pub(super) fn shade(
         }
         let mut irradiance = Vec3::ZERO;
         if glossy || surface.response.max_element() > 0.0 {
+            #[cfg(feature = "android")]
+            let (direct, specular) = (Vec3::ZERO, Vec3::ZERO);
+            #[cfg(not(feature = "android"))]
             let (direct, specular) = lights.illuminate::<true>(surface, view);
             let height = surface.height / HEIGHT_SCALE + surface.normal.z * 0.004;
             let bounce = if surface.thin_cap || surface.normal.z == 0.0 {

@@ -42,10 +42,7 @@ rec {
         ;
       # Lares for Android: the same nightly with the Android standard library, and an SDK with the NDK.
       androidRust = rust.override {
-        targets = [
-          "aarch64-linux-android"
-          "x86_64-linux-android"
-        ];
+        targets = [ "aarch64-linux-android" ];
       };
       androidPkgs = import nixpkgs {
         inherit system;
@@ -59,11 +56,6 @@ rec {
         buildToolsVersions = [ "35.0.0" ];
         includeNDK = true;
         ndkVersions = [ "27.2.12479018" ];
-        # An x86_64 emulator image, to run the APK on this machine.
-        includeEmulator = true;
-        includeSystemImages = true;
-        systemImageTypes = [ "google_apis" ];
-        abiVersions = [ "x86_64" ];
       };
     in
     {
@@ -101,7 +93,7 @@ rec {
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
         };
 
-        # `nix develop .#android`, then `just apk`.
+        # Also entered automatically by `just laresapk`.
         android = pkgs.mkShell {
           name = "isthmus-android";
           packages = [

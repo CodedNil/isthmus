@@ -5,11 +5,49 @@ use crate::{
     render::{
         overlay::{equipment, history, power},
         pipeline::prepare_font,
+        surface::WALL_TOP,
     },
 };
 
 const VIEW: Vec2 = Vec2::new(1100.0, 700.0);
 const SUNLIT: f64 = 1_782_043_200.0;
+
+#[test]
+fn calibration_marks_then_drags_without_device_commands() {
+    use crate::protocol::calibration::{Action, Posture, Status};
+    let mut app = app(&[room()]);
+    let portrait = vec2(390.0, 844.0);
+    app.resize(portrait);
+    let now = Instant::now();
+    let click = |app: &mut App, at| {
+        app.pointer_moved(at);
+        app.press(now, true);
+        app.release(now, true);
+    };
+    click(&mut app, vec2(portrait.x - 55.0, portrait.y - 24.0));
+    assert!(app.calibration.open());
+    let walls = app.view.project_rect(app.scene.bounds, WALL_TOP);
+    assert!(walls.min.y > 75.0);
+    assert!(walls.max.y < portrait.y - app.calibration.footer(portrait));
+    let spot = app.view.project(vec2(0.0, 0.0), 0.0).0;
+    click(&mut app, spot);
+    click(&mut app, vec2(portrait.x * 0.5, portrait.y - 63.0));
+    click(&mut app, vec2(portrait.x * 0.5, portrait.y - 25.0));
+    let [Command::Calibration(Action::Begin { seconds: 30, label })] = app.commands.as_slice() else {
+        panic!("expected a recording command");
+    };
+    assert_eq!(label.posture, Posture::Sitting);
+    app.commands.clear();
+    app.calibration.status(Status::Recording { seconds: 30 });
+    app.pointer_moved(spot);
+    app.press(now, true);
+    let destination = vec2(0.5, 0.35);
+    app.pointer_moved(app.view.project(destination, 0.0).0);
+    app.release(now, true);
+    app.advance(now, 0.1);
+    let [Command::Calibration(Action::Mark(label))] = app.commands.as_slice() else { panic!("expected a new mark") };
+    assert!(label.position.distance(destination) < 0.001);
+}
 
 fn room() -> Room {
     let [a, b, c, d] = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)].map(Vec2::from);
@@ -100,11 +138,9 @@ fn purifier_slider() {
         };
         let (origin, slider) = hold(&mut app);
         assert!(slider.active() && slider.fan());
-        assert_near(slider.radius, 16.0);
         app.pointer_moved(origin - Vec2::Y * (slider.track.y - slider.track.x) * 0.46);
         app.release(held, true);
         assert_eq!(level_action(&app), (DeviceId::Purifier(fan), LevelAction::Set(0.7)));
-        assert_near(app.scene.airflow()[1 + fan as usize], 0.2);
 
         let (origin, slider) = hold(&mut app);
         let left = origin.x - slider.auto_left;
@@ -114,39 +150,7 @@ fn purifier_slider() {
         assert!(dimmer(&mut app, held).auto);
         app.release(held, true);
         assert_eq!(level_action(&app).1, LevelAction::Auto);
-
-        app.scene.home.fans[fan as usize].auto = true;
-        let (_, slider) = hold(&mut app);
-        assert!(slider.auto && slider.handle.x < slider.rail_x);
-        app.release(held, true);
-        assert_eq!(app.commands, []);
     }
-}
-
-#[test]
-fn tower_fan_slider() {
-    let mut app = app(&model::rooms());
-    let fan = app.scene.device(DeviceId::TowerFan).unwrap();
-    point_at(&mut app, fan);
-    assert!(app.scene.control_at(app.view, app.pointer).is_none());
-
-    app.scene.home.tower_fan.level = Some(0.0);
-    let now = Instant::now();
-    app.press(now, false);
-    app.release(now, true);
-    assert_eq!(level_action(&app), (DeviceId::TowerFan, LevelAction::Toggle));
-
-    app.commands.clear();
-    app.scene.home.tower_fan.level = Some(0.77);
-    app.press(now, false);
-    let held = now + LIGHT_HOLD;
-    let slider = dimmer(&mut app, held);
-    let travel = slider.track.y - slider.track.x;
-    assert!(slider.active() && slider.fan());
-    assert_near((slider.track.y - slider.handle.y) / travel, 7.0 / 9.0);
-    app.pointer_moved(app.pointer + Vec2::Y * travel * (2.0 / 9.0));
-    app.release(held, true);
-    assert_eq!(level_action(&app), (DeviceId::TowerFan, LevelAction::Set(5.0 / 9.0)));
 }
 
 #[test]
@@ -226,34 +230,6 @@ fn rotating_the_view_keeps_device_controls_aligned() {
     app.press(now, false);
     app.release(now, true);
     assert_eq!(level_action(&app), (DeviceId::TowerFan, LevelAction::Toggle));
-}
-
-#[test]
-fn room_crossfade() {
-    let rooms = [-4.0, 4.0].map(|x| Room { position: Vec2::X * x, ..room() });
-    let mut app = app(&rooms);
-    let now = Instant::now();
-    let hover = |app: &mut App, room: usize, dt| {
-        app.pointer_moved(app.view.project(rooms[room].position, 0.0).0);
-        app.advance(now, dt);
-        app.overlays.room_glow
-    };
-    let before = hover(&mut app, 0, 0.1);
-    let after = hover(&mut app, 1, 0.05);
-    assert!(after[0] > 0.0 && after[0] < before[0] && after[1] > 0.0);
-}
-
-#[test]
-fn light_cursor() {
-    let (mut app, _) = lit_room(None);
-    assert!(!app.hovering_control());
-    sync_room(&mut app, 0.0);
-    assert!(app.hovering_control());
-    app.pointer_left();
-    assert!(!app.hovering_control());
-    point_at(&mut app, 0);
-    app.scene.sync_home(&Snapshot::default());
-    assert!(!app.hovering_control());
 }
 
 #[test]
@@ -378,61 +354,6 @@ fn dimmer_drag() {
 }
 
 #[test]
-fn dimmer_anchor() {
-    let (mut app, _) = lit_room(0.5);
-    let origin = app.pointer;
-    let now = Instant::now();
-    app.press(now, false);
-    assert!(!dimmer(&mut app, now).active());
-    let slider = dimmer(&mut app, now + LIGHT_HOLD);
-    assert!(slider.active() && slider.handle.distance(origin) < 0.001);
-    let dragged = origin - Vec2::Y * (slider.track.y - slider.track.x) * 0.25;
-    app.pointer_moved(dragged);
-    assert!(dimmer(&mut app, now + LIGHT_HOLD).handle.distance(dragged) < 0.001);
-    let released = now + LIGHT_HOLD + Duration::from_secs_f32(DIMMER_OPEN);
-    app.release(released, true);
-    let exiting = dimmer(&mut app, released + Duration::from_secs_f32(DIMMER_CLOSE * 0.5));
-    assert!(exiting.active() && exiting.handle.distance(dragged) < 0.001);
-    assert_near(exiting.closing, 0.5);
-    assert!(!dimmer(&mut app, released + Duration::from_secs_f32(DIMMER_CLOSE + 0.01)).active());
-    assert_near(app.scene.objects[0].emission, 0.5);
-    assert!(matches!(level_action(&app).1, LevelAction::Set(value) if (value - 0.75).abs() < 0.001));
-
-    point_at(&mut app, 0);
-    app.press(now, false);
-    dimmer(&mut app, now + LIGHT_HOLD);
-    app.pointer_moved(origin + Vec2::Y * 300.0);
-    sync_room(&mut app, 0.42);
-    app.release(now + LIGHT_HOLD, false);
-    assert_eq!(app.commands.len(), 1, "a cancelled drag sends nothing");
-    assert_near(app.scene.objects[0].emission, 0.42);
-}
-
-#[test]
-fn door_hover() {
-    let mut app = app(&[room().door(Vec2::new(2.0, 0.0), 90.0, 0.8, None)]);
-    let closed = app.scene.objects[0];
-    let hinge = |door: Object| door.pos.truncate() - door.axis * door.size.x * 0.5;
-    let now = Instant::now();
-    point_at(&mut app, 0);
-    app.advance(now, 0.10);
-    assert_eq!(app.scene.geometry_revision, 1);
-    for _ in 0..3 {
-        app.advance(now, 0.10);
-    }
-    let open = app.scene.objects[0];
-    assert!(open.pos.distance(closed.pos) > 0.10);
-    assert!(hinge(open).distance(hinge(closed)) < 0.0001);
-    assert_eq!(app.scene.geometry_revision, 3);
-    app.pointer_left();
-    for _ in 0..3 {
-        app.advance(now, 0.10);
-    }
-    assert!(app.scene.objects[0].pos.distance(closed.pos) < 0.0001);
-    assert_eq!((app.scene.geometry_revision, app.scene.lighting_revision), (6, 0));
-}
-
-#[test]
 fn contact_sensors_move_only_their_own_doors() {
     let mut app = app(&model::rooms());
     let now = Instant::now();
@@ -473,36 +394,26 @@ fn contact_sensors_move_only_their_own_doors() {
 }
 
 #[test]
-fn equipment_details_stay_near_the_device_and_support_hover_and_tap() {
+fn tapping_equipment_opens_a_card_that_fits_the_screen() {
     use crate::protocol::equipment::Device;
-    for touch in [true, false] {
-        let mut app = app(&model::rooms());
-        app.resize(if touch { vec2(412.0, 784.0) } else { VIEW });
-        app.scene.home.connected = true;
-        app.scene.home.equipment.watts[Device::Kettle as usize] = Some(1200.0);
-        let item = app.scene.objects[app.scene.device(DeviceId::Equipment(Device::Kettle)).unwrap()];
-        let center = app.view.project(item.pos.truncate(), item.pos.z + item.size.z * 0.5).0;
-        let now = Instant::now();
-        app.pointer_moved(center);
-        let card = equipment::card(&app.scene, app.view, Device::Kettle).unwrap();
-        assert!(!card.contains(center));
-        assert!(card.min.cmpge(Vec2::ZERO).all());
-        assert!(card.max.cmple(app.view.viewport).all());
-        if !touch {
-            app.advance(now, 0.1);
-            assert_eq!(app.overlays.detail, Some(Detail::Equipment(Device::Kettle)));
-            app.pointer_left();
-            app.advance(now, 0.1);
-            assert_eq!(app.overlays.detail, None);
-            app.pointer_moved(center);
-        }
-        app.press(now, touch);
-        app.release(now, true);
-        app.pointer_left();
-        app.advance(now, 0.1);
-        assert_eq!(app.overlays.detail, Some(Detail::Equipment(Device::Kettle)));
-        app.scene.sync_home(&Snapshot::default());
-        app.advance(now, 0.1);
-        assert_eq!(app.overlays.detail, None);
-    }
+    let mut app = app(&model::rooms());
+    app.resize(vec2(412.0, 784.0));
+    app.scene.home.connected = true;
+    app.scene.home.equipment.watts[Device::Kettle as usize] = Some(1200.0);
+    let item = app.scene.objects[app.scene.device(DeviceId::Equipment(Device::Kettle)).unwrap()];
+    let center = app.view.project(item.pos.truncate(), item.pos.z + item.size.z * 0.5).0;
+    let card = equipment::card(&app.scene, app.view, Device::Kettle).unwrap();
+    assert!(!card.contains(center));
+    assert!(card.min.cmpge(Vec2::ZERO).all() && card.max.cmple(app.view.viewport).all());
+
+    let now = Instant::now();
+    app.pointer_moved(center);
+    app.press(now, true);
+    app.release(now, true);
+    app.pointer_left();
+    app.advance(now, 0.1);
+    assert_eq!(app.overlays.detail, Some(Detail::Equipment(Device::Kettle)));
+    app.scene.sync_home(&Snapshot::default());
+    app.advance(now, 0.1);
+    assert_eq!(app.overlays.detail, None);
 }

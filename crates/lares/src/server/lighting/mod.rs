@@ -148,11 +148,19 @@ fn ramp(minute: u16, low: u8, high: u8) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reading {
     Occupied(Instant),
+    Confirmed(Instant),
+    Anticipated(Instant),
     Empty,
     Unknown,
 }
 
-fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Reading, Option<Detection>); 5] {
+fn readings(
+    frame: &Frame,
+    origin: Vec2,
+    since: Instant,
+    now: Instant,
+    bedroom_open: bool,
+) -> [(Reading, Option<Detection>); 5] {
     let mut occupied = [None; 5];
     for (track, &(seen, detection)) in frame.tracks.iter().zip(&frame.seen) {
         if now.saturating_duration_since(seen) < STALE
@@ -164,14 +172,51 @@ fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Read
             }
         }
     }
-    ZONES.map(|zone| match occupied[zone as usize] {
+    let mut readings = ZONES.map(|zone| match occupied[zone as usize] {
         Some((seen, detection)) if seen >= since => (Reading::Occupied(seen), Some(detection)),
         None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => {
             (Reading::Empty, None)
         }
         // Positions from before this HA connection aren't an entry or vacancy.
         Some(_) | None => (Reading::Unknown, None),
-    })
+    });
+    let zone_at = |point| LightGroup::locate(origin + point * vec2(1.0, -1.0));
+    for item in &frame.confirmed {
+        if let Some(zone) = zone_at(item.detection.position)
+            && zone_at(item.previous) == Some(zone)
+            && matches!(readings[zone as usize].0, Reading::Occupied(at) if at == item.seen)
+        {
+            readings[zone as usize] = (Reading::Confirmed(item.seen), Some(item.detection));
+        }
+    }
+    let world = |point| origin + point * vec2(1.0, -1.0);
+    for &(seen, detection, previous) in &frame.anticipated {
+        if seen >= since
+            && now.saturating_duration_since(seen) <= Duration::from_millis(300)
+            && let Some(zone) = predicted_zone(world(previous), world(detection.position), bedroom_open)
+            && !matches!(readings[zone as usize].0, Reading::Occupied(_) | Reading::Confirmed(_))
+        {
+            readings[zone as usize] = (Reading::Anticipated(seen), Some(detection));
+        }
+    }
+    readings
+}
+
+// Only use forecasts through openings when deciding to switch on a different room.
+fn predicted_zone(from: Vec2, to: Vec2, bedroom_open: bool) -> Option<LightGroup> {
+    let crosses = |axis: usize, boundary: f32, span: [f32; 2]| {
+        let progress = (boundary - from[axis]) / (to[axis] - from[axis]);
+        (0.0..=1.0).contains(&progress) && (span[0]..=span[1]).contains(&from.lerp(to, progress)[1 - axis])
+    };
+    let allowed = match (RoomId::at(from)?, RoomId::at(to)?) {
+        (RoomId::Hall, RoomId::Bedroom) | (RoomId::Bedroom, RoomId::Hall) => {
+            bedroom_open && crosses(0, 3.60, [0.10, 0.72])
+        }
+        (RoomId::Hall, RoomId::Lounge) | (RoomId::Lounge, RoomId::Hall) => crosses(1, -0.05, [-0.78, 0.18]),
+        (RoomId::Kitchen, RoomId::Lounge) | (RoomId::Lounge, RoomId::Kitchen) => crosses(1, -0.05, [-5.10, -3.10]),
+        _ => false,
+    };
+    allowed.then(|| LightGroup::locate(to)).flatten()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,9 +279,12 @@ impl Visit {
         if matches!(self.manual, Manual::OnUntil(until) if now >= until) {
             self.manual = Manual::Auto;
         }
-        if let Reading::Occupied(seen) = reading {
+        if let Reading::Occupied(seen) | Reading::Confirmed(seen) | Reading::Anticipated(seen) = reading {
             self.absent_since = None;
-            if !self.occupied && seen.saturating_duration_since(*self.first_hit.get_or_insert(seen)) >= ARRIVAL {
+            if !self.occupied
+                && (matches!(reading, Reading::Confirmed(_) | Reading::Anticipated(_))
+                    || seen.saturating_duration_since(*self.first_hit.get_or_insert(seen)) >= ARRIVAL)
+            {
                 self.occupied = true;
                 self.scene = entry_scene();
                 self.attempt = None;

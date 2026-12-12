@@ -14,10 +14,11 @@ use isthmus::{
     glam::{Vec2, Vec3, Vec4, Vec4Swizzles as _},
     vk::{PhysicalDeviceProperties, PhysicalDeviceType},
 };
+#[cfg(not(target_os = "android"))]
+use std::net::SocketAddr;
 use std::{
     error::Error,
     f32::consts::TAU,
-    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -25,9 +26,10 @@ use std::{
 use tokio::sync::watch;
 
 const ANIMATION_TICK_MS: u64 = 42;
+const INTERACTION_TICK_MS: u64 = if cfg!(target_os = "android") { 16 } else { 8 };
 
 /// What a frame was drawn from, except for the clocks of its ambient animations.
-type FrameStamp = (Globals, Overlays, [u64; 2]);
+type FrameStamp = (Globals, Overlays, [u64; 3]);
 
 pub struct Runtime {
     pub app: App,
@@ -40,6 +42,8 @@ pub struct Runtime {
     animation_started: Instant,
     airflow_phase: Vec3,
     last_rendered: Option<(FrameStamp, u64)>,
+    #[cfg(target_os = "android")]
+    setup_frame: Option<(u64, [u32; 2])>,
     last_frame: Instant,
 }
 
@@ -72,13 +76,22 @@ impl Runtime {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn new(
         window: impl Window,
         size: [u32; 2],
         cache: Option<PathBuf>,
         local: Option<SocketAddr>,
     ) -> Result<Self, Box<dyn Error>> {
-        let mut connection = connection::subscribe(local);
+        Self::with_connection(window, size, cache, connection::subscribe(local))
+    }
+
+    pub fn with_connection(
+        window: impl Window,
+        size: [u32; 2],
+        cache: Option<PathBuf>,
+        mut connection: connection::Connection,
+    ) -> Result<Self, Box<dyn Error>> {
         let mut weather = forecast::subscribe();
         let accepts = |adapter: &PhysicalDeviceProperties| {
             matches!(adapter.device_type, PhysicalDeviceType::DISCRETE_GPU | PhysicalDeviceType::INTEGRATED_GPU)
@@ -105,8 +118,71 @@ impl Runtime {
             animation_started: now,
             airflow_phase: Vec3::ZERO,
             last_rendered: None,
+            #[cfg(target_os = "android")]
+            setup_frame: None,
             last_frame: now,
         })
+    }
+
+    #[cfg(target_os = "android")]
+    pub const fn connection(&mut self) -> &mut connection::Connection {
+        &mut self.connection
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn ready(&mut self) -> Result<bool, RenderError> {
+        self.gpu.pipelines_ready()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn ready_to_draw(&mut self) -> bool {
+        if !self.wait().is_zero() {
+            return false;
+        }
+        if self.gpu.frame_pending() {
+            // Keep polling touch without queuing another frame behind unfinished lighting work.
+            self.next_frame = Instant::now() + Duration::from_millis(4);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn draw_setup(
+        &mut self,
+        size: [u32; 2],
+        setup: Option<&super::platform::ServerSetup>,
+    ) -> Result<(), RenderError> {
+        let stamp = (setup.map_or(0, |setup| setup.revision + 1), size);
+        self.next_frame = Instant::now() + Duration::from_millis(100);
+        if self.setup_frame == Some(stamp) {
+            return Ok(());
+        }
+        let viewport = Vec2::from_array(size.map(|pixels| pixels as f32));
+        self.gpu.resize(self.surface, size);
+        let globals = Globals {
+            camera: self.app.view,
+            sun: self.app.scene.sun,
+            weather: WeatherCondition::default(),
+            weather_time: 0.0,
+        };
+        self.gpu.render(|render| {
+            render.surface("Server setup", self.surface, viewport, globals, |mut frame| {
+                if let Some(setup) = setup {
+                    setup.draw(&mut frame, viewport);
+                } else {
+                    use crate::render::overlay::{draw_text, fit_line};
+                    draw_text(
+                        &mut frame,
+                        fit_line("Opening floor plan…", 32.0, 680.0, viewport.x * 0.85).centered(viewport * 0.5),
+                        Vec4::splat(0.94),
+                    );
+                }
+            });
+        })?;
+        self.last_rendered = None;
+        self.setup_frame = Some(stamp);
+        Ok(())
     }
 
     /// Returns whether the frame finished without a GPU recovery.
@@ -116,6 +192,10 @@ impl Runtime {
         size: [u32; 2],
         prepare: impl FnOnce(),
     ) -> Result<bool, Box<dyn Error>> {
+        #[cfg(target_os = "android")]
+        {
+            self.setup_frame = None;
+        }
         let started = Instant::now();
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
@@ -127,6 +207,7 @@ impl Runtime {
         let mut changed = app.scene.advance_lights(elapsed);
         changed |= consume(&mut self.connection.home, |snapshot| app.scene.sync_home(snapshot));
         changed |= consume(&mut self.connection.history, |history| app.scene.sync_history(history));
+        changed |= consume(&mut self.connection.calibration, |status| app.calibration.status(status.clone()));
         changed |= consume(&mut self.weather, |forecast| app.scene.forecast.clone_from(forecast));
         changed |= app.presence.advance();
         app.scene.update_time(utc_now());
@@ -152,10 +233,14 @@ impl Runtime {
             if animated { (started - self.animation_started).as_millis() as u64 / ANIMATION_TICK_MS } else { 0 };
 
         let globals = Globals { camera, sun: app.scene.sun, weather, weather_time: 0.0 };
-        let stamp = (globals, app.overlays, [app.scene.geometry_revision, app.scene.lighting_revision]);
+        let stamp = (globals, app.overlays, [
+            app.scene.geometry_revision,
+            app.scene.lighting_revision,
+            app.calibration.revision,
+        ]);
         changed |= self.last_rendered.as_ref().is_none_or(|(last, _)| *last != stamp);
         let next_frame = if changed {
-            started + Duration::from_millis(8)
+            started + Duration::from_millis(INTERACTION_TICK_MS)
         } else if animated {
             self.animation_started + Duration::from_millis((animation_tick + 1) * ANIMATION_TICK_MS)
         } else {
@@ -169,7 +254,15 @@ impl Runtime {
         prepare();
         let globals = Globals { weather_time: animation_tick as f32 * tick.as_secs_f32(), ..globals };
         let overlays = Overlays { airflow_phase: self.airflow_phase, ..app.overlays };
-        match self.view.record(&mut self.gpu, globals, &app.scene, &overlays, &app.presence.ghosts, self.surface) {
+        match self.view.record(
+            &mut self.gpu,
+            globals,
+            &app.scene,
+            &overlays,
+            &app.presence.ghosts,
+            self.surface,
+            &app.calibration,
+        ) {
             Ok(()) => {
                 self.last_rendered = Some((stamp, animation_tick));
                 return Ok(true);
@@ -178,7 +271,10 @@ impl Runtime {
                 self.gpu.remove_surface(self.surface);
                 self.surface = self.gpu.add_surface(window.clone(), size)?;
             }
-            Err(RenderError::Gpu(_) | RenderError::DeviceLost(_)) => self.gpu.recover()?,
+            Err(RenderError::Gpu(_) | RenderError::DeviceLost(_)) => {
+                self.gpu.recover()?;
+                self.view.invalidate();
+            }
             Err(error) => return Err(error.into()),
         }
         self.last_rendered = None;
