@@ -3,6 +3,8 @@
 
 #[cfg(not(target_os = "android"))]
 use {std::error::Error, tokio::runtime::Builder};
+#[cfg(all(not(target_os = "android"), feature = "client", feature = "server"))]
+use {std::net::Ipv4Addr, tokio::net::TcpListener};
 
 #[cfg(feature = "client")]
 mod client;
@@ -32,18 +34,25 @@ pub fn run(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
         return Ok(runtime.block_on(server::list_lights())?);
     }
     #[cfg(feature = "server")]
-    if mode != Some("--client") {
-        let listener = runtime.block_on(server::bind())?;
-        if mode == Some("--server") || !cfg!(feature = "client") {
-            return Ok(runtime.block_on(server::serve(listener))?);
-        }
+    if mode == Some("--server") || !cfg!(feature = "client") {
+        return Ok(runtime.block_on(async { server::serve(server::bind().await?).await })?);
+    }
+    #[cfg(all(feature = "client", feature = "server"))]
+    let local = if mode == Some("--client") {
+        None
+    } else {
+        let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+        let address = listener.local_addr()?;
         runtime.spawn(async move {
             if let Err(error) = server::serve(listener).await {
                 tracing::error!(%error, "Lares server stopped");
             }
         });
-    }
+        Some(address)
+    };
+    #[cfg(all(feature = "client", not(feature = "server")))]
+    let local = None;
     #[cfg(feature = "client")]
-    client::platform::wayland::run(runtime.handle())?;
+    client::platform::wayland::run(runtime.handle(), local)?;
     Ok(())
 }

@@ -61,7 +61,7 @@ getrandom = "0.4.4"
 hex = "0.4.3"
 prost = "0.14.6"
 prost-types = "0.14.6"
-roxmltree = "0.21.2"
+roxmltree = "0.21.3"
 sha2 = "0.11.3"
 tempfile.workspace = true
 

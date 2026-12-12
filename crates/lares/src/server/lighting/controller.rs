@@ -122,7 +122,7 @@ impl Lighting {
     }
 
     pub(in crate::server) fn load_state(&mut self, path: PathBuf) {
-        let store = Store::open(path);
+        let Some(store) = Store::open(path) else { return };
         let saved = store.saved();
         for (entries, mut saved) in self.history.entries.iter_mut().zip(saved.history) {
             saved.truncate(LIGHT_HISTORY_LIMIT);

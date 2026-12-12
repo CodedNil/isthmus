@@ -7,6 +7,7 @@ use std::{
     env,
     error::Error,
     fs,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, mpsc::TrySendError},
     time::Duration,
@@ -66,7 +67,7 @@ macro_rules! dispatch {
 mod input;
 
 /// Runs the client on the calling thread using a background Tokio executor for network I/O.
-pub fn run(background: &Handle) -> Result<(), Box<dyn Error>> {
+pub fn run(background: &Handle, local: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
     let _entered = background.enter();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init::<Wayland>(&connection)?;
@@ -103,6 +104,7 @@ pub fn run(background: &Handle) -> Result<(), Box<dyn Error>> {
         window: Arc::new(WaylandWindow::new(wl)),
         shell: Shell { surface, toplevel, scaling, decoration },
         runtime: None,
+        local,
         light_ready,
         input: Input { cursors: globals.bind(&queue, 1..=1, ()).ok(), ..Input::default() },
         logical: [1280, 800],
@@ -157,6 +159,7 @@ impl Drop for Shell {
 
 struct Wayland {
     runtime: Option<Runtime>,
+    local: Option<SocketAddr>,
     light_ready: channel::SyncSender<()>,
     shell: Shell,
     input: Input,
@@ -223,7 +226,7 @@ impl Wayland {
         let runtime = if let Some(runtime) = &mut self.runtime {
             runtime
         } else {
-            let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache())?;
+            let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache(), self.local)?;
             let (mut home, mut history) = runtime.home_updates();
             let ready = self.light_ready.clone();
             tokio::spawn(async move {

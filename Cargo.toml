@@ -39,7 +39,7 @@ futures-util = { version = "0.3.34", default-features = false, features = [
     "sink",
     "std",
 ] }
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.54.2", features = [
     "macros",
     "net",
     "rt-multi-thread",

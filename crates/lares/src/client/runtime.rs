@@ -17,6 +17,7 @@ use isthmus::{
 use std::{
     error::Error,
     f32::consts::TAU,
+    net::SocketAddr,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -71,8 +72,13 @@ impl Runtime {
         }
     }
 
-    pub fn new(window: impl Window, size: [u32; 2], cache: Option<PathBuf>) -> Result<Self, Box<dyn Error>> {
-        let mut connection = connection::subscribe();
+    pub fn new(
+        window: impl Window,
+        size: [u32; 2],
+        cache: Option<PathBuf>,
+        local: Option<SocketAddr>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut connection = connection::subscribe(local);
         let mut weather = forecast::subscribe();
         let accepts = |adapter: &PhysicalDeviceProperties| {
             matches!(adapter.device_type, PhysicalDeviceType::DISCRETE_GPU | PhysicalDeviceType::INTEGRATED_GPU)

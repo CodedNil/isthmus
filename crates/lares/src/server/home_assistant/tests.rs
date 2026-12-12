@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     protocol::{
-        AirMetric, AirMonitor, EnergyReadings, Fan, Heater, HistorySample, LightGroup::Kitchen, POWER_BUCKETS,
+        AirMetric, AirMonitor, Door, EnergyReadings, Fan, Heater, HistorySample, LightGroup::Kitchen, POWER_BUCKETS,
         Purifier, Snapshot, Update, decode, equipment::RECENT_POWER_MINUTES, tracks::Track,
     },
     server::serve_with,
@@ -117,6 +117,10 @@ async fn home_bridge() {
                     {"entity_id": "sensor.smart_meter_electricity_cost_today", "state": "7.71"},
                     {"entity_id": "sensor.recycling_bin_days", "state": "2"},
                     {"entity_id": "sensor.black_bin_days", "state": "9"},
+                    {"entity_id": Door::Entrance.entity(), "state": "off"},
+                    {"entity_id": Door::Bedroom.entity(), "state": "on"},
+                    {"entity_id": Door::Bathroom.entity(), "state": "off"},
+                    {"entity_id": Door::Ensuite.entity(), "state": "unavailable"},
                     {"entity_id": HEATER_METER, "state": "0.6"},
                     {"entity_id": HEATER_SWITCH, "state": "on"}
                 ]),
@@ -162,6 +166,10 @@ async fn home_bridge() {
             result(&mut peer, 5, Value::Null).await;
             event(&mut peer, "light.kitchen", json!("on")).await;
             pending_seen.await.unwrap();
+            event(&mut peer, Door::Entrance.entity(), json!("on")).await;
+            event(&mut peer, Door::Bedroom.entity(), json!("off")).await;
+            event(&mut peer, Door::Bathroom.entity(), json!("unavailable")).await;
+            event(&mut peer, Door::Ensuite.entity(), json!("on")).await;
             event(&mut peer, HEATER_METER, json!("861")).await;
             event(&mut peer, "sensor.recycling_bin_days", json!("0")).await;
             event(&mut peer, "sensor.black_bin_days", json!("unavailable")).await;
@@ -263,6 +271,7 @@ async fn home_bridge() {
         assert_eq!(initial.energy, energy);
         assert_eq!(initial.heater, Heater { powered: true, watts: Some(0.6) });
         assert_eq!(initial.bin_days, [Some(2), Some(9)]);
+        assert_eq!(initial.doors_open, [Some(false), Some(true), Some(false), None]);
         let lounge = Fan { level: Some(0.6), auto: true, replace_filter: true };
         assert_eq!(initial.fans, [lounge, Fan { level: Some(0.0), ..Fan::default() }]);
         let sample = |time, value| HistorySample { time, value };
@@ -297,6 +306,7 @@ async fn home_bridge() {
         assert_eq!(changed.energy.watts, Some(409.0));
         assert_eq!(changed.heater.watts, Some(861.0));
         assert_eq!(changed.bin_days, [Some(0), None]);
+        assert_eq!(changed.doors_open, [Some(true), Some(false), None, Some(true)]);
         command(&mut client, kitchen, LevelAction::Toggle).await;
         client.frame(&Command::StopHeater).await.unwrap();
         client.frame(&Command::StopHeater).await.unwrap();

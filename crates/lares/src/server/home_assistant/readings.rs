@@ -3,7 +3,7 @@
 use super::{HEATER_METER, HEATER_SWITCH, HISTORY_WINDOW, POWER_ENTITY, event::EntityState};
 use crate::{
     protocol::{
-        AirMetric, AirSensor, Fan, Heater, History, HistorySample, Light, POWER_BUCKETS, Purifier, TOWER_FAN,
+        AirMetric, AirSensor, Door, Fan, Heater, History, HistorySample, Light, POWER_BUCKETS, Purifier, TOWER_FAN,
         equipment::{Device, RECENT_POWER_MINUTES},
     },
     server::home::Home,
@@ -130,6 +130,9 @@ pub(super) fn apply_state(
     }
     let snapshot = &mut home.snapshot;
     let value = state.value;
+    if let Some(door) = Door::ALL.into_iter().find(|door| door.entity() == entity) {
+        return replace(&mut snapshot.doors_open[door as usize], state.power());
+    }
     let on = value == Some("on");
     let attributes = state.attributes;
     let mut oscillation_changed = false;

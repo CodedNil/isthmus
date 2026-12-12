@@ -3,9 +3,10 @@ use crate::protocol::{
     socket::Socket,
     tracks::{Detection, RadarTrack, Track, fuse},
 };
+use jiff::Timestamp;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
-use std::{env, time::Duration};
+use std::{env, process, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, interval, sleep, timeout},
@@ -94,6 +95,8 @@ async fn run(authority: String, index: usize, latest: Samples) {
 async fn stream(authority: &str, index: usize, latest: &Samples) -> Option<()> {
     let url = format!("ws://{authority}/rpc");
     let mut socket = timeout(Duration::from_secs(4), Socket::connect(&url, None)).await.ok()?.ok()?;
+    // Shelly sends notifications to only one socket for a given RPC source name.
+    let source = format!("lares-{}-{}", process::id(), Timestamp::now().as_nanosecond());
     let mut renew = interval(RENEW);
     let mut watchdog = interval(Duration::from_secs(1));
     let mut last_evidence = Instant::now();
@@ -103,7 +106,7 @@ async fn stream(authority: &str, index: usize, latest: &Samples) -> Option<()> {
         let text = tokio::select! {
             _ = renew.tick() => {
                 requested_at = Instant::now();
-                socket.json(&json!({"id": 1, "src": "lares", "method": "Presence.LiveTrack"})).await.ok()?;
+                socket.json(&json!({"id": 1, "src": source, "method": "Presence.LiveTrack"})).await.ok()?;
                 continue;
             }
             _ = watchdog.tick() => {

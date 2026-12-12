@@ -1,7 +1,7 @@
 //! Collection-date labels and manual lighting lock indicators.
 use super::{Frame, draw_text};
 use crate::{
-    protocol::{DeviceId, LightGroup, LightOverride},
+    protocol::{DeviceId, LightOverride},
     render::{
         geometry::camera::Perspective,
         scene::Scene,
@@ -25,9 +25,10 @@ pub fn overrides(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective) {
     if !scene.home.connected {
         return;
     }
-    for (group, state) in LightGroup::ALL.into_iter().zip(scene.home.light_overrides) {
-        let Some(state) = state else { continue };
-        let Some(fixture) = scene.device(DeviceId::Light(group)) else { continue };
+    for fixture in scene.light_fixtures() {
+        let Some(state) = scene.bulb_group(fixture).and_then(|group| scene.home.light_overrides[group as usize]) else {
+            continue;
+        };
         let (light, radius) = scene.marker(camera, fixture);
         let size: f32 = (radius * 1.15).clamp(6.5, 10.0);
         let center: Vec2 = light + vec2(1.0, -1.0) * (radius * 0.72 + size * 0.52);

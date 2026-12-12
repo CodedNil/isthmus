@@ -100,7 +100,7 @@ impl App {
         }
     }
 
-    /// Animates everything that responds to the pointer.
+    /// Advances moving objects and overlays.
     pub fn advance(&mut self, now: Instant, dt: f32) {
         self.advance_slider(now);
         let pointer = (self.hovering && !self.is_pressing()).then_some(self.pointer);

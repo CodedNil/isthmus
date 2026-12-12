@@ -26,21 +26,23 @@ mod home_assistant;
 mod lighting;
 mod radar;
 
+const STATE_FILE: &str = "state.postcard";
+
 pub async fn bind() -> io::Result<TcpListener> {
     TcpListener::bind(env::var("LARES_LISTEN_ADDR").as_deref().unwrap_or(LOCAL_ADDRESS)).await
 }
 
-fn lighting_state_path() -> Option<PathBuf> {
+fn state_path() -> Option<PathBuf> {
     if let Some(file) = env::var_os("LARES_STATE_FILE") {
         return (!file.is_empty()).then(|| PathBuf::from(file));
     }
     if let Some(directory) = env::var_os("STATE_DIRECTORY") {
-        return Some(PathBuf::from(directory).join("lighting.json"));
+        return Some(PathBuf::from(directory).join(STATE_FILE));
     }
     let state = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
-    Some(state.join("lares/lighting.json"))
+    Some(state.join("lares").join(STATE_FILE))
 }
 
 pub async fn serve(listener: TcpListener) -> io::Result<()> {
@@ -48,7 +50,7 @@ pub async fn serve(listener: TcpListener) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() && token.is_none() {
         return Err(invalid("a non-loopback Lares listener requires LARES_ACCESS_TOKEN or LARES_ACCESS_TOKEN_FILE"));
     }
-    serve_with(listener, Config::load()?, radar::subscribe(), token, lighting_state_path()).await
+    serve_with(listener, Config::load()?, radar::subscribe(), token, state_path()).await
 }
 
 async fn serve_with(

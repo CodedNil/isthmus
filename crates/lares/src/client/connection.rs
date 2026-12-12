@@ -5,7 +5,7 @@ use crate::protocol::{
     tracks::Track,
 };
 use reqwest::Url;
-use std::{env, io, time::Duration};
+use std::{env, io, net::SocketAddr, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{interval, sleep, timeout},
@@ -49,15 +49,18 @@ fn endpoint(address: &str) -> io::Result<String> {
     Ok(format!("{scheme}://{}:{port}/", url.host_str().unwrap_or_default()))
 }
 
-pub fn subscribe() -> Connection {
+pub fn subscribe(local: Option<SocketAddr>) -> Connection {
     let (home, home_updates) = watch::channel(Snapshot::default());
     let (history, history_updates) = watch::channel(History::default());
     let (tracks, track_updates) = watch::channel(Vec::new());
     let feeds = Feeds { home, history, tracks };
     let (commands, mut incoming) = mpsc::channel(16);
     tokio::spawn(async move {
-        let address = env::var("LARES_SERVER_ADDR").unwrap_or_else(|_| LOCAL_ADDRESS.to_owned());
-        let configured = endpoint(&address).and_then(|url| Ok((url, access_token()?)));
+        let url = local.map_or_else(
+            || endpoint(&env::var("LARES_SERVER_ADDR").unwrap_or_else(|_| LOCAL_ADDRESS.to_owned())),
+            |address| Ok(format!("ws://{address}/")),
+        );
+        let configured = url.and_then(|url| Ok((url, access_token()?)));
         let Ok((url, token)) =
             configured.inspect_err(|error| warn!(%error, "could not configure the Lares server connection"))
         else {
@@ -124,6 +127,29 @@ async fn follow(
 mod tests {
     use super::endpoint;
     use std::io::ErrorKind;
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn connects_to_the_embedded_listener() {
+        use super::{History, Snapshot, Socket, Track, Update, subscribe};
+        use std::{net::Ipv4Addr, time::Duration};
+        use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut connection = subscribe(Some(listener.local_addr().unwrap()));
+        let (received, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = Socket::accept(stream, "/", None).await.unwrap();
+            let snapshot = Snapshot { connected: true, ..Snapshot::default() };
+            socket.frame(&Update::<_, History, Vec<Track>>::Snapshot(snapshot)).await.unwrap();
+            wait.await.unwrap();
+        });
+        timeout(Duration::from_secs(2), connection.home.changed()).await.unwrap().unwrap();
+        assert!(connection.home.borrow().connected);
+        received.send(()).unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn server_address() {

@@ -1,7 +1,7 @@
 //! The furnished rooms, authored in metres around each room's position with y up the plan.
 use crate::{
     floor_plan::{BED, RoomId},
-    protocol::{AirMonitor, DeviceId, LightGroup, Purifier, equipment::Device, tracks::Sensor},
+    protocol::{AirMonitor, DeviceId, Door, LightGroup, Purifier, equipment::Device, tracks::Sensor},
     render::{EXTERIOR_WALL_THICKNESS, OPENING_HEAD, WALL_HEIGHT, WALL_THICKNESS, light::photometry::indoor_white},
 };
 use glam::{Vec2, Vec3, vec2, vec3};
@@ -167,9 +167,15 @@ impl Room {
         self
     }
 
-    pub fn door(self, pos: Vec2, rotation: f32, width: f32) -> Self {
+    pub fn door(self, pos: Vec2, rotation: f32, width: f32, contact: impl Into<Option<Door>>) -> Self {
         let size = (width, 0.044, OPENING_HEAD);
-        self.opening(pos, rotation, width, 0.0).furniture(Kind::Door, pos.extend(0.0), size, rotation)
+        self.opening(pos, rotation, width, 0.0).device(
+            contact.into().map(DeviceId::Door),
+            Kind::Door,
+            pos.extend(0.0),
+            size,
+            rotation,
+        )
     }
 
     pub fn window(self, pos: Vec2, rotation: f32, width: f32, sill: f32) -> Self {
@@ -215,10 +221,17 @@ impl Room {
         self.device(DeviceId::Equipment(device), kind, pos, size, rotation)
     }
 
-    fn device(self, device: DeviceId, kind: Kind, pos: impl Into<Vec3>, size: impl Into<Vec3>, rotation: f32) -> Self {
+    fn device(
+        self,
+        device: impl Into<Option<DeviceId>>,
+        kind: Kind,
+        pos: impl Into<Vec3>,
+        size: impl Into<Vec3>,
+        rotation: f32,
+    ) -> Self {
         let mut room = self.furniture(kind, pos, size, rotation);
         if let Some(object) = room.furniture.last_mut() {
-            object.device = Some(device);
+            object.device = device.into();
         }
         room
     }
@@ -248,13 +261,19 @@ fn furnished(id: RoomId) -> Room {
             .walls(&[Side::Top])
             .downlights(LightGroup::Hall, &[(-1.675, 0.0), (0.0, 0.0), (1.675, 0.0), (-1.7, 1.55)])
             .opening(vec2(-1.7, 2.55), 0.0, 0.8, 0.0)
-            .furniture(Kind::EntryDoor, (-1.7, 2.55, 0.0), (0.79, 0.045, OPENING_HEAD), 0.0)
+            .device(
+                DeviceId::Door(Door::Entrance),
+                Kind::EntryDoor,
+                (-1.7, 2.55, 0.0),
+                (0.79, 0.045, OPENING_HEAD),
+                0.0,
+            )
             .furniture(Kind::Radiator, (-0.425, 0.45, 0.0), (1.2, 0.1, 0.6), 0.0)
             .furniture(Kind::ShoeStorage, (-1.30, 1.47, 0.0), (0.96, 0.17, 0.90), 90.0)
             .furniture(Kind::Alocasia, (-1.35, 1.70, 0.902), (0.58, 0.58, 0.82), 0.0),
         RoomId::Lounge => lounge(room),
         RoomId::Kitchen => kitchen(room),
-        RoomId::EntranceStorage | RoomId::Storage => room.door(vec2(0.75, 0.0), -90.0, 0.8),
+        RoomId::EntranceStorage | RoomId::Storage => room.door(vec2(0.75, 0.0), -90.0, 0.8, None),
         RoomId::Bedroom => room
             .downlights(LightGroup::Bedroom, &[(-0.95, -0.95), (0.95, -0.95), (-0.95, 0.15), (0.95, 0.15)])
             .window(vec2(0.0, -1.8), 0.0, 1.2, 0.9)
@@ -276,11 +295,11 @@ fn furnished(id: RoomId) -> Room {
             )
             .furniture(Kind::WhiteBlossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0)
             .device(DeviceId::TowerFan, Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
-            .door(vec2(-0.25, 1.35), 90.0, 0.8)
+            .door(vec2(-0.25, 1.35), 90.0, 0.8, Door::Bedroom)
             .sensor(Sensor::Bedroom, vec3(1.84, 0.126, 1.26), vec3(0.075, 0.09, 0.055)),
         RoomId::Ensuite => room
             .downlights(None, &[(0.0, -0.4), (-0.4, 0.7)])
-            .door(vec2(0.8, -0.85), -90.0, 0.8)
+            .door(vec2(0.8, -0.85), -90.0, 0.8, Door::Ensuite)
             .window(vec2(0.0, -1.35), 0.0, 0.8, 0.9)
             .furniture(Kind::Shower, (-0.4, 0.65, 0.0), (0.7, 1.3, 0.15), 0.0)
             .furniture(Kind::Toilet, (-0.425, -0.9, 0.0), (0.40, 0.65, 0.80), -90.0)
@@ -288,7 +307,7 @@ fn furnished(id: RoomId) -> Room {
             .furniture(Kind::GlassPane, (-0.4, 0.025, 0.15), (0.65, 0.006, 2.25), 0.0)
             .furniture(Kind::GlassPane, (-0.075, 0.65, 0.15), (0.006, 1.24, 2.25), 0.0)
             .furniture(Kind::SillGrass, (-0.22, -1.35, 1.0), (0.22, 0.22, 0.29), 0.0),
-        RoomId::Boiler => Room { opens_outward: true, ..room.door(vec2(0.0, 0.5), 180.0, 0.6) }.furniture(
+        RoomId::Boiler => Room { opens_outward: true, ..room.door(vec2(0.0, 0.5), 180.0, 0.6, None) }.furniture(
             Kind::Boiler,
             (0.0, -0.1, 0.0),
             (0.6, 0.6, 1.6),
@@ -296,13 +315,13 @@ fn furnished(id: RoomId) -> Room {
         ),
         RoomId::Spare => room
             .downlights(LightGroup::Spare, &[(-0.725, -0.1), (0.725, -0.1)])
-            .door(vec2(-1.1, -0.9), 0.0, 0.8)
+            .door(vec2(-1.1, -0.9), 0.0, 0.8, None)
             .window(vec2(1.6, 0.0), -90.0, 1.2, 0.9)
             .furniture(Kind::Cupboard, (0.0, 0.75, 0.0), (3.1, 0.6, WALL_HEIGHT), 0.0)
             .furniture(Kind::Radiator, (1.5, 0.0, 0.0), (0.75, 0.1, 0.6), 90.0),
         RoomId::Bathroom => room
             .downlights(None, &[(0.0, 0.0), (0.85, 0.55)])
-            .door(vec2(0.7, -1.0), 180.0, 0.8)
+            .door(vec2(0.7, -1.0), 180.0, 0.8, Door::Bathroom)
             .furniture(Kind::Shower, (0.85, 0.525, 0.0), (0.6, 0.85, 0.15), 0.0)
             // The bath ends at the face of the wall nib, 24 cm out from the end wall.
             .furniture(Kind::Bath, (-0.75, -0.095, 0.0), (0.8, 1.71, 0.55), 0.0)

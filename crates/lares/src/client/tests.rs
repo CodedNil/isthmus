@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     floor_plan::model::{self, Kind, Object, Room},
-    protocol::{DeviceId, Heater, Light, LightGroup, Purifier, Snapshot},
+    protocol::{DeviceId, Door, Heater, Light, LightGroup, Purifier, Snapshot},
     render::{
         overlay::{equipment, history, power},
         pipeline::prepare_font,
@@ -410,7 +410,7 @@ fn dimmer_anchor() {
 
 #[test]
 fn door_hover() {
-    let mut app = app(&[room().door(Vec2::new(2.0, 0.0), 90.0, 0.8)]);
+    let mut app = app(&[room().door(Vec2::new(2.0, 0.0), 90.0, 0.8, None)]);
     let closed = app.scene.objects[0];
     let hinge = |door: Object| door.pos.truncate() - door.axis * door.size.x * 0.5;
     let now = Instant::now();
@@ -430,6 +430,46 @@ fn door_hover() {
     }
     assert!(app.scene.objects[0].pos.distance(closed.pos) < 0.0001);
     assert_eq!((app.scene.geometry_revision, app.scene.lighting_revision), (6, 0));
+}
+
+#[test]
+fn contact_sensors_move_only_their_own_doors() {
+    let mut app = app(&model::rooms());
+    let now = Instant::now();
+    let indices = Door::ALL.map(|door| app.scene.device(DeviceId::Door(door)).unwrap());
+    let closed = indices.map(|index| app.scene.objects[index]);
+    let mut snapshot = Snapshot { connected: true, doors_open: [Some(false); Door::ALL.len()], ..Snapshot::default() };
+    let hinge = |door: Object| door.pos.truncate() - door.axis * door.size.x * 0.5;
+    for (slot, index) in indices.into_iter().enumerate() {
+        snapshot.doors_open[slot] = Some(true);
+        app.scene.sync_home(&snapshot);
+        app.advance(now, 0.1);
+        let intermediate = app.scene.objects[index].pos.distance(closed[slot].pos);
+        for _ in 0..2 {
+            app.advance(now, 0.1);
+        }
+        let open = app.scene.objects[index];
+        assert!(intermediate > 0.0 && intermediate < open.pos.distance(closed[slot].pos));
+        assert!((open.axis.dot(closed[slot].axis) - 23f32.to_radians().cos()).abs() < 0.0001);
+        assert!(hinge(open).distance(hinge(closed[slot])) < 0.0001);
+        for (other, index) in indices.into_iter().enumerate().filter(|(other, _)| *other != slot) {
+            assert!(app.scene.objects[index].pos.distance(closed[other].pos) < 0.0001);
+        }
+
+        snapshot.doors_open[slot] = None;
+        app.scene.sync_home(&snapshot);
+        app.advance(now, 0.1);
+        assert!(app.scene.objects[index] == open);
+
+        snapshot.doors_open[slot] = Some(false);
+        app.scene.sync_home(&snapshot);
+        point_at(&mut app, index);
+        for _ in 0..3 {
+            app.advance(now, 0.1);
+        }
+        assert!(app.scene.objects[index].pos.distance(closed[slot].pos) < 0.0001);
+        app.pointer_left();
+    }
 }
 
 #[test]

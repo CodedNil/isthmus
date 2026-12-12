@@ -121,7 +121,7 @@ fn android_main(app: AndroidApp) {
         let size = [surface.0.width().max(1) as u32, surface.0.height().max(1) as u32];
         let active = match &mut runtime {
             Some(active) => active,
-            None => match Runtime::new(surface.clone(), size, cache.clone()) {
+            None => match Runtime::new(surface.clone(), size, cache.clone(), None) {
                 Ok(started) => runtime.insert(started),
                 Err(error) => {
                     error!(%error, "Lares could not start");

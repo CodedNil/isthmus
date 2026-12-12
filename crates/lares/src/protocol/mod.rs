@@ -20,7 +20,12 @@ pub fn encode(value: &impl Serialize) -> io::Result<Vec<u8>> {
 }
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    postcard::from_bytes(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    let (value, remaining) =
+        postcard::take_from_bytes(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !remaining.is_empty() {
+        return Err(socket::invalid("unexpected trailing Postcard data"));
+    }
+    Ok(value)
 }
 
 /// The Home Assistant light groups on the plan. The first five follow presence.
@@ -64,6 +69,29 @@ impl LightGroup {
     }
 }
 
+/// Doors with Home Assistant contact sensors, in snapshot order.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Door {
+    Entrance,
+    Bedroom,
+    Bathroom,
+    Ensuite,
+}
+
+impl Door {
+    pub const ALL: [Self; 4] = [Self::Entrance, Self::Bedroom, Self::Bathroom, Self::Ensuite];
+
+    #[cfg(feature = "server")]
+    pub const fn entity(self) -> &'static str {
+        match self {
+            Self::Entrance => "binary_sensor.hall_parasoll_door_sensor_opening",
+            Self::Bedroom => "binary_sensor.myggbett_door_window_sensor",
+            Self::Bathroom => "binary_sensor.bathroom_parasoll_door_sensor_opening_2",
+            Self::Ensuite => "binary_sensor.ensuite_parasoll_door_opening",
+        }
+    }
+}
+
 /// Every device the plan shows: what commands address, and what each interactive object stands for.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DeviceId {
@@ -75,6 +103,7 @@ pub enum DeviceId {
     /// Indexes `Snapshot::bin_days`.
     Bin(u8),
     Light(LightGroup),
+    Door(Door),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +142,8 @@ pub struct Snapshot {
     pub equipment: Equipment,
     /// The latest confirmed switches first, indexed by `LightGroup`.
     pub light_history: [Vec<LightEvent>; LightGroup::ALL.len()],
+    /// Contact states in `Door` order.
+    pub doors_open: [Option<bool>; Door::ALL.len()],
 }
 
 /// Recorder graphs, which change only every few minutes and so travel apart from the live snapshot.
@@ -331,13 +362,19 @@ mod tests {
 
     #[test]
     fn postcard_round_trips_and_stays_compact() {
-        let mut snapshot = Snapshot { connected: true, ..Snapshot::default() };
+        let mut snapshot = Snapshot {
+            connected: true,
+            doors_open: [Some(false), Some(true), None, Some(false)],
+            ..Snapshot::default()
+        };
         snapshot.lights[LightGroup::Kitchen as usize] =
             Some(Light { level: Some(0.5), awaiting_brightness: false, kelvin: Some(2700), rgb: None, dimmable: true });
-        let bytes = encode(&Update::<_, History, Vec<tracks::Track>>::Snapshot(&snapshot)).unwrap();
+        let mut bytes = encode(&Update::<_, History, Vec<tracks::Track>>::Snapshot(&snapshot)).unwrap();
         assert!(bytes.len() < 160, "{} bytes", bytes.len());
         let Update::Snapshot(decoded) = decode::<Update>(&bytes).unwrap() else { panic!("expected a snapshot") };
         assert_eq!(decoded, snapshot);
+        bytes.push(0);
+        assert_eq!(decode::<Update>(&bytes).unwrap_err().kind(), io::ErrorKind::InvalidData);
         let command = Command::Level(DeviceId::Light(LightGroup::Spare), LevelAction::Set(0.25));
         assert_eq!(decode::<Command>(&encode(&command).unwrap()).unwrap(), command);
     }

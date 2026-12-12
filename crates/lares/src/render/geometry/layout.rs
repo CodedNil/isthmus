@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn wall_openings() {
-        let room = square_room().window(vec2(0.0, -2.0), 0.0, 1.2, 0.9).door(vec2(-2.0, 0.0), 90.0, 0.8);
+        let room = square_room().window(vec2(0.0, -2.0), 0.0, 1.2, 0.9).door(vec2(-2.0, 0.0), 90.0, 0.8, None);
         let (_, walls, _) = compile(&[room], Vec2::ZERO);
         let blocked = |point| walls.iter().any(|wall| footprint(wall).contains(point));
         for point in [vec2(0.0, 2.13), vec2(-2.13, 0.0), vec2(1.0, 1.92), vec2(1.0, 2.18)] {

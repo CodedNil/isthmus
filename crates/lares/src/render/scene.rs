@@ -155,7 +155,8 @@ impl Scene {
                 .map(|(index, _)| index)
         });
         for (index, mover) in self.movers.iter_mut().enumerate() {
-            if let Some(pose) = mover.advance(hovered == Some(index), presence, dt) {
+            let contact_open = mover.contact().and_then(|door| self.home.doors_open[door as usize]);
+            if let Some(pose) = mover.advance(hovered == Some(index), contact_open, presence, dt) {
                 self.objects[mover.index] = pose;
                 self.geometry_revision += 1;
             }
