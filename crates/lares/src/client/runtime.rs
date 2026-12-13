@@ -43,6 +43,7 @@ pub struct Runtime {
     preview_size: Option<[u32; 2]>,
     startup_complete: bool,
     first_plan: bool,
+    presence_timing: Option<connection::PresenceArrival>,
     connection: connection::Connection,
     weather: watch::Receiver<Option<Arc<forecast::Forecast>>>,
     animation_started: Instant,
@@ -58,6 +59,10 @@ impl Runtime {
     /// Live state and graph updates, to wake the event loop when either arrives.
     pub fn home_updates(&self) -> (watch::Receiver<Snapshot>, watch::Receiver<History>) {
         (self.connection.home.clone(), self.connection.history.clone())
+    }
+
+    pub fn presence_updates(&self) -> watch::Receiver<connection::PresenceUpdate> {
+        self.connection.tracks.clone()
     }
 
     pub fn reconfigure(&mut self) {
@@ -121,6 +126,7 @@ impl Runtime {
             preview_size: None,
             startup_complete: false,
             first_plan: true,
+            presence_timing: None,
             connection,
             weather,
             animation_started: now,
@@ -278,13 +284,22 @@ impl Runtime {
         let view = self.view.as_mut().expect("lighting is prepared before drawing the plan");
         let app = &mut self.app;
         app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
-        consume(&mut self.connection.tracks, |tracks| app.presence.ingest(tracks));
-        let mut changed = consume(&mut self.connection.home, |snapshot| app.scene.sync_home(snapshot));
+        let mut changed = false;
+        consume(&mut self.connection.tracks, |presence| {
+            changed = app.presence.ingest(&presence.tracks);
+            app.calibration.readiness(presence.readiness);
+            if presence.tracks.is_empty() {
+                self.presence_timing = None;
+            } else if changed && let Some(timing) = presence.timing {
+                self.presence_timing = Some(timing);
+            }
+        });
+        changed |= consume(&mut self.connection.home, |snapshot| app.scene.sync_home(snapshot));
         // Anything that fades or glides needs another frame even if this one matches the last.
         changed |= view.lighting_blending();
         changed |= app.scene.advance_lights(elapsed);
         changed |= consume(&mut self.connection.history, |history| app.scene.sync_history(history));
-        changed |= consume(&mut self.connection.calibration, |status| app.calibration.status(status.clone()));
+        changed |= consume(&mut self.connection.calibration, |status| app.calibration.status(status.clone(), started));
         changed |= consume(&mut self.weather, |forecast| app.scene.forecast.clone_from(forecast));
         changed |= app.presence.advance();
         app.scene.update_time(utc_now());
@@ -344,6 +359,14 @@ impl Runtime {
                 if self.first_plan {
                     self.first_plan = false;
                     tracing::info!(elapsed = ?self.animation_started.elapsed(), "First lit plan submitted");
+                }
+                if let Some(arrival) = self.presence_timing.take() {
+                    tracing::info!(
+                        sensor = ?arrival.timing.sensor, arrival.timing.received_to_publish_ms,
+                        transport_ms = ?arrival.approximate_transport_ms,
+                        receive_to_submit_ms = arrival.received.elapsed().as_millis(),
+                        "Presence frame submitted"
+                    );
                 }
                 self.last_rendered = Some((stamp, animation_tick));
                 return Ok(true);

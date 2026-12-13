@@ -1166,7 +1166,7 @@ impl View {
                 presence::rooms(&mut frame, scene, camera, overlays);
                 airflow::draw(&mut frame, scene, camera, overlays, tower_yaw);
                 climate_controls::draw_tower_fan(&mut frame, scene, camera, tower_yaw);
-                presence::people(&mut frame, camera, people);
+                presence::people(&mut frame, scene, camera, people, map, marks, tiles);
                 bulbs::draw_lenses(&mut frame, scene, camera);
                 climate_controls::draw_heater(&mut frame, scene, camera);
                 badges::draw(&mut frame, scene, camera);
@@ -1205,7 +1205,7 @@ impl View {
 mod tests {
     use super::*;
     use crate::{
-        client::presence::Presence,
+        client::presence::{Ghost, Presence},
         floor_plan::model::rooms,
         protocol::{Door, Light, LightGroup, Snapshot},
         render::weather::WeatherCondition,
@@ -1293,5 +1293,40 @@ mod tests {
             gpu.remove_surface(output);
         }
         assert!(tested_reuse);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn desk_hides_feet_and_keeps_the_head_visible() {
+        let mut gpu = Renderer::headless(TextureFormat::Rgba8Unorm).unwrap();
+        let scene = Scene::new(&rooms(), 1_781_524_800.0);
+        let chair = scene.objects.iter().find(|item| item.kind == Kind::Chair).unwrap();
+        let at = chair.pos.truncate();
+        let forward = chair.axis.perp();
+        let pose = Ghost { position: at, pose: Vec2::X, facing: Some(forward), opacity: 1.0, height_bounds: None };
+        let mut view = View::new(&mut gpu, &scene);
+        for (w, h) in [(1440, 900), (430, 844)] {
+            let (output, image) = gpu.add_image([w, h]);
+            let globals = Globals {
+                camera: Perspective::fit(scene.bounds, vec2(w as f32, h as f32)),
+                sun: scene.sun,
+                weather: WeatherCondition::default(),
+                weather_time: 0.0,
+            };
+            while !view.prepare_lighting(&mut gpu, globals).unwrap() {}
+            view.record(&mut gpu, globals, &scene, &Overlays::default(), &[], output, &Calibration::default()).unwrap();
+            let before = gpu.read_image(&image).unwrap();
+            view.record(&mut gpu, globals, &scene, &Overlays::default(), &[pose], output, &Calibration::default())
+                .unwrap();
+            let after = gpu.read_image(&image).unwrap();
+            let index = |point, height| {
+                let pixel = globals.camera.project(point, height * HEIGHT_SCALE).0.as_uvec2();
+                ((pixel.y * w + pixel.x) * 4) as usize
+            };
+            let feet = index(at + forward * 0.44 + chair.axis * 0.12, 0.13);
+            let head = index(at - forward * 0.10, 1.23);
+            assert_eq!(&before[feet..feet + 3], &after[feet..feet + 3], "foot shows through desktop at {w}x{h}");
+            assert_ne!(&before[head..head + 3], &after[head..head + 3], "head missing at {w}x{h}");
+        }
     }
 }

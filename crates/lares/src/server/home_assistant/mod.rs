@@ -201,7 +201,7 @@ impl Bridge {
         incoming: &mut mpsc::Receiver<Command>,
         restore_at: &mut Option<Instant>,
         lighting: &mut Lighting,
-        radar: &watch::Receiver<Frame>,
+        radar: &mut watch::Receiver<Frame>,
     ) -> io::Result<()> {
         let home = &outputs.state;
         let mut heartbeat = interval(Duration::from_secs(25));
@@ -244,10 +244,15 @@ impl Bridge {
                     }
                     continue;
                 }
-                _ = zone_tick.tick() => {
+                () = async {
+                    tokio::select! {
+                        _ = zone_tick.tick() => {}
+                        _ = radar.changed(), if radar.has_changed().is_ok() => {}
+                    }
+                } => {
                     let now = Instant::now();
                     home.send_if_modified(|home| lighting.history(&mut home.snapshot, now));
-                    let switches = lighting.decide(&home.borrow(), &radar.borrow(), now);
+                    let switches = lighting.decide(&home.borrow(), &radar.borrow_and_update(), now);
                     home.send_if_modified(|home| lighting.publish_overrides(&mut home.snapshot, now));
                     for switch in switches {
                         let id = self.send(switch.call.request(self.next_id)).await?;
@@ -335,7 +340,7 @@ pub(super) async fn follow(
     mut lighting: Lighting,
     outputs: Outputs,
     mut incoming: mpsc::Receiver<Command>,
-    radar: watch::Receiver<Frame>,
+    mut radar: watch::Receiver<Frame>,
 ) {
     let mut delay = 1;
     let mut restore_at = None;
@@ -348,7 +353,8 @@ pub(super) async fn follow(
                 lighting.persist();
                 outputs.state.send_replace(home);
                 delay = 1;
-                if let Err(error) = bridge.follow(&outputs, &mut incoming, &mut restore_at, &mut lighting, &radar).await
+                if let Err(error) =
+                    bridge.follow(&outputs, &mut incoming, &mut restore_at, &mut lighting, &mut radar).await
                 {
                     warn!(%error, "Home Assistant light stream disconnected");
                 }

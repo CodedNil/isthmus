@@ -1,25 +1,28 @@
 //! Live radar tracks, animated between samples.
 use crate::protocol::{calibration::Posture, tracks::Track};
-use isthmus::glam::{Vec2, vec2};
+use isthmus::glam::Vec2;
+#[cfg(test)]
+use isthmus::glam::vec2;
 use std::time::Instant;
 
 const MAX_PEOPLE: usize = 20;
+const HANDOFF_RADIUS: f32 = 0.30;
 
 #[derive(Clone, Copy)]
 pub struct Ghost {
     pub position: Vec2,
     pub opacity: f32,
     pub height_bounds: Option<Vec2>,
-    /// The display silhouette in map axes. The radar does not supply a heading.
-    pub profile: Vec2,
+    /// Blend weights for sitting and lying. The remainder is standing.
+    pub pose: Vec2,
+    pub facing: Option<Vec2>,
 }
 
-const fn posture_profile(posture: Option<Posture>) -> Vec2 {
+const fn pose_weights(posture: Option<Posture>) -> Vec2 {
     match posture {
-        Some(Posture::Standing) => vec2(0.79, 0.99),
-        Some(Posture::Sitting) => vec2(1.21, 0.84),
-        Some(Posture::Lying) => vec2(1.85, 0.60),
-        None => Vec2::ONE,
+        Some(Posture::Standing) | None => Vec2::ZERO,
+        Some(Posture::Sitting) => Vec2::X,
+        Some(Posture::Lying) => Vec2::Y,
     }
 }
 
@@ -29,9 +32,12 @@ struct Detection {
     from: Vec2,
     target: Vec2,
     progress: f32,
+    glide: f32,
+    provisional: bool,
     visible: bool,
     target_height: Option<Vec2>,
     posture: Option<Posture>,
+    target_facing: Option<Vec2>,
 }
 
 #[derive(Default)]
@@ -43,22 +49,42 @@ pub struct Presence {
 }
 
 impl Presence {
-    pub fn ingest(&mut self, tracks: &[Track]) {
+    pub fn ingest(&mut self, tracks: &[Track]) -> bool {
+        let tracks = &tracks[..tracks.len().min(MAX_PEOPLE)];
+        let near = |a: Vec2, b: Vec2| a.distance_squared(b) < HANDOFF_RADIUS * HANDOFF_RADIUS;
+        let shown = |track: &&Track| {
+            !track.provisional || !tracks.iter().any(|other| !other.provisional && near(track.position, other.position))
+        };
+        let count = self.detections.len();
+        self.detections.retain(|detection| {
+            let mut visible = tracks.iter().filter(shown);
+            visible.clone().any(|track| track.id == detection.id)
+                || !visible.any(|track| near(track.position, detection.ghost.position))
+        });
+        let mut changed = self.detections.len() != count;
         let now = Instant::now();
         self.received = Some(now);
         self.detections.iter_mut().for_each(|detection| detection.visible = false);
-        for &Track { id, position, height, posture } in tracks.iter().take(MAX_PEOPLE) {
+        for &Track { id, position, height, posture, facing, provisional, uncertainty } in tracks.iter().filter(shown) {
+            let glide = (0.05 + (uncertainty - 0.20).max(0.0) * 0.18).min(0.14);
+
             if let Some(detection) = self.detections.iter_mut().find(|detection| detection.id == id) {
                 // A new glide starts from wherever the last one got to, so motion never jumps.
                 if detection.ghost.position.distance_squared(position) > 4.0 {
                     detection.ghost.position = position;
                 }
-                detection.from = detection.ghost.position;
-                detection.target = position;
-                detection.progress = 0.0;
+                if detection.target != position {
+                    changed = true;
+                    detection.from = detection.ghost.position;
+                    detection.target = position;
+                    detection.progress = 0.0;
+                    detection.glide = glide;
+                }
+                detection.provisional = provisional;
                 detection.visible = true;
                 detection.target_height = height;
                 detection.posture = posture;
+                detection.target_facing = facing;
                 detection.ghost.height_bounds =
                     height.map(|measured| detection.ghost.height_bounds.unwrap_or(measured));
                 continue;
@@ -68,22 +94,33 @@ impl Presence {
                 let faintest = faintest.min_by(|(_, a), (_, b)| a.ghost.opacity.total_cmp(&b.ghost.opacity)).unwrap().0;
                 self.detections.remove(faintest);
             }
+            changed = true;
             self.detections.push(Detection {
                 id,
-                ghost: Ghost { position, opacity: 0.0, height_bounds: height, profile: posture_profile(posture) },
+                ghost: Ghost {
+                    position,
+                    opacity: if provisional { 0.26 } else { 0.72 },
+                    height_bounds: height,
+                    pose: pose_weights(posture),
+                    facing,
+                },
                 from: position,
                 target: position,
                 progress: 1.0,
+                glide,
+                provisional,
                 visible: true,
                 target_height: height,
                 posture,
+                target_facing: facing,
             });
         }
+        changed
     }
 
     /// Whether a currently tracked person stands within `radius` metres of `point`.
     pub fn occupied(&self, point: Vec2, radius: f32) -> bool {
-        self.detections.iter().any(|d| d.visible && d.ghost.position.distance(point) <= radius)
+        self.detections.iter().any(|d| d.visible && !d.provisional && d.ghost.position.distance(point) <= radius)
     }
 
     /// Glides toward each report and fades out lost tracks.
@@ -103,8 +140,14 @@ impl Presence {
         self.detections.retain_mut(|detection| {
             let ghost = &mut detection.ghost;
             detection.visible &= !stale;
-            let target_opacity = f32::from(u8::from(detection.visible));
-            detection.progress = (detection.progress + dt / 0.20).min(1.0);
+            let target_opacity = if !detection.visible {
+                0.0
+            } else if detection.provisional {
+                0.38
+            } else {
+                1.0
+            };
+            detection.progress = (detection.progress + dt / detection.glide).min(1.0);
             ghost.position = detection.from.lerp(detection.target, detection.progress);
             let was_visible = ghost.opacity > 0.002;
             ghost.opacity += (target_opacity - ghost.opacity) * blend;
@@ -115,7 +158,19 @@ impl Presence {
                 if let Some((current, target)) = ghost.height_bounds.as_mut().zip(detection.target_height) {
                     moving |= approach(current, target, blend);
                 }
-                moving |= approach(&mut ghost.profile, posture_profile(detection.posture), posture_blend);
+                moving |= approach(&mut ghost.pose, pose_weights(detection.posture), posture_blend);
+                let heading = detection.target_facing.map(|heading| {
+                    ghost.facing.map_or(heading, |previous| {
+                        let angle = previous.angle_to(heading);
+                        if angle.abs() < 0.01 {
+                            heading
+                        } else {
+                            previous.rotate(Vec2::from_angle(angle * posture_blend))
+                        }
+                    })
+                });
+                moving |= heading != ghost.facing;
+                ghost.facing = heading;
                 self.ghosts.push(*ghost);
             }
             detection.visible || visible
@@ -130,24 +185,72 @@ mod tests {
     use core::time::Duration;
 
     #[test]
+    fn overlapping_handoff_ghosts_clear_without_hiding_two_confirmed_people() {
+        let track = |id, x, provisional| Track {
+            id,
+            position: vec2(x, 0.0),
+            height: None,
+            posture: None,
+            facing: None,
+            provisional,
+            uncertainty: 0.2,
+        };
+        let mut presence = Presence::default();
+        presence.ingest(&[track(1, 0.0, false), track(2, 0.1, true)]);
+        presence.advance();
+        assert_eq!(presence.ghosts.len(), 1);
+        presence.ingest(&[track(2, 0.1, true)]);
+        presence.advance();
+        assert_eq!(presence.ghosts.len(), 1, "the old confirmed ghost should clear during an ID change");
+        presence.ingest(&[track(3, 0.12, false), track(4, 0.2, false)]);
+        presence.advance();
+        assert_eq!(presence.ghosts.len(), 2);
+    }
+
+    #[test]
     fn ghost_glides_to_the_new_position_and_height_then_stops_animating() {
         let mut presence = Presence::default();
-        let sample =
-            |x, height| Track { id: 1, position: vec2(x, 4.0), height: Some(vec2(0.5, height)), posture: None };
-        presence.ingest(&[sample(0.0, 0.75)]);
+        let sample = |x, height| Track {
+            id: 1,
+            position: vec2(x, 4.0),
+            height: Some(vec2(0.5, height)),
+            posture: None,
+            facing: None,
+            provisional: false,
+            uncertainty: 0.2,
+        };
+        let mut first = sample(0.0, 0.75);
+        first.provisional = true;
+        presence.ingest(&[first]);
+        presence.advance();
+        assert!((0.2..0.4).contains(&presence.ghosts[0].opacity));
+        assert!(!presence.occupied(vec2(0.0, 4.0), 0.2));
         presence.ingest(&[sample(0.3, 1.75)]);
         let step = |presence: &mut Presence| {
-            presence.tick = Instant::now().checked_sub(Duration::from_millis(100));
+            presence.tick = Instant::now().checked_sub(Duration::from_millis(25));
             presence.advance()
         };
         assert!(step(&mut presence));
         assert!(presence.ghosts[0].position.abs_diff_eq(vec2(0.15, 4.0), 0.001));
         assert!((0.75..1.75).contains(&presence.ghosts[0].height_bounds.unwrap().y));
-        for _ in 0..24 {
+        assert!(!presence.ingest(&[sample(0.3, 1.75)]), "the same target must not restart the glide");
+        assert!(step(&mut presence));
+        assert!(presence.occupied(vec2(0.3, 4.0), 0.02));
+        for _ in 0..48 {
             step(&mut presence);
         }
         assert_eq!(presence.ghosts[0].position, vec2(0.3, 4.0));
         assert_eq!(presence.ghosts[0].height_bounds.unwrap().y, 1.75);
         assert!(!step(&mut presence));
+        let mut oriented = sample(0.3, 1.75);
+        oriented.facing = Some(-Vec2::X);
+        presence.ingest(&[oriented.clone()]);
+        step(&mut presence);
+        assert_eq!(presence.ghosts[0].facing, Some(-Vec2::X));
+        oriented.facing = Some(Vec2::Y);
+        presence.ingest(&[oriented]);
+        step(&mut presence);
+        let turning = presence.ghosts[0].facing.unwrap();
+        assert!(turning.x < 0.0 && turning.y > 0.0);
     }
 }

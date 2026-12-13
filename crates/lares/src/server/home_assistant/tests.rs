@@ -1,8 +1,10 @@
 use super::*;
 use crate::{
     protocol::{
-        AirMetric, AirMonitor, Door, EnergyReadings, Fan, Heater, HistorySample, LightGroup::Kitchen, Purifier,
-        Snapshot, Update, decode, tracks::Track,
+        AirMetric, AirMonitor, Door, EnergyReadings, Fan, Heater, HistorySample,
+        LightGroup::Kitchen,
+        Purifier, Snapshot, Update, decode,
+        tracks::{Sensor, Track},
     },
     server::{calibration::Store, serve_with},
 };
@@ -199,10 +201,19 @@ async fn home_bridge() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bridge_address = listener.local_addr().unwrap();
         let (_sender, tracks) = watch::channel(Frame {
-            tracks: vec![Track { id: 7, position: vec2(1.0, 3.0), height: Some(vec2(0.0, 1.75)), posture: None }],
+            tracks: vec![Track {
+                id: 7,
+                position: vec2(1.0, 3.0),
+                height: Some(vec2(0.0, 1.75)),
+                posture: None,
+                facing: None,
+                provisional: false,
+                uncertainty: 0.2,
+            }],
+            timed_report: Some((Sensor::Kitchen, Instant::now())),
             ..Frame::default()
         });
-        let (store, calibration) = Store::open(None);
+        let (store, calibration) = Store::open(None).unwrap();
         let (calibration, _) = watch::channel(calibration);
         let bridge = tokio::spawn(serve_with(
             listener,
@@ -223,7 +234,8 @@ async fn home_bridge() {
         let mut client = Socket::connect(&url, Some("test-lares-token")).await.unwrap();
         let Update::Snapshot(_) = plan(&mut client).await else { panic!("expected snapshot") };
         let Update::History(_) = plan(&mut client).await else { panic!("expected history") };
-        let Update::Presence(tracks) = plan(&mut client).await else { panic!("expected presence") };
+        let Update::Presence(tracks, _, Some(timing)) = plan(&mut client).await else { panic!("expected timed presence") };
+        assert_eq!(timing.sensor, Sensor::Kitchen);
         assert_eq!(tracks[0].id, 7);
         assert_eq!(tracks[0].height, Some(vec2(0.0, 1.75)));
         let initial = snapshot(&mut client, |state| state.light(Kitchen).is_some()).await;

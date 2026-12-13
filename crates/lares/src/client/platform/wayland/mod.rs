@@ -204,10 +204,15 @@ impl Wayland {
         } else {
             let runtime = Runtime::new(Arc::clone(window), size, pipeline_cache(), self.local)?;
             let (mut home, mut history) = runtime.home_updates();
+            let mut presence = runtime.presence_updates();
             let ready = self.light_ready.clone();
             tokio::spawn(async move {
-                while tokio::select! { changed = home.changed() => changed, changed = history.changed() => changed }
-                    .is_ok()
+                while tokio::select! {
+                    changed = home.changed() => changed,
+                    changed = history.changed() => changed,
+                    changed = presence.changed() => changed,
+                }
+                .is_ok()
                     && ready.try_send(()) != Err(TrySendError::Disconnected(()))
                 {}
             });

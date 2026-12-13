@@ -1,6 +1,9 @@
 //! Map-based room lighting policy. No device protocol or wall clock is needed to test it.
 
-use super::radar::{Frame, STALE};
+use super::{
+    calibration::neural::QUERY_AGE,
+    radar::{Frame, STALE},
+};
 use crate::{
     floor_plan::{BED, RoomId},
     protocol::{LightGroup, tracks::Detection},
@@ -20,7 +23,7 @@ const MANUAL_OFF_VACANCY: Duration = Duration::from_mins(10);
 const RETRY: Duration = Duration::from_millis(500);
 
 /// The light groups that follow presence, which come first in `LightGroup` order.
-const ZONES: [LightGroup; 5] =
+pub(super) const ZONES: [LightGroup; 5] =
     [LightGroup::Hall, LightGroup::Kitchen, LightGroup::LoungeLeft, LightGroup::LoungeRight, LightGroup::Bedroom];
 
 impl LightGroup {
@@ -28,7 +31,7 @@ impl LightGroup {
         &DEVICES[self as usize]
     }
 
-    fn locate(point: Vec2) -> Option<Self> {
+    pub(super) fn locate(point: Vec2) -> Option<Self> {
         let room = RoomId::at(point)?;
         let local = point - room.footprint().0;
         match room {
@@ -149,69 +152,60 @@ fn ramp(minute: u16, low: u8, high: u8) -> u8 {
 enum Reading {
     Occupied(Instant),
     Confirmed(Instant),
-    Anticipated(Instant),
     Empty,
     Unknown,
 }
 
-fn readings(
-    frame: &Frame,
-    origin: Vec2,
-    since: Instant,
-    now: Instant,
-    bedroom_open: bool,
-) -> [(Reading, Option<Detection>); 5] {
-    let mut occupied = [None; 5];
-    for (track, &(seen, detection)) in frame.tracks.iter().zip(&frame.seen) {
-        if now.saturating_duration_since(seen) < STALE
-            && let Some(zone) = LightGroup::locate(origin + track.position * vec2(1.0, -1.0))
-        {
-            let last = &mut occupied[zone as usize];
-            if last.is_none_or(|(previous, _)| seen > previous) {
-                *last = Some((seen, detection));
-            }
+fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Reading, Option<Detection>); 5] {
+    let zone_at = |point| LightGroup::locate(origin + point * vec2(1.0, -1.0));
+    let mut occupied = [None; ZONES.len()];
+    for person in &frame.people {
+        let seen = person.seen;
+        let age = now.saturating_duration_since(seen);
+        if age >= STALE {
+            continue;
+        }
+        let observed_zone = zone_at(person.detection.position);
+        let estimate = person.estimate.and_then(|(position, radius)| {
+            let zone = zone_at(position)?;
+            // Require clearance around the estimated position for a light-zone change.
+            (Some(zone) != observed_zone
+                && age <= QUERY_AGE
+                && [-radius, 0.0, radius]
+                    .into_iter()
+                    .all(|x| [-radius, 0.0, radius].into_iter().all(|y| zone_at(position + vec2(x, y)) == Some(zone))))
+            .then_some((zone, position))
+        });
+        let Some(zone) = estimate.map(|(zone, _)| zone).or(observed_zone) else { continue };
+        let confirmed = person.previous.is_some_and(|previous| estimate.is_some() || zone_at(previous) == Some(zone));
+        let mut detection = person.detection;
+        if let Some((_, position)) = estimate {
+            detection.position = position;
+        }
+        let last = &mut occupied[zone as usize];
+        if last.is_none_or(|(at, confirmed_before, _)| (seen, confirmed) > (at, confirmed_before)) {
+            *last = Some((seen, confirmed, detection));
         }
     }
-    let mut readings = ZONES.map(|zone| match occupied[zone as usize] {
-        Some((seen, detection)) if seen >= since => (Reading::Occupied(seen), Some(detection)),
-        None if frame.held.iter().any(|&(until, position)| {
-            now < until && LightGroup::locate(origin + position * vec2(1.0, -1.0)) == Some(zone)
-        }) =>
-        {
+    ZONES.map(|zone| match occupied[zone as usize] {
+        Some((seen, confirmed, detection)) if seen >= since => {
+            let reading = if confirmed { Reading::Confirmed(seen) } else { Reading::Occupied(seen) };
+            (reading, Some(detection))
+        }
+        None if frame.held.iter().filter(|(until, _)| now < *until).any(|&(_, point)| zone_at(point) == Some(zone)) => {
             (Reading::Unknown, None)
         }
-        None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => {
+        None if zone
+            .devices()
+            .coverage
+            .iter()
+            .all(|&source| !frame.untrained[source] && frame.coverage[source].known(now)) =>
+        {
             (Reading::Empty, None)
         }
         // Positions from before this HA connection aren't an entry or vacancy.
         Some(_) | None => (Reading::Unknown, None),
-    });
-    let zone_at = |point| LightGroup::locate(origin + point * vec2(1.0, -1.0));
-    for item in &frame.confirmed {
-        if let Some(zone) = zone_at(item.detection.position)
-            && zone_at(item.previous) == Some(zone)
-            && matches!(readings[zone as usize].0, Reading::Occupied(at) if at == item.seen)
-        {
-            readings[zone as usize] = (Reading::Confirmed(item.seen), Some(item.detection));
-        }
-    }
-    let world = |point| origin + point * vec2(1.0, -1.0);
-    for &(seen, detection, previous) in &frame.anticipated {
-        if seen >= since
-            && now.saturating_duration_since(seen) <= Duration::from_millis(300)
-            && let Some(zone) = predicted_zone(world(previous), world(detection.position), bedroom_open)
-            && !matches!(readings[zone as usize].0, Reading::Occupied(_) | Reading::Confirmed(_))
-        {
-            readings[zone as usize] = (Reading::Anticipated(seen), Some(detection));
-        }
-    }
-    readings
-}
-
-// Only use forecasts through openings when deciding to switch on a different room.
-fn predicted_zone(from: Vec2, to: Vec2, bedroom_open: bool) -> Option<LightGroup> {
-    let doorway = RoomId::opening(from, to)?;
-    (doorway != RoomId::Bedroom || bedroom_open).then(|| LightGroup::locate(to)).flatten()
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -274,10 +268,10 @@ impl Visit {
         if matches!(self.manual, Manual::OnUntil(until) if now >= until) {
             self.manual = Manual::Auto;
         }
-        if let Reading::Occupied(seen) | Reading::Confirmed(seen) | Reading::Anticipated(seen) = reading {
+        if let Reading::Occupied(seen) | Reading::Confirmed(seen) = reading {
             self.absent_since = None;
             if !self.occupied
-                && (matches!(reading, Reading::Confirmed(_) | Reading::Anticipated(_))
+                && (matches!(reading, Reading::Confirmed(_))
                     || seen.saturating_duration_since(*self.first_hit.get_or_insert(seen)) >= ARRIVAL)
             {
                 self.occupied = true;

@@ -11,6 +11,10 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 use std::{
     ffi::CString,
     io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::runtime::Builder;
@@ -110,19 +114,25 @@ extern "Rust" fn android_main(app: AndroidApp) {
     let _background = background.enter();
     let mut window: Option<Window> = None;
     let mut runtime: Option<Runtime> = None;
-    let mut resumed = false;
+    let resumed = Arc::new(AtomicBool::new(false));
     let mut attached = false;
     let mut running = true;
     while running {
-        let wait = resumed.then(|| runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait));
+        let wait =
+            resumed.load(Ordering::Relaxed).then(|| runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait));
         app.poll_events(wait, |event| match event {
+            PollEvent::Wake => {
+                if let Some(active) = &mut runtime {
+                    active.redraw();
+                }
+            }
             PollEvent::Main(MainEvent::Resume { .. }) => {
-                resumed = true;
+                resumed.store(true, Ordering::Relaxed);
                 if let Some(active) = &mut runtime {
                     active.reconfigure();
                 }
             }
-            PollEvent::Main(MainEvent::Pause) => resumed = false,
+            PollEvent::Main(MainEvent::Pause) => resumed.store(false, Ordering::Relaxed),
             PollEvent::Main(MainEvent::InitWindow { .. }) => {
                 window = app.native_window().map(Window);
             }
@@ -136,7 +146,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Destroy) => running = false,
             _ => {}
         });
-        if !running || !resumed {
+        if !running || !resumed.load(Ordering::Relaxed) {
             continue;
         }
         let Some(surface) = &window else { continue };
@@ -150,7 +160,19 @@ extern "Rust" fn android_main(app: AndroidApp) {
                 active
             }
             None => match Runtime::with_connection(surface.clone(), size, cache.clone(), setup.subscribe()) {
-                Ok(started) => runtime.insert(started),
+                Ok(started) => {
+                    let wake = app.create_waker();
+                    let resumed = Arc::clone(&resumed);
+                    let mut presence = started.presence_updates();
+                    tokio::spawn(async move {
+                        while presence.changed().await.is_ok() {
+                            if resumed.load(Ordering::Relaxed) {
+                                wake.wake();
+                            }
+                        }
+                    });
+                    runtime.insert(started)
+                }
                 Err(error) => {
                     error!(%error, "Lares could not start");
                     return;

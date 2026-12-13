@@ -339,7 +339,7 @@ impl Snapshot {
 pub enum Update<State = Snapshot, Graphs = History, Tracks = Vec<tracks::Track>> {
     Snapshot(State),
     History(Graphs),
-    Presence(Tracks),
+    Presence(Tracks, calibration::Readiness, Option<tracks::PresenceTiming>),
     Calibration(calibration::Status),
 }
 

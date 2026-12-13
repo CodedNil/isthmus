@@ -12,6 +12,17 @@ pub struct Track {
     /// The sensor's reported height range in metres.
     pub height: Option<Vec2>,
     pub posture: Option<Posture>,
+    pub facing: Option<Vec2>,
+    pub provisional: bool,
+    pub uncertainty: f32,
+}
+
+/// Opt-in timing for the newest radar observation in a presence update.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PresenceTiming {
+    pub sensor: Sensor,
+    pub received_to_publish_ms: u32,
+    pub published_unix_ms: i64,
 }
 
 #[cfg(feature = "server")]

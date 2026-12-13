@@ -21,6 +21,7 @@ pub fn run(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     let flags = [
         ("--server", cfg!(feature = "server")),
         ("--list-lights", cfg!(feature = "server")),
+        ("--replay-calibration", cfg!(feature = "server")),
         ("--client", cfg!(feature = "client")),
     ];
     for (flag, enabled) in flags {
@@ -32,6 +33,10 @@ pub fn run(mode: Option<&str>) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "server")]
     if mode == Some("--list-lights") {
         return Ok(runtime.block_on(server::list_lights())?);
+    }
+    #[cfg(feature = "server")]
+    if mode == Some("--replay-calibration") {
+        return Ok(server::replay_calibration()?);
     }
     #[cfg(feature = "server")]
     if mode == Some("--server") || !cfg!(feature = "client") {

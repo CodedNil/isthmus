@@ -1,5 +1,8 @@
 use super::*;
-use crate::protocol::tracks::{Sensor, Track};
+use crate::{
+    protocol::tracks::Sensor,
+    server::radar::{Coverage, TrackedPresence},
+};
 use std::collections::BTreeMap;
 
 #[expect(clippy::unnecessary_wraps, reason = "stands in for the entry scene callback")]
@@ -28,34 +31,22 @@ fn map_rooms_and_lounge_halves() {
 }
 
 #[test]
-fn bedroom_lighting_requires_doorway_or_observed_presence_outside_the_bed() {
+fn bedroom_lighting_uses_observed_presence_outside_the_bed() {
     let origin = RoomId::plan_origin();
     let start = Instant::now();
     let plan = |point| (point - origin) * vec2(1.0, -1.0);
     let detection = |point| Detection { sensor: Sensor::Bedroom, position: plan(point) };
     let zone = LightGroup::Bedroom;
-    let frame =
-        Frame { anticipated: vec![(start, detection(vec2(3.71, 0.4)), plan(vec2(3.49, 0.4)))], ..Frame::default() };
-    for (now, open, expected) in [
-        (start, true, Reading::Anticipated(start)),
-        (start, false, Reading::Unknown),
-        (start + Duration::from_secs(1), true, Reading::Unknown),
-    ] {
-        assert_eq!(readings(&frame, origin, start, now, open)[zone as usize].0, expected);
-    }
-
     let dark = Environment { sun_below: true, ..Environment::default() };
     let night_scene = || dark.turn_on(zone, 23 * 60);
     let mut visit = Visit::default();
     let observe = |now, point: Vec2| {
         let detection = detection(point);
-        let position = detection.position;
         let frame = Frame {
-            tracks: vec![Track { id: 1, position, height: None, posture: None }],
-            seen: vec![(now, detection)],
+            people: vec![TrackedPresence { seen: now, detection, previous: None, estimate: None }],
             ..Frame::default()
         };
-        readings(&frame, origin, start, now, false)[zone as usize].0
+        readings(&frame, origin, start, now)[zone as usize].0
     };
     assert_eq!(visit.desired(observe(start, vec2(4.65, -1.40)), start, night_scene), None);
     let point_off_bed = vec2(3.2, -1.40);
@@ -69,8 +60,49 @@ fn bedroom_lighting_requires_doorway_or_observed_presence_outside_the_bed() {
 }
 
 #[test]
+fn a_current_estimate_can_move_a_confirmed_person_across_zones() {
+    let origin = RoomId::plan_origin();
+    let seen = Instant::now();
+    let plan = |point| (point - origin) * vec2(1.0, -1.0);
+    let hall = plan(vec2(0.5, 0.5));
+    let kitchen = plan(vec2(-4.2, 1.5));
+    let zone = LightGroup::Kitchen as usize;
+    let mut frame = Frame {
+        people: vec![TrackedPresence {
+            seen,
+            detection: Detection { sensor: Sensor::Kitchen, position: hall },
+            previous: Some(hall),
+            estimate: Some((kitchen, 0.2)),
+        }],
+        ..Frame::default()
+    };
+    let now = seen + Duration::from_millis(200);
+    assert_eq!(
+        readings(&frame, origin, seen, now)[zone],
+        (Reading::Confirmed(seen), Some(Detection { sensor: Sensor::Kitchen, position: kitchen }),)
+    );
+    assert_eq!(readings(&frame, origin, seen, seen + QUERY_AGE + Duration::from_millis(1))[zone].0, Reading::Unknown);
+    frame.people[0].estimate = Some((kitchen, 2.0));
+    assert_eq!(readings(&frame, origin, seen, now)[zone].0, Reading::Unknown);
+    frame.people[0].estimate = Some((kitchen, 0.2));
+    frame.people[0].previous = None;
+    assert_eq!(readings(&frame, origin, seen, now)[zone].0, Reading::Occupied(seen));
+}
+
+#[test]
 fn an_entry_needs_new_samples_and_exit_needs_confirmed_vacancy() {
     let start = Instant::now();
+    let origin = RoomId::plan_origin();
+    let mut frame = Frame {
+        coverage: [Coverage::Empty(start + Duration::from_secs(1)); 3],
+        untrained: [true; 3],
+        ..Frame::default()
+    };
+    let bedroom = LightGroup::Bedroom as usize;
+    assert_eq!(readings(&frame, origin, start, start)[bedroom].0, Reading::Unknown);
+    frame.untrained[Sensor::Bedroom as usize] = false;
+    assert_eq!(readings(&frame, origin, start, start)[bedroom].0, Reading::Empty);
+
     let mut visit = Visit::default();
     let arrived = start + ARRIVAL;
     for at in [start, arrived] {

@@ -5,7 +5,7 @@ use super::{Action, Color, Environment, Manual, Visit, ZONES, history::History, 
 use crate::{
     floor_plan::RoomId,
     protocol::{
-        Door, LIGHT_HISTORY_LIMIT, Light, LightGroup, LightOverride, LightTrigger, Snapshot, socket::invalid,
+        LIGHT_HISTORY_LIMIT, Light, LightGroup, LightOverride, LightTrigger, Snapshot, socket::invalid,
         tracks::Detection,
     },
     server::{
@@ -33,6 +33,10 @@ pub(in crate::server) struct Conditions {
 }
 
 impl Conditions {
+    pub(in crate::server) const fn replay_dark() -> Self {
+        Self { environment: Environment { sun_below: true, lounge_lux: None, rain: None }, rain_reported: None }
+    }
+
     pub(in crate::server) fn observe(&mut self, entity: &str, state: EntityState<'_>) {
         let value = state.value;
         let number = || state.number().filter(|value| *value >= 0.0);
@@ -80,6 +84,12 @@ pub(in crate::server) struct Switch {
     action: Action,
     trigger: LightTrigger,
     pub call: Call,
+}
+
+impl Switch {
+    pub(in crate::server) const fn group_power(&self) -> (LightGroup, bool) {
+        (self.zone, self.action.powered())
+    }
 }
 
 pub(in crate::server) struct Lighting {
@@ -168,12 +178,20 @@ impl Lighting {
 
     /// The switches the rooms need now. Each must be reported back through `sent` once it has an ID.
     pub(in crate::server) fn decide(&mut self, home: &Home, frame: &Frame, now: Instant) -> Vec<Switch> {
+        self.decide_at(home, frame, now, Timestamp::now())
+    }
+
+    pub(in crate::server) fn decide_at(
+        &mut self,
+        home: &Home,
+        frame: &Frame,
+        now: Instant,
+        utc: Timestamp,
+    ) -> Vec<Switch> {
         self.flush(now);
-        let utc = Timestamp::now();
         let minute = local_minute(utc, &self.timezone);
         let conditions = self.conditions.at(utc);
-        let bedroom_open = home.snapshot.doors_open[Door::Bedroom as usize] == Some(true);
-        let readings = readings(frame, self.floor_origin, self.since, now, bedroom_open);
+        let readings = readings(frame, self.floor_origin, self.since, now);
         ZONES
             .into_iter()
             .zip(&mut self.groups)
@@ -475,8 +493,8 @@ mod tests {
     #[test]
     fn occupied_group_retry_targets_only_the_mismatched_available_bulb() {
         use crate::{
-            protocol::tracks::{Sensor, Track},
-            server::radar::Coverage,
+            protocol::tracks::Sensor,
+            server::radar::{Coverage, TrackedPresence},
         };
         let mut lighting = Lighting::new(&BTreeMap::new()).unwrap();
         let start = Instant::now();
@@ -489,14 +507,13 @@ mod tests {
         let position = Vec2::new(-4.2 - origin.x, origin.y - 1.5);
         let detection = Detection { sensor: Sensor::Kitchen, position };
         let mut frame = Frame {
-            tracks: vec![Track { id: 1, position, height: None, posture: None }],
-            seen: vec![(start, detection)],
+            people: vec![TrackedPresence { seen: start, detection, previous: None, estimate: None }],
             coverage: [Coverage::Tracking(start), Coverage::Empty(start + Duration::from_secs(10)), Coverage::Unknown],
             ..Frame::default()
         };
         assert_eq!(run(&mut lighting, &state, &frame, start, 5), Vec::<Value>::new());
         let arrived = start + Duration::from_millis(400);
-        frame.seen[0].0 = arrived;
+        frame.people[0].seen = arrived;
         let initial = run(&mut lighting, &state, &frame, arrived, 5);
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0]["target"]["entity_id"], group);
@@ -537,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn forecast_staleness_uses_last_reported_not_value_change_time() {
+    fn rain_reading_expires_from_last_reported_timestamp() {
         let mut conditions = Conditions::default();
         conditions.observe(
             RAIN,

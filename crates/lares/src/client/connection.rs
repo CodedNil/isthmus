@@ -1,13 +1,17 @@
 //! The plan receives live state, graphs and radar tracks as postcard frames over one WebSocket.
 use crate::protocol::{
     Command, History, Snapshot, Update,
-    calibration::Status,
+    calibration::{Readiness, Status},
     decode,
     socket::{Socket, invalid},
-    tracks::Track,
+    tracks::{PresenceTiming, Track},
 };
+use jiff::Timestamp;
 use reqwest::Url;
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{mpsc, watch},
     time::{interval, sleep, timeout},
@@ -19,11 +23,25 @@ use {
     std::{env, net::SocketAddr},
 };
 
+#[derive(Default)]
+pub struct PresenceUpdate {
+    pub tracks: Vec<Track>,
+    pub readiness: Readiness,
+    pub timing: Option<PresenceArrival>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PresenceArrival {
+    pub timing: PresenceTiming,
+    pub received: Instant,
+    pub approximate_transport_ms: Option<i64>,
+}
+
 pub struct Connection {
     pub calibration: watch::Receiver<Status>,
     pub home: watch::Receiver<Snapshot>,
     pub history: watch::Receiver<History>,
-    pub tracks: watch::Receiver<Vec<Track>>,
+    pub tracks: watch::Receiver<PresenceUpdate>,
     pub commands: mpsc::Sender<Command>,
     #[cfg(any(target_os = "android", test))]
     pub status: watch::Receiver<ConnectionStatus>,
@@ -67,14 +85,14 @@ struct Feeds {
     status: watch::Sender<ConnectionStatus>,
     home: watch::Sender<Snapshot>,
     history: watch::Sender<History>,
-    tracks: watch::Sender<Vec<Track>>,
+    tracks: watch::Sender<PresenceUpdate>,
 }
 
 impl Feeds {
     fn clear(&self) {
         self.home.send_replace(Snapshot::default());
         self.history.send_replace(History::default());
-        self.tracks.send_replace(Vec::new());
+        self.tracks.send_replace(PresenceUpdate::default());
         drop(self.calibration.send_replace(Status::Idle));
     }
 }
@@ -108,7 +126,7 @@ pub fn subscribe(local: Option<SocketAddr>) -> Connection {
 pub fn spawn(configured: Option<Destination>, managed: bool) -> Connection {
     let (home, home_updates) = watch::channel(Snapshot::default());
     let (history, history_updates) = watch::channel(History::default());
-    let (tracks, track_updates) = watch::channel(Vec::new());
+    let (tracks, track_updates) = watch::channel(PresenceUpdate::default());
     let (calibration, calibration_updates) = watch::channel(Status::Idle);
     let initial = if configured.is_some() { ConnectionStatus::Connecting } else { ConnectionStatus::Waiting };
     let (status, status_updates) = watch::channel(initial);
@@ -190,7 +208,20 @@ async fn follow(
                 match decode(&frame)? {
                     Update::Snapshot(snapshot) => drop(feeds.home.send_replace(snapshot)),
                     Update::History(history) => drop(feeds.history.send_replace(history)),
-                    Update::Presence(current) => drop(feeds.tracks.send_replace(current)),
+                    Update::Presence(tracks, readiness, timing) => {
+                        let timing = timing.map(|timing| {
+                            let approximate_transport_ms = Timestamp::now()
+                                .as_millisecond()
+                                .checked_sub(timing.published_unix_ms)
+                                .filter(|delta| (0..=5000).contains(delta));
+                            PresenceArrival {
+                                timing,
+                                received: Instant::now(),
+                                approximate_transport_ms,
+                            }
+                        });
+                        drop(feeds.tracks.send_replace(PresenceUpdate { tracks, readiness, timing }));
+                    }
                     Update::Calibration(status) => drop(feeds.calibration.send_replace(status)),
                 }
             }

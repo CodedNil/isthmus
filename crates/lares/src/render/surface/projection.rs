@@ -144,6 +144,45 @@ fn upright_purifier(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface 
     Surface { color, response, normal, height, alpha, receiver: point - lean * height, ..Surface::EMPTY }
 }
 
+fn intersect(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Intersection {
+    let cap_point = point - lean * mark.top;
+    let distance = mark.distance(cap_point);
+    let edge_pixel = if mark.layer == Layer::Rug { pixel.max(0.0055) } else { pixel };
+    let cap = coverage(distance, edge_pixel);
+
+    // Loose decor can use a raised SDF cap alone. Thick furniture and walls also show their front faces.
+    let (mut side, mut side_height, mut foot, mut normal) = (0.0, 0.0, point, Vec2::ZERO);
+    let span = mark.top - mark.base;
+    if mark.solid && cap < 1.0 && distance <= lean.length() * span + pixel {
+        (side, side_height, foot, normal) = if mark.radius > 0.0 {
+            curved_side(mark, point, lean, pixel)
+        } else {
+            let axis = mark.quad.axis;
+            let half = mark.quad.size * 0.5;
+            let a = face(mark, point, lean, axis, half, pixel);
+            let b = face(mark, point, lean, axis.perp(), half.yx(), pixel);
+            if a.0 > b.0 { a } else { b }
+        };
+    }
+    Intersection { cap, side, side_height, foot, normal, distance }
+}
+
+struct Intersection {
+    cap: f32,
+    side: f32,
+    side_height: f32,
+    foot: Vec2,
+    normal: Vec2,
+    distance: f32,
+}
+
+/// Height and coverage of solid geometry, without evaluating its lighting or material.
+pub fn occlusion(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Vec2 {
+    let hit = intersect(mark, point, lean, pixel);
+    let height = if hit.cap >= hit.side { mark.top } else { hit.side_height };
+    vec2(height, (hit.cap + hit.side).min(1.0))
+}
+
 pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     if mark.kind == Kind::StandingPurifier {
         return upright_purifier(mark, point, lean, pixel);
@@ -166,27 +205,11 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         };
     }
     let cap_point = point - lean * mark.top;
-    let distance = mark.distance(cap_point);
-    let edge_pixel = if mark.layer == Layer::Rug { pixel.max(0.0055) } else { pixel };
-    let mut cap = coverage(distance, edge_pixel);
-
-    // Loose decor can use a raised SDF cap alone. Thick furniture and walls also show their front faces.
-    let (mut side, mut side_height, mut foot, mut normal) = (0.0, 0.0, point, Vec2::ZERO);
-    let span = mark.top - mark.base;
-    if mark.solid && cap < 1.0 && distance <= lean.length() * span + pixel {
-        (side, side_height, foot, normal) = if mark.radius > 0.0 {
-            curved_side(mark, point, lean, pixel)
-        } else {
-            let axis = mark.quad.axis;
-            let half = mark.quad.size * 0.5;
-            let a = face(mark, point, lean, axis, half, pixel);
-            let b = face(mark, point, lean, axis.perp(), half.yx(), pixel);
-            if a.0 > b.0 { a } else { b }
-        };
-    }
+    let Intersection { mut cap, mut side, side_height, foot, normal, distance } = intersect(mark, point, lean, pixel);
     if cap + side <= 0.0 {
         return Surface::EMPTY;
     }
+    let span = mark.top - mark.base;
     let ambient = vec3(0.18, 0.22, 0.25);
     let (side_color, side_response) = if side > 0.0 {
         let orientation = facing_light(normal);

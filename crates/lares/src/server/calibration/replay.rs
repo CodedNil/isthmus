@@ -1,203 +1,264 @@
-//! A recording stores what the radar actually reported, including explicit misses.
-use super::{Fit, Model, SessionData, cell, room};
+//! Replay held-out reports through the live tracker and lighting controller without sending commands.
+use super::{
+    Recording, Run,
+    neural::{History, Snapshot},
+};
 use crate::{
     floor_plan::RoomId,
     protocol::{
-        calibration::{Label, Posture, ReplayMetrics},
-        tracks::{RadarTrack, Sensor},
+        Light, LightGroup,
+        calibration::{LightingReplay, NeuralValidation},
     },
-    server::radar::{Observation, ReportState, tracker::Tracker},
+    server::{
+        home::Home,
+        lighting::{
+            ZONES,
+            controller::{Conditions, Lighting},
+        },
+        radar::{Coverage, Frame, Identities, ReportState},
+    },
 };
-use glam::{Vec2, vec2};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use glam::vec2;
+use jiff::Timestamp;
+use std::{array, collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub(super) struct Report {
-    pub(super) elapsed_ms: u32,
-    pub(super) delay_ms: u16,
-    pub(super) sensor: Sensor,
-    pub(super) state: ReportState,
-    pub(super) label: Label,
-    pub(super) tracks: Vec<RadarTrack>,
+const TICK: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct Score {
+    arrivals: u32,
+    missed: u32,
+    false_ons: u32,
+    delay_ms: Vec<i32>,
 }
 
-impl Report {
-    pub(super) fn new(report: &Observation, start: Instant, label: Label) -> Self {
-        Self {
-            elapsed_ms: report.seen.saturating_duration_since(start).as_millis() as u32,
-            delay_ms: report.delay.as_millis() as u16,
-            sensor: report.sensor,
-            state: report.state,
-            label,
-            tracks: report.tracks.clone(),
-        }
-    }
-
-    fn observe(&self, start: Instant) -> Observation {
-        Observation {
-            sensor: self.sensor,
-            seen: start + Duration::from_millis(u64::from(self.elapsed_ms)),
-            delay: Duration::from_millis(u64::from(self.delay_ms)),
-            state: self.state,
-            tracks: self.tracks.clone(),
-        }
-    }
-
-    fn nearest(&self, fit: &Fit) -> Option<Vec2> {
-        self.tracks
-            .iter()
-            .map(|track| fit.map(vec2(track.x, track.y)))
-            .min_by(|a, b| a.distance_squared(self.label.position).total_cmp(&b.distance_squared(self.label.position)))
-    }
-
-    pub(super) fn hit(&self, fit: &Fit) -> Option<bool> {
-        if self.state != ReportState::Complete {
-            return None;
-        }
-        let distance = self.nearest(fit).map_or(f32::INFINITY, |position| position.distance(self.label.position));
-        // An ambiguous return near the expected person isn't a useful label.
-        if distance <= 0.85 {
-            Some(true)
-        } else if distance >= 1.35 {
-            Some(false)
-        } else {
-            None
-        }
-    }
+struct Policy {
+    lighting: Lighting,
+    home: Home,
+    on: [bool; ZONES.len()],
+    arrivals: [Vec<Option<i32>>; ZONES.len()],
+    false_ons: u32,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Detectability(Vec<Vec<Patch>>);
-
-#[derive(Clone)]
-struct Patch {
-    label: Label,
-    room: RoomId,
-    rate: f32,
-    weight: f32,
+#[derive(Clone, Copy)]
+struct Visit {
+    from: Instant,
+    to: Instant,
 }
 
-impl Detectability {
-    pub(super) fn train(sensor: Sensor, fit: &Fit, sessions: &[Arc<SessionData>], origin: Vec2) -> Self {
-        let mut recordings = Vec::new();
-        for session in sessions {
-            let mut marks = BTreeMap::<_, (Label, u16, u16)>::new();
-            for frame in session.replay.iter().filter(|frame| frame.sensor == sensor) {
-                let (Some(hit), Some(region)) = (frame.hit(fit), room(frame.label.position, origin)) else { continue };
-                let label = frame.label;
-                let entry =
-                    marks.entry((cell(label.position), label.posture as u8, region as u8)).or_insert((label, 0, 0));
-                entry.0.position += (label.position - entry.0.position) / f32::from(entry.2 + 1);
-                entry.1 += u16::from(hit);
-                entry.2 += 1;
-            }
-            let patches: Vec<_> = marks
-                .into_values()
-                .filter_map(|(label, hits, total)| {
-                    Some(Patch {
-                        label,
-                        room: room(label.position, origin)?,
-                        rate: f32::from(hits) / f32::from(total),
-                        weight: (f32::from(total) / 3.0).min(1.0),
-                    })
-                })
-                .collect();
-            if !patches.is_empty() {
-                recordings.push(patches);
-            }
+impl Policy {
+    fn new(start: Instant, visits: &[Vec<Visit>; ZONES.len()]) -> Option<Self> {
+        let aliases = BTreeMap::new();
+        let mut lighting = Lighting::new(&aliases).ok()?;
+        let mut home = Home::new(&aliases);
+        for zone in ZONES {
+            set_light(&mut home, zone, false);
         }
-        Self(recordings)
+        lighting.reconnect(Conditions::replay_dark(), &home, start);
+        Some(Self {
+            lighting,
+            home,
+            on: [false; ZONES.len()],
+            arrivals: array::from_fn(|index| vec![None; visits[index].len()]),
+            false_ons: 0,
+        })
     }
 
-    pub(super) fn at(&self, position: Vec2, posture: Option<Posture>, origin: Vec2) -> Option<f32> {
-        let region = room(position, origin)?;
-        let mut hits = 0.0;
-        let mut total = 0.0;
-        let mut recency = 1.0;
-        for patches in self.0.iter().rev() {
-            let mut local_hits = 0.0;
-            let mut local_total = 0.0;
-            for patch in patches.iter().filter(|patch| patch.room == region) {
-                let distance = patch.label.position.distance(position);
-                if distance >= 1.20 {
-                    continue;
+    fn tick(&mut self, frame: &Frame, now: Instant, visits: &[Vec<Visit>; ZONES.len()]) {
+        // Replay with darkness and immediate simulated acknowledgements.
+        let dark_hour = Timestamp::from_second(1_767_311_400).expect("a valid winter timestamp");
+        for switch in self.lighting.decide_at(&self.home, frame, now, dark_hour) {
+            let (zone, on) = switch.group_power();
+            let index = zone as usize;
+            self.on[index] = on;
+            set_light(&mut self.home, zone, on);
+            let actual = visits[index].iter().position(|visit| now >= visit.from && now < visit.to);
+            if on {
+                if let Some(actual) = actual {
+                    let time = now.duration_since(visits[index][actual].from).as_millis() as i32;
+                    self.arrivals[index][actual].get_or_insert(time);
+                } else {
+                    self.false_ons += 1;
                 }
-                let posture_weight =
-                    if posture.is_none_or(|posture| posture == patch.label.posture) { 1.0 } else { 0.15 };
-                let weight = (1.0 - distance / 1.20).powi(2) * posture_weight * patch.weight;
-                local_hits += patch.rate * weight;
-                local_total += weight;
-            }
-            // Nearby marks in a single recording are correlated evidence.
-            hits += recency * local_hits / local_total.max(1.0);
-            total += recency * local_total.min(1.0);
-            if local_total >= 0.10 {
-                recency = (recency * 0.88f32).max(0.20);
             }
         }
-        (total >= 1.25).then(|| (0.65 + hits) / (1.3 + total))
+        for (index, on) in self.on.into_iter().enumerate() {
+            if on && let Some(visit) = visits[index].iter().position(|visit| now >= visit.from && now < visit.to) {
+                self.arrivals[index][visit].get_or_insert(0);
+            }
+        }
+    }
+
+    fn score(self, score: &mut Score) {
+        score.false_ons += self.false_ons;
+        for delay in self.arrivals.into_iter().flatten() {
+            score.arrivals += 1;
+            if let Some(delay) = delay {
+                score.delay_ms.push(delay);
+            } else {
+                score.missed += 1;
+            }
+        }
     }
 }
 
-pub(super) struct Replay {
-    pub(super) metrics: ReplayMetrics,
-    pub(super) points: Vec<[Vec2; 3]>,
+fn set_light(home: &mut Home, zone: LightGroup, on: bool) {
+    let light =
+        Light { level: Some(f32::from(on)), dimmable: true, awaiting_brightness: false, kelvin: None, rgb: None };
+    home.set_light(zone.entity(), Some(light));
 }
 
-pub(super) fn run(reports: &[Report], model: &Model, before: Option<&Model>, origin: Vec2) -> Replay {
-    let start = Instant::now();
-    let mut tracker = Tracker::new(origin);
-    let mut replay = Replay { metrics: ReplayMetrics::default(), points: Vec::new() };
-    let mut error = 0.0;
-    let mut last_check = None;
-    for (index, recorded) in reports.iter().enumerate() {
-        let current = recorded.observe(start);
-        tracker.report(&current, model);
-
-        // Evaluate once per time slice, after all near-simultaneous reports.
-        if recorded.state != ReportState::Complete
-            || reports.get(index + 1).is_some_and(|next| {
-                next.state == ReportState::Complete && next.elapsed_ms.saturating_sub(recorded.elapsed_ms) <= 80
-            })
-            || last_check.is_some_and(|last| recorded.elapsed_ms - last < 450)
-        {
-            continue;
+fn visits(run: &Run, start: Instant) -> [Vec<Visit>; ZONES.len()] {
+    let mut zones: [Vec<Visit>; ZONES.len()] = array::from_fn(|_| Vec::new());
+    let mut active = [None; ZONES.len()];
+    let mut tick = start;
+    while tick <= run.until {
+        let mut occupied = [false; ZONES.len()];
+        for person in run.marks_at(tick).into_iter().flatten() {
+            if let Some(zone) = LightGroup::locate(run.origin + person.label.position * vec2(1.0, -1.0)) {
+                occupied[zone as usize] = true;
+            }
         }
-        last_check = Some(recorded.elapsed_ms);
-        let label = recorded.label.position;
-        let frame = tracker.frame(current.seen, model);
-        let region = room(label, origin);
-        let nearest = frame
-            .tracks
-            .iter()
-            .min_by(|a, b| a.position.distance_squared(label).total_cmp(&b.position.distance_squared(label)));
-        if let Some(before) = before
-            && let Some(track) = nearest
-            && let Some(raw) = recorded.nearest(&before.fits[recorded.sensor as usize])
-            && raw.distance(label) < 2.25
-            && track.position.distance(label) < 2.25
-        {
-            replay.points.push([label, raw, track.position]);
+        for index in 0..ZONES.len() {
+            if occupied[index] {
+                active[index].get_or_insert(tick);
+            } else if let Some(from) = active[index].take()
+                && tick.duration_since(from) >= TICK * 3
+            {
+                zones[index].push(Visit { from, to: tick });
+            }
         }
-        if recorded.elapsed_ms < 900 {
-            continue;
-        }
-        replay.metrics.frames += 1;
-        let matched =
-            nearest.filter(|track| track.position.distance(label) < 1.25 && room(track.position, origin) == region);
-        if let Some(track) = matched {
-            error += track.position.distance(label);
-        } else {
-            replay.metrics.missed += 1;
-        }
-        replay.metrics.wrong_room += u16::from(
-            frame.tracks.iter().any(|track| room(track.position, origin).is_some_and(|actual| Some(actual) != region)),
-        );
-        replay.metrics.extra += u16::from(frame.tracks.len() > usize::from(matched.is_some()));
+        tick += TICK;
     }
-    let matches = replay.metrics.frames - replay.metrics.missed;
-    replay.metrics.error = error / f32::from(matches.max(1));
-    replay
+    for (visits, active) in zones.iter_mut().zip(active) {
+        if let Some(from) = active
+            && tick.duration_since(from) >= TICK * 3
+        {
+            visits.push(Visit { from, to: tick });
+        }
+    }
+    zones
+}
+
+#[derive(Default)]
+struct Quality {
+    distances: Vec<f32>,
+    missed: u32,
+    extra: u32,
+    posture: [u32; 2],
+    facing: Vec<f32>,
+}
+
+impl Quality {
+    fn record(&mut self, run: &Run, frame: &Frame, seen: Instant) {
+        let mut considered = vec![false; frame.tracks.len()];
+        for person in run.marks_at(seen).into_iter().flatten() {
+            let label = person.label;
+            let nearest = frame
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !considered[*i])
+                .map(|(i, track)| (i, track.position.distance(label.position)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, distance)) = nearest.filter(|(_, distance)| *distance < 1.25) {
+                considered[i] = true;
+                let track = &frame.tracks[i];
+                self.distances.push(distance);
+                if let Some(posture) = track.posture {
+                    self.posture[0] += u32::from(posture == label.posture);
+                    self.posture[1] += 1;
+                }
+                if let Some((predicted, actual)) = track.facing.zip(person.facing) {
+                    self.facing.push(predicted.dot(actual).clamp(-1.0, 1.0).acos().to_degrees());
+                }
+            } else {
+                self.missed += 1;
+            }
+        }
+        self.extra += considered.into_iter().filter(|&matched| !matched).count() as u32;
+    }
+}
+
+pub(super) fn validate<'recordings>(
+    clips: impl Iterator<Item = &'recordings Recording>,
+    network: &Snapshot,
+) -> Option<NeuralValidation> {
+    let mut score = Score::default();
+    let mut quality = Quality::default();
+    let mut recordings = 0;
+    for clip in clips {
+        let run = clip.timeline(RoomId::plan_origin());
+        let Some(&(start, _)) = run.labels.first() else { continue };
+        let visits = visits(&run, start);
+        let mut policy = Policy::new(start, &visits)?;
+        let mut history = History::default();
+        let mut identities = Identities::default();
+        let mut reports = run.observations.iter().peekable();
+        let mut coverage = [Coverage::Unknown; 3];
+        let mut frame = Frame { untrained: network.untrained(), ..Frame::default() };
+        let mut timer = start;
+        let mut query = None;
+        loop {
+            let tick = reports.peek().map_or(timer, |report| timer.min(report.seen.max(start)));
+            let tick = query.map_or(tick, |query: Instant| tick.min(query));
+            if tick > run.until {
+                break;
+            }
+            if timer <= tick {
+                timer += TICK;
+            }
+            let mut updated = false;
+            while reports.peek().is_some_and(|report| report.seen <= tick) {
+                let Some(report) = reports.next() else { break };
+                updated = true;
+                history.record(report);
+                coverage[report.sensor as usize] = match report.state {
+                    ReportState::Complete if report.tracks.is_empty() => {
+                        Coverage::Empty(report.seen + Duration::from_secs(2))
+                    }
+                    ReportState::Complete => Coverage::Tracking(report.seen),
+                    ReportState::Partial | ReportState::Offline => Coverage::Unknown,
+                };
+            }
+            if updated {
+                frame = Frame { coverage, untrained: network.untrained(), ..Frame::default() };
+                let estimates = network.estimates(&history, tick);
+                identities.publish(network, estimates, tick, &mut frame);
+            } else if query == Some(tick) {
+                identities.refresh(network, &history, tick, &mut frame);
+            }
+            if updated || query == Some(tick) {
+                quality.record(&run, &frame, tick);
+                query = network.next_query(&history, tick, !frame.people.is_empty());
+            }
+            policy.tick(&frame, tick, &visits);
+        }
+        policy.score(&mut score);
+        recordings += 1;
+    }
+    if recordings == 0 {
+        return None;
+    }
+    let samples = quality.distances.len() as u32;
+    let rate = |part, total| (total != 0).then(|| part as f32 / total as f32);
+    Some(NeuralValidation {
+        recordings,
+        position_error: (!quality.distances.is_empty()).then(|| quality.distances.iter().sum::<f32>() / samples as f32),
+        missed_rate: rate(quality.missed, quality.missed + samples),
+        false_positive_rate: rate(quality.extra, quality.extra + samples),
+        posture_accuracy: rate(quality.posture[0], quality.posture[1]),
+        facing_error_degrees: (!quality.facing.is_empty())
+            .then(|| quality.facing.iter().sum::<f32>() / quality.facing.len() as f32),
+        lighting: {
+            score.delay_ms.sort_unstable();
+            LightingReplay {
+                arrivals: score.arrivals,
+                missed: score.missed,
+                false_ons: score.false_ons,
+                median_delay_ms: score.delay_ms.get(score.delay_ms.len() / 2).copied(),
+            }
+        },
+    })
 }

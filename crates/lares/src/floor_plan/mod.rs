@@ -1,6 +1,9 @@
 //! Authored room footprints, shared by the headless controller and the rendered floor plan.
+#[cfg(feature = "client")]
 use crate::protocol::tracks::Sensor;
-use glam::{Vec2, Vec3, vec2, vec3};
+use glam::{Vec2, vec2};
+#[cfg(feature = "client")]
+use glam::{Vec3, vec3};
 
 #[cfg(feature = "client")]
 pub mod model;
@@ -9,23 +12,21 @@ pub mod model;
 pub const BED: (Vec2, Vec2) = (vec2(0.8, -0.45), vec2(2.1, 1.4));
 
 /// The modelled mounting point and aim, in the room's authored coordinates.
+#[cfg(feature = "client")]
 pub struct RadarMount {
     pub room: RoomId,
     pub position: Vec3,
     aim: Vec2,
 }
 
+#[cfg(feature = "client")]
 impl RadarMount {
     pub fn forward(&self) -> Vec2 {
         ((self.aim - self.position.truncate()) * vec2(1.0, -1.0)).normalize()
     }
-
-    #[cfg(feature = "server")]
-    pub fn center(&self) -> Vec2 {
-        world(self.room.footprint().0 + self.position.truncate(), RoomId::plan_origin())
-    }
 }
 
+#[cfg(feature = "client")]
 impl Sensor {
     pub const fn mount(self) -> RadarMount {
         match self {
@@ -86,20 +87,6 @@ impl RoomId {
         })
     }
 
-    /// Crossing between the radar-covered rooms, using authored coordinates.
-    #[cfg(feature = "server")]
-    pub(crate) fn opening(from: Vec2, to: Vec2) -> Option<Self> {
-        let (room, axis, boundary, span) = match (Self::at(from)?, Self::at(to)?) {
-            (Self::Hall, Self::Bedroom) | (Self::Bedroom, Self::Hall) => (Self::Bedroom, 0, 3.60, [0.10, 0.72]),
-            (Self::Hall, Self::Lounge) | (Self::Lounge, Self::Hall) => (Self::Hall, 1, -0.05, [-0.78, 0.18]),
-            (Self::Kitchen, Self::Lounge) | (Self::Lounge, Self::Kitchen) => (Self::Kitchen, 1, -0.05, [-5.10, -3.10]),
-            _ => return None,
-        };
-        let progress = (boundary - from[axis]) / (to[axis] - from[axis]);
-        ((0.0..=1.0).contains(&progress) && (span[0]..=span[1]).contains(&from.lerp(to, progress)[1 - axis]))
-            .then_some(room)
-    }
-
     #[cfg(any(feature = "server", test))]
     pub fn plan_origin() -> Vec2 {
         origin(Self::ALL.iter().flat_map(|room| {
@@ -115,6 +102,7 @@ pub fn origin(points: impl Iterator<Item = Vec2>) -> Vec2 {
 }
 
 /// Converts authored coordinates to plan coordinates centred on the house.
+#[cfg(feature = "client")]
 pub fn world(point: Vec2, origin: Vec2) -> Vec2 {
     (point - origin) * vec2(1.0, -1.0)
 }

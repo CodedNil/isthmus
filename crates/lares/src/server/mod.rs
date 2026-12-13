@@ -2,10 +2,11 @@
 use crate::protocol::{
     Command, History, Snapshot, Update, decode, encode,
     socket::{LOCAL_ADDRESS, Socket, access_token, invalid},
-    tracks::Track,
+    tracks::{PresenceTiming, Track},
 };
 use home::Home;
 use home_assistant::{Config, TIMEOUT};
+use jiff::Timestamp;
 use lighting::controller::Lighting;
 use radar::Frame;
 use std::{
@@ -18,6 +19,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
+    task::spawn_blocking,
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
 };
 use tracing::debug;
@@ -68,6 +70,11 @@ fn state_path() -> Option<PathBuf> {
     Some(state.join("lares").join(STATE_FILE))
 }
 
+pub fn replay_calibration() -> io::Result<()> {
+    let state = state_path().ok_or_else(|| invalid("Calibration persistence is disabled"))?;
+    calibration::replay_journal(&state)
+}
+
 pub async fn serve(listener: TcpListener, service: bool) -> io::Result<()> {
     let address = listener.local_addr()?;
     let token = if cfg!(debug_assertions) {
@@ -80,7 +87,10 @@ pub async fn serve(listener: TcpListener, service: bool) -> io::Result<()> {
         token
     };
     let path = state_path();
-    let (calibration, model) = calibration::Store::open(path.as_deref());
+    let calibration_path = path.clone();
+    let (calibration, model) = spawn_blocking(move || calibration::Store::open(calibration_path.as_deref()))
+        .await
+        .map_err(io::Error::other)??;
     let (model, changes) = watch::channel(model);
     let config = Config::load()?;
     tracing::info!(%address, "Lares server listening");
@@ -157,7 +167,18 @@ async fn publish(
                 changed.map_err(io::Error::other)?;
                 let frame = tracks.borrow_and_update();
                 calibration.sample(&frame.observations);
-                encode(&Outgoing::Presence(&frame.tracks))?
+                let timing = frame.timed_report.map(|(sensor, received)| {
+                    let timing = PresenceTiming {
+                        sensor,
+                        received_to_publish_ms: received.elapsed().as_millis() as u32,
+                        published_unix_ms: Timestamp::now().as_millisecond(),
+                    };
+                    tracing::info!(
+                        ?sensor, timing.received_to_publish_ms, tracks = frame.tracks.len(), "Presence published"
+                    );
+                    timing
+                });
+                encode(&Outgoing::Presence(&frame.tracks, frame.readiness, timing))?
             }
             _ = sample_empty.tick(), if deadline.is_some() => {
                 let frame = tracks.borrow();
@@ -167,14 +188,16 @@ async fn publish(
                 continue;
             }
             () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                let Some(status) = calibration.finish(&model).await else { continue };
+                let predictor = tracks.borrow().predictor.clone();
+                let Some(status) = calibration.finish(predictor).await else { continue };
                 encode(&Outgoing::Calibration(status))?
             }
             frame = socket.next() => {
                 let Some(frame) = frame? else { return Ok(()) };
                 let Ok(command) = decode(&frame) else { return socket.reject().await };
                 if let Command::Calibration(action) = command {
-                    let Some(status) = calibration.action(action, &store, &model).await else { continue };
+                    let predictor = tracks.borrow().predictor.clone();
+                    let Some(status) = calibration.action(action, &store, &model, predictor).await else { continue };
                     let update = encode(&Outgoing::Calibration(status))?;
                     timeout(TIMEOUT, socket.binary(update)).await??;
                     continue;

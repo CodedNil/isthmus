@@ -57,11 +57,6 @@ impl Perspective {
         Rect::new(a.min(b), a.max(b))
     }
 
-    /// Orients a footprint's dimensions to match the plan.
-    pub fn footprint(self, size: Vec2) -> Vec2 {
-        self.direction(size).abs()
-    }
-
     pub const fn screen(self) -> Rect {
         Rect::new(Vec2::ZERO, self.viewport)
     }
