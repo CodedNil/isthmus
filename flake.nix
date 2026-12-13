@@ -100,6 +100,7 @@ rec {
             androidRust
             pkgs.just
             pkgs.jdk17_headless
+            pkgs.librsvg
             pkgs.pkg-config
             pkgs.spirv-tools
             pkgs.zip

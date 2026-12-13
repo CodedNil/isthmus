@@ -33,6 +33,8 @@ pub struct Pipelines {
     pending: Option<Pending>,
 }
 
+const LARGE_SHADER_BYTES: usize = 128 * 1024;
+
 type Compiled = (usize, &'static str, Result<vk::Pipeline, RenderError>);
 
 struct Pending {
@@ -64,14 +66,9 @@ impl Pipelines {
         let shared = Shared { device: &device.raw, mappings: mappings.as_ref().map(|m| &m[..]) };
         let statistics = device.statistics.is_some();
         let mut jobs: Vec<_> = P::SHADERS.iter().enumerate().collect();
-        jobs.sort_unstable_by_key(|(_, entry)| Reverse(entry.code[0].len() + entry.code[1].len()));
-        // Compile text and controls first so Android can show setup while the floor shaders build.
-        let first_small = jobs
-            .iter()
-            .take_while(|(_, entry)| {
-                cfg!(target_os = "android") && entry.code[0].len() + entry.code[1].len() > 128 * 1024
-            })
-            .count();
+        jobs.sort_unstable_by_key(|(_, entry)| Reverse(entry.code[1].len()));
+        // Compile small presentation shaders first so apps can draw while large shaders build.
+        let first_small = jobs.iter().take_while(|(_, entry)| entry.code[1].len() > LARGE_SHADER_BYTES).count();
         let (deferred, jobs) = jobs.split_at(first_small);
         let parallelism = if cfg!(target_os = "android") { 1 } else { 4 };
         let count = thread::available_parallelism().map_or(1, usize::from).min(parallelism).min(jobs.len());
@@ -127,14 +124,30 @@ impl Pipelines {
             let deferred = deferred.to_vec();
             let worker = thread::spawn(move || {
                 let mappings = properties.as_ref().map(|properties| Layout::new(properties).mappings());
-                deferred
-                    .into_iter()
-                    .map(|(index, entry)| {
-                        let result =
-                            compile(&raw, cache, format, mappings.as_ref().map(|m| &m[..]), layout, entry, statistics);
-                        (index, entry.name, result)
+                let shared = Shared { device: &raw, mappings: mappings.as_ref().map(|m| &m[..]) };
+                let compile_jobs = |jobs: &[(usize, &'static ShaderEntry)]| -> Vec<Compiled> {
+                    jobs.iter()
+                        .map(|&(index, entry)| {
+                            let began = Instant::now();
+                            let result = shared.compile(cache, format, layout, entry, statistics);
+                            tracing::info!(shader = entry.name, elapsed = ?began.elapsed(), "large pipeline ready");
+                            (index, entry.name, result)
+                        })
+                        .collect()
+                };
+                // Overlap the largest pipeline with the rest on desktops. Phone
+                // drivers handle a single large compilation at a time.
+                if parallelism > 1 && deferred.len() > 1 {
+                    thread::scope(|scope| {
+                        let (largest, others) = deferred.split_at(1);
+                        let first = scope.spawn(|| compile_jobs(largest));
+                        let mut compiled = compile_jobs(others);
+                        compiled.extend(first.join().expect("pipeline worker finished"));
+                        compiled
                     })
-                    .collect()
+                } else {
+                    compile_jobs(&deferred)
+                }
             });
             pipelines.pending = Some(Pending { worker, cache, path: path.map(Path::to_owned), initial });
         }
@@ -214,7 +227,7 @@ fn compile(
     let [vertex_code, fragment_code] =
         entry.code.map(|code| read_spv(&mut Cursor::new(code)).map_err(|error| RenderError::Gpu(error.to_string())));
     let (vertex_code, mut fragment_code) = (vertex_code?, fragment_code?);
-    let large_android_shader = cfg!(target_os = "android") && fragment_code.len() > 128 * 1024;
+    let large_android_shader = cfg!(target_os = "android") && entry.code[1].len() > LARGE_SHADER_BYTES;
     if large_android_shader {
         keep_shader_loops(&mut fragment_code);
     }

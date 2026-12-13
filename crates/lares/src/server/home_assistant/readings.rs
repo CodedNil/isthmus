@@ -58,7 +58,7 @@ fn number(value: Option<&str>) -> Option<f32> {
 /// Each state with the seconds into the window at which it was reported.
 fn recorder_rows(rows: &Value, start: i64) -> impl Iterator<Item = (f64, Option<&str>)> {
     rows.as_array().into_iter().flatten().filter_map(move |row| {
-        let timestamp = row["lu"].as_f64().or_else(|| row["lc"].as_f64())?;
+        let timestamp = row["lu"].as_f64()?;
         Some((timestamp - start as f64, row["s"].as_str()))
     })
 }

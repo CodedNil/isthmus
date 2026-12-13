@@ -163,6 +163,17 @@ impl Scene {
         }
     }
 
+    pub fn settle_initial_doors(&mut self, presence: &Presence) {
+        for mover in &mut self.movers {
+            if let Some(open) = mover.contact().and_then(|door| self.home.doors_open[door as usize])
+                && let Some(pose) = mover.advance(false, Some(open), presence, 1.0)
+            {
+                self.objects[mover.index] = pose;
+                self.geometry_revision += 1;
+            }
+        }
+    }
+
     pub fn light_fixtures(&self) -> impl Iterator<Item = usize> + '_ {
         self.fixtures().filter(|&index| self.bulb_group(index).is_some())
     }
@@ -186,9 +197,22 @@ impl Scene {
     }
 
     /// The windows, then the controlled fixtures.
-    pub fn light_sources(&self) -> impl Iterator<Item = &Object> {
-        let windows = self.objects.iter().filter(|item| item.kind == Kind::Window);
-        windows.chain(self.light_fixtures().map(|index| &self.objects[index]))
+    pub fn light_sources(&self) -> impl Iterator<Item = (Object, Vec4)> {
+        let windows = self.objects.iter().filter(|item| item.kind == Kind::Window).map(|&item| (item, Vec4::ZERO));
+        windows.chain(self.fixtures.iter().filter_map(|fixture| {
+            self.bulb_group(fixture.object)?;
+            Some((self.objects[fixture.object], fixture.target))
+        }))
+    }
+
+    pub fn with_target_light(&self, index: usize, mut object: Object) -> Object {
+        if self.bulb_group(index).is_some()
+            && let Some(fixture) = self.fixtures.iter().find(|fixture| fixture.object == index)
+        {
+            object.emission = fixture.target.w;
+            object.emission_color = fixture.target.truncate();
+        }
+        object
     }
 
     /// What pressing an object would control: its device, and whether it takes a level.

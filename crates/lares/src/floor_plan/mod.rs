@@ -36,7 +36,7 @@ impl Sensor {
                 RadarMount { room: RoomId::Lounge, position: vec3(2.89, -1.19, 1.2725), aim: vec2(-0.1, 1.80) }
             }
             Self::Bedroom => {
-                RadarMount { room: RoomId::Bedroom, position: vec3(1.84, 0.126, 1.26), aim: vec2(-0.25, 0.95) }
+                RadarMount { room: RoomId::Bedroom, position: vec3(1.84, 0.126, 2.0), aim: vec2(-0.25, 0.95) }
             }
         }
     }
@@ -84,6 +84,20 @@ impl RoomId {
             let (position, outline) = room.footprint();
             contains(outline, point - position)
         })
+    }
+
+    /// Crossing between the radar-covered rooms, using authored coordinates.
+    #[cfg(feature = "server")]
+    pub(crate) fn opening(from: Vec2, to: Vec2) -> Option<Self> {
+        let (room, axis, boundary, span) = match (Self::at(from)?, Self::at(to)?) {
+            (Self::Hall, Self::Bedroom) | (Self::Bedroom, Self::Hall) => (Self::Bedroom, 0, 3.60, [0.10, 0.72]),
+            (Self::Hall, Self::Lounge) | (Self::Lounge, Self::Hall) => (Self::Hall, 1, -0.05, [-0.78, 0.18]),
+            (Self::Kitchen, Self::Lounge) | (Self::Lounge, Self::Kitchen) => (Self::Kitchen, 1, -0.05, [-5.10, -3.10]),
+            _ => return None,
+        };
+        let progress = (boundary - from[axis]) / (to[axis] - from[axis]);
+        ((0.0..=1.0).contains(&progress) && (span[0]..=span[1]).contains(&from.lerp(to, progress)[1 - axis]))
+            .then_some(room)
     }
 
     #[cfg(any(feature = "server", test))]

@@ -24,11 +24,13 @@ fn calibration_marks_then_drags_without_device_commands() {
         app.press(now, true);
         app.release(now, true);
     };
+    let initial_view = app.view;
     click(&mut app, vec2(portrait.x - 55.0, portrait.y - 24.0));
     assert!(app.calibration.open());
     let walls = app.view.project_rect(app.scene.bounds, WALL_TOP);
     assert!(walls.min.y > 75.0);
-    assert!(walls.max.y < portrait.y - app.calibration.footer(portrait));
+    assert!(walls.max.y <= portrait.y);
+    assert!(app.view == initial_view);
     let spot = app.view.project(vec2(0.0, 0.0), 0.0).0;
     click(&mut app, spot);
     click(&mut app, vec2(portrait.x * 0.5, portrait.y - 63.0));
@@ -47,6 +49,13 @@ fn calibration_marks_then_drags_without_device_commands() {
     app.advance(now, 0.1);
     let [Command::Calibration(Action::Mark(label))] = app.commands.as_slice() else { panic!("expected a new mark") };
     assert!(label.position.distance(destination) < 0.001);
+    app.pointer_moved(vec2(portrait.x * 0.5, portrait.y - 101.0));
+    app.press(now, true);
+    app.pointer_moved(vec2(portrait.x * 0.5, 27.0));
+    app.release(now, true);
+    assert!(app.view == initial_view);
+    click(&mut app, vec2(portrait.x - 55.0, 99.0));
+    assert!(!app.calibration.open());
 }
 
 fn room() -> Room {

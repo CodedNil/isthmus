@@ -27,12 +27,16 @@ if [ ! -f "$keystore" ]; then
 fi
 library=${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/liblares.so
 manifest=crates/lares/android/AndroidManifest.xml
+resources=crates/lares/android/res
+icon=crates/lares/assets/lares.svg
+mapfile -t resource_files < <(find "$resources" -type f | sort)
 platform=$ANDROID_HOME/platforms/android-35/android.jar
 apk=target/lares.apk
 stamp=$apk.inputs
 inputs=$({
     printf '%s\n' "$version" "$build"
-    sha256sum "$library" "$manifest" "$platform" "$keystore" crates/lares/android/apk.sh
+    rsvg-convert --version
+    sha256sum "$library" "$manifest" "$icon" "${resource_files[@]}" "$platform" "$keystore" crates/lares/android/apk.sh
 } | sha256sum)
 if [[ -f $apk && -f $apk.idsig && -f $stamp ]] \
     && [[ $(cat "$stamp") == "$inputs $(sha256sum "$apk" "$apk.idsig")" ]]; then
@@ -45,7 +49,15 @@ staging=$(mktemp -d target/apk.XXXXXX)
 trap 'rm -rf -- "$staging"' EXIT
 mkdir -p "$staging/lib/arm64-v8a"
 cp "$library" "$staging/lib/arm64-v8a/"
-"$build/aapt2" link -o "$staging/base.apk" --manifest "$manifest" --version-name "$version" -I "$platform"
+cp -r "$resources" "$staging/res"
+mkdir -p "$staging/res/drawable-nodpi"
+# Fit the shrine and its plinth inside the launcher’s circular mask.
+rsvg-convert --export-id=emblem --width 274 --height 274 --keep-aspect-ratio \
+    --page-width 512 --page-height 512 --left 119 --top 88 \
+    "$icon" --output "$staging/res/drawable-nodpi/lares_icon.png"
+"$build/aapt2" compile --dir "$staging/res" -o "$staging/resources.zip"
+"$build/aapt2" link -o "$staging/base.apk" --manifest "$manifest" --version-name "$version" -I "$platform" \
+    "$staging/resources.zip"
 # Store native code uncompressed and page aligned so Android can load it in place.
 (cd "$staging" && zip -q -0 base.apk lib/arm64-v8a/liblares.so)
 "$build/zipalign" -f -P 16 4 "$staging/base.apk" "$staging/aligned.apk"

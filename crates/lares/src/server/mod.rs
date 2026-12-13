@@ -13,11 +13,12 @@ use std::{
     io::{self, Write as _},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
 };
 use tracing::debug;
 
@@ -138,6 +139,8 @@ async fn publish(
     history.mark_changed();
     tracks.mark_changed();
     let mut calibration = calibration::Session::default();
+    let mut sample_empty = interval(Duration::from_secs(1));
+    sample_empty.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         let deadline = calibration.deadline();
         let update = tokio::select! {
@@ -155,6 +158,13 @@ async fn publish(
                 let frame = tracks.borrow_and_update();
                 calibration.sample(&frame.observations);
                 encode(&Outgoing::Presence(&frame.tracks))?
+            }
+            _ = sample_empty.tick(), if deadline.is_some() => {
+                let frame = tracks.borrow();
+                calibration.sample(&frame.observations);
+                calibration.sample_empty(frame.coverage, Instant::now());
+                drop(frame);
+                continue;
             }
             () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 let Some(status) = calibration.finish(&model).await else { continue };

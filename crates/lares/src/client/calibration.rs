@@ -41,6 +41,8 @@ pub struct Calibration {
     until: Option<Instant>,
     countdown: u16,
     dragging: bool,
+    panel_drag: Option<f32>,
+    panel_position: f32,
     pending_label: Option<Label>,
     pending_action: bool,
     last_label: Option<Instant>,
@@ -58,6 +60,8 @@ impl Default for Calibration {
             until: None,
             countdown: 0,
             dragging: false,
+            panel_drag: None,
+            panel_position: 1.0,
             pending_label: None,
             pending_action: false,
             last_label: None,
@@ -72,23 +76,27 @@ impl Calibration {
     }
 
     pub const fn dragging(&self) -> bool {
-        self.dragging
+        self.dragging || self.panel_drag.is_some()
     }
 
     pub const fn release(&mut self) {
         self.dragging = false;
+        self.panel_drag = None;
     }
 
-    pub fn footer(&self, viewport: Vec2) -> f32 {
-        if self.open { 110.0f32.min(viewport.y * 0.29) + MARGIN * 2.0 } else { 0.0 }
+    fn scale(viewport: Vec2) -> f32 {
+        if cfg!(target_os = "android") { (viewport.min_element() / 460.0).clamp(1.0, 3.0) } else { 1.0 }
     }
 
     fn bounds(&self, view: Perspective) -> Rect {
-        let width = (view.viewport.x - MARGIN * 2.0).clamp(1.0, if self.open { 432.0 } else { 132.0 });
-        let height = if self.open { self.footer(view.viewport) - MARGIN * 2.0 } else { 34.0 };
-        let right = if self.open { view.viewport.x.midpoint(width) } else { view.viewport.x - MARGIN };
-        let bottom = view.viewport.y - MARGIN;
-        Rect::new(vec2(right - width, bottom - height), vec2(right, bottom))
+        let scale = Self::scale(view.viewport);
+        let margin = MARGIN * scale;
+        let width = (view.viewport.x - margin * 2.0).clamp(1.0, if self.open { 432.0 } else { 156.0 } * scale);
+        let height = if self.open { (110.0 * scale).min(view.viewport.y * 0.32) } else { 54.0 * scale };
+        let right = if self.open { view.viewport.x.midpoint(width) } else { view.viewport.x - margin };
+        let travel = (view.viewport.y - height - margin * 2.0).max(0.0);
+        let top = margin + travel * if self.open { self.panel_position } else { 1.0 };
+        Rect::new(vec2(right - width, top), vec2(right, top + height))
     }
 
     fn cell(panel: Rect, row: usize, column: usize) -> Rect {
@@ -127,6 +135,10 @@ impl Calibration {
         self.revision += 1;
         if !self.open {
             self.open = true;
+            return true;
+        }
+        if Self::row(panel, 0).contains(pointer) {
+            self.panel_drag = Some(pointer.y - panel.min.y);
             return true;
         }
         if self.editable() && !self.pending_action {
@@ -191,6 +203,16 @@ impl Calibration {
     }
 
     pub fn point(&mut self, view: Perspective, scene: &Scene, pointer: Vec2) {
+        if let Some(offset) = self.panel_drag {
+            let margin = MARGIN * Self::scale(view.viewport);
+            let travel = (view.viewport.y - self.bounds(view).size().y - margin * 2.0).max(1.0);
+            let position = ((pointer.y - offset - margin) / travel).clamp(0.0, 1.0);
+            if position.to_bits() != self.panel_position.to_bits() {
+                self.panel_position = position;
+                self.revision += 1;
+            }
+            return;
+        }
         if !self.dragging {
             return;
         }
@@ -234,9 +256,10 @@ impl Calibration {
 
     pub fn draw(&self, frame: &mut Frame<'_>, view: Perspective) {
         let panel = self.bounds(view);
+        let scale = Self::scale(view.viewport);
         if !self.open {
             history::panel(frame, panel, 0.98);
-            Self::text(frame, panel, "Calibrate", INK);
+            Self::text(frame, panel, "Calibrate", INK, scale);
             return;
         }
         if let Status::Preview(preview) = &self.status {
@@ -260,14 +283,15 @@ impl Calibration {
             && let Some(label) = self.label
         {
             let at = view.project(label.position, 0.0).0;
-            calibration_mark(frame, at, 16.0, MARK);
+            calibration_mark(frame, at, 16.0 * scale, MARK);
+            let inset = 49.0 * scale;
             let caption = Rect::from_center_size(
-                vec2(at.x.clamp(48.0, (view.viewport.x - 48.0).max(48.0)), at.y - 32.0),
-                vec2(90.0, 25.0),
+                vec2(at.x.clamp(inset, (view.viewport.x - inset).max(inset)), at.y - 32.0 * scale),
+                vec2(90.0, 25.0) * scale,
             );
             let (_, name) = POSTURES[label.posture as usize];
             history::panel(frame, caption, 1.0);
-            Self::text(frame, caption, name, MARK);
+            Self::text(frame, caption, name, MARK, scale);
         }
         history::panel(frame, panel, 0.98);
         let info = if self.pending_action {
@@ -279,18 +303,15 @@ impl Calibration {
                 Status::Preview(preview) if !preview.can_save => {
                     "Calibration worsened or had too little evidence".into()
                 }
-                Status::Preview(preview) if preview.matched == 0 => {
-                    format!("{} repeated empty-room marks", preview.empty)
+                Status::Preview(preview) => {
+                    format!("{} matched · {} missed · {} ghost spots", preview.matched, preview.missed, preview.empty)
                 }
-                Status::Preview(preview) => format!(
-                    "{:.2} → {:.2} m · {} matches · {} empty-room marks",
-                    preview.before, preview.after, preview.matched, preview.empty
-                ),
                 Status::Saved => "Calibration saved".into(),
                 Status::Error(error) => error.clone(),
             }
         };
-        Self::text(frame, Self::row(panel, 0), &info, INK);
+        let heading = Self::row(panel, 0);
+        Self::text(frame, heading, &info, INK, scale);
         if self.editable() {
             for (column, (posture, name)) in POSTURES.into_iter().enumerate() {
                 let cell = Self::cell(panel, 1, column);
@@ -299,14 +320,25 @@ impl Calibration {
                 if selected {
                     calibration_mark(frame, vec2(cell.center().x, cell.max.y - 3.0), 2.0, MARK);
                 }
-                Self::text(frame, cell, name, if selected { MARK } else { INK });
+                Self::text(frame, cell, name, if selected { MARK } else { INK }, scale);
             }
         } else if let Status::Preview(preview) = &self.status {
             let review = preview.validation.map_or_else(
-                || "Gold · your marker   Coral · before   Green · after".into(),
-                |[before, after]| format!("Held-out score {before:.2} → {after:.2}"),
+                || {
+                    if preview.points.is_empty() {
+                        "No confirmed positions to compare".into()
+                    } else {
+                        format!("Position error {:.2} → {:.2} m", preview.before, preview.after)
+                    }
+                },
+                |[before, after]| {
+                    format!(
+                        "Replay · misses {}→{} · wrong room {}→{} · error {:.2}→{:.2} m",
+                        before.missed, after.missed, before.wrong_room, after.wrong_room, before.error, after.error
+                    )
+                },
             );
-            Self::text(frame, Self::row(panel, 1), &review, INK);
+            Self::text(frame, Self::row(panel, 1), &review, INK, scale);
         }
         let length = format!("Duration {}s", LENGTHS[self.length]);
         for (column, control) in self.actions().into_iter().enumerate() {
@@ -325,12 +357,12 @@ impl Calibration {
             };
             let cell = Self::cell(panel, 2, column);
             history::panel(frame, cell, 0.75);
-            Self::text(frame, cell, label, INK);
+            Self::text(frame, cell, label, INK, scale);
         }
     }
 
-    fn text(frame: &mut Frame<'_>, bounds: Rect, text: &str, tint: Vec4) {
-        let size = (bounds.size().y * 0.52).clamp(7.0, 14.0);
+    fn text(frame: &mut Frame<'_>, bounds: Rect, text: &str, tint: Vec4, scale: f32) {
+        let size = (bounds.size().y * 0.52).clamp(7.0, 17.0 * scale);
         draw_text(
             frame,
             fit_line(text, size, 690.0, (bounds.size().x - 10.0).max(1.0)).centered(bounds.center()),

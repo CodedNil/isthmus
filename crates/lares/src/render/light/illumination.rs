@@ -1,15 +1,18 @@
 //! Diffuse lighting through the extruded floor plan.
 use super::{
     rays::{rounded_span, slab, slabs, span_intersection},
-    shadows::Lights,
+    shadows::{Lights, probe_visibility},
 };
 use crate::render::{WALL_HEIGHT, surface};
 use core::f32::consts::{SQRT_2, TAU};
 use isthmus_2d::prelude::*;
 
-pub const TEXEL: f32 = 0.085;
+// Diffuse lighting varies more slowly than the geometry, which has its own render resolution.
+pub const TEXEL: f32 = if cfg!(feature = "android") { 0.12 } else { 0.085 };
 pub const TILE: f32 = 0.24;
 const RAY_BIAS: f32 = 0.003;
+const PATHS: u32 = if cfg!(feature = "android") { 6 } else { 24 };
+pub const CONTACT_REACH: f32 = 0.34;
 const RAY_RANGE: f32 = 4.5;
 /// A diagonal ray crosses a tile edge on each axis.
 const MAX_STEPS: u32 = (RAY_RANGE / TILE * SQRT_2) as u32 + 2;
@@ -117,7 +120,10 @@ pub struct Source {
     pub radius: f32,
     /// Cosine exponent of the downward beam.
     pub beam_exponent: f32,
+    /// Target output for cached diffuse transport.
     pub color: Vec3,
+    /// The fixture's animated output for direct lighting.
+    pub direct_color: Vec3,
 }
 
 #[derive(Clone, Copy, ShaderData)]
@@ -126,6 +132,7 @@ pub struct Blocker {
     pub heights: Vec2,
     pub radius: f32,
     pub albedo: Vec3,
+    pub moving: bool,
 }
 
 pub fn reflectance(color: Vec3) -> Vec3 {
@@ -176,7 +183,7 @@ pub fn intersect<const ANY_HIT: bool>(blocker: Blocker, start: Vec3, ray: Vec3) 
 }
 
 /// Traverse tiles in ray order and stop as soon as the closest prism is resolved.
-fn trace<const ANY_HIT: bool>(
+fn trace<const ANY_HIT: bool, const STATIC: bool>(
     map: Map,
     grid: Grid<'_, Blocker>,
     start: Vec3,
@@ -198,6 +205,9 @@ fn trace<const ANY_HIT: bool>(
         let range = grid.range(tile);
         for index in range.x..range.y {
             let blocker = grid.item(index);
+            if STATIC && blocker.moving {
+                continue;
+            }
             let end = start.z + ray.z * best;
             if blocker.heights.x > start.z.max(end) || blocker.heights.y < start.z.min(end) {
                 continue;
@@ -228,12 +238,12 @@ pub fn footprint_distance(blocker: Blocker, point: Vec2) -> f32 {
     edge.max(Vec2::ZERO).length() + edge.max_element().min(0.0) - blocker.radius
 }
 
-pub fn probe_height(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> f32 {
+fn probe_height(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> f32 {
     let range = grid.range(map.tile(point));
     let mut height: f32 = 0.0;
     for index in range.x..range.y {
         let block = grid.item(index);
-        if block.heights.x < 0.15 && footprint_distance(block, point) < 0.0 {
+        if !block.moving && block.heights.x < 0.15 && footprint_distance(block, point) < 0.0 {
             height = height.max(block.heights.y);
         }
     }
@@ -269,39 +279,54 @@ fn hemisphere_ray(normal: Vec3, sample: Vec2) -> Vec3 {
     tangent * azimuth.x + bitangent * azimuth.y + normal * sample.x
 }
 
-/// Traces bounce lighting and near-field occlusion together.
+fn probe_ray(seed: f32, rotation: f32) -> Vec3 {
+    hemisphere_ray(Vec3::Z, vec2(seed / PATHS as f32, (seed * 0.618_034 + rotation).fract_gl()))
+}
+
+/// Height and ambient occlusion of each fixed probe. Furniture in motion contributes
+/// a contact shadow at the receiver, so it leaves no holes in the stored field.
+pub fn probe_anchor(map: Map, grid: Grid<'_, Blocker>, point: Vec2) -> Vec2 {
+    let height = probe_height(map, grid, point);
+    if height >= WALL_HEIGHT - RAY_BIAS {
+        return vec2(height, 0.0);
+    }
+    let start = point.extend(height + RAY_BIAS);
+    let rotation = surface::hash(((point - map.origin) / TEXEL).floor());
+    let mut occlusion = 0.0;
+    for i in 0..PATHS {
+        let seed = i as f32 + 0.5;
+        let direction = probe_ray(seed, rotation);
+        let distance = trace::<false, true>(map, grid, start, direction, 0.48).0;
+        occlusion += (2.0 * seed / PATHS as f32) * (1.0 - distance / 0.48).max(0.0).powi(2);
+    }
+    vec2(height, 1.0 - occlusion / PATHS as f32)
+}
+
+/// Traces bounced irradiance through the target geometry.
 pub fn transport(lights: Lights<'_>, floors: Grid<'_, Floor>, heights: &Image, has_light: bool, point: Vec2) -> Vec4 {
-    const PATHS: u32 = 24;
+    const BOUNCES: u32 = if cfg!(feature = "android") { 2 } else { 3 };
     let Lights { map, geometry, .. } = lights;
     if floor_albedo(map, floors, point) == Vec3::ZERO {
         return Vec4::ZERO;
     }
-    let height = map.probe_height(heights, point);
-    if height >= WALL_HEIGHT - RAY_BIAS {
-        return Vec4::ZERO;
+    let cell = ((point - map.origin) / TEXEL).as_ivec2();
+    let anchor = heights.texel(cell);
+    if !has_light || anchor.x >= WALL_HEIGHT - RAY_BIAS {
+        return Vec4::W * anchor.y;
     }
-    let start = point.extend(height + RAY_BIAS);
+    let start = point.extend(anchor.x + RAY_BIAS);
     let mut irradiance = Vec3::ZERO;
-    let mut occlusion = 0.0;
-    let rotation = surface::hash(((point - map.origin) / TEXEL).floor());
+    let rotation = surface::hash(cell.as_vec2());
     for i in 0..PATHS {
         let seed = i as f32 + 0.5;
-        // Stratify rays over the hemisphere and weight by projected area.
-        let elevation = seed / PATHS as f32;
-        let mut direction = hemisphere_ray(Vec3::Z, vec2(elevation, (seed * 0.618_034 + rotation).fract_gl()));
+        let mut direction = probe_ray(seed, rotation);
         let mut from = start;
-        let mut throughput = Vec3::splat(2.0 * elevation);
-        for bounce in 0..3 {
+        let mut throughput = Vec3::splat(2.0 * seed / PATHS as f32);
+        for bounce in 0..BOUNCES {
             let plane = if direction.z > 0.0 { WALL_HEIGHT } else { 0.0 };
             let plane_distance = (plane - from.z) / direction.z;
-            let limit = plane_distance.min(if has_light { RAY_RANGE } else { 0.48 });
-            let (distance, mut normal, mut albedo) = trace::<false>(map, geometry, from, direction, limit);
-            if bounce == 0 {
-                occlusion += 2.0 * elevation * (1.0 - distance / 0.48).max(0.0).powi(2);
-                if !has_light {
-                    break;
-                }
-            }
+            let limit = plane_distance.min(RAY_RANGE);
+            let (distance, mut normal, mut albedo) = trace::<false, false>(map, geometry, from, direction, limit);
             let hit = from + direction * distance;
             if normal == Vec3::ZERO {
                 if plane_distance >= RAY_RANGE {
@@ -328,11 +353,11 @@ pub fn transport(lights: Lights<'_>, floors: Grid<'_, Floor>, heights: &Image, h
             direction = hemisphere_ray(normal, vec2(sample.x.sqrt(), sample.y));
         }
     }
-    (irradiance * (1.65 / PATHS as f32)).extend(1.0 - occlusion / PATHS as f32)
+    (irradiance * (1.65 / PATHS as f32)).extend(anchor.y)
 }
 
 /// Reconstruct lighting near an obstruction from the probes the surface can see.
-fn gather(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
+fn gather(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3, moving: UVec2) -> Vec4 {
     let site = (point.truncate() - map.origin) / TEXEL - 0.5;
     let cell = site.round();
     let fraction = site - cell;
@@ -341,13 +366,18 @@ fn gather(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, poi
     for y in -1..=1 {
         for x in -1..=1 {
             let corner = vec2(x as f32, y as f32);
-            let target = map.origin + (cell + corner + 0.5) * TEXEL;
-            let sample = cache.sample_raw(map.uv(target));
+            let probe = (cell + corner).as_ivec2();
+            if probe.cmplt(IVec2::ZERO).any() || probe.cmpge(map.probes.as_ivec2()).any() {
+                continue;
+            }
+            let target = map.origin + (probe.as_vec2() + 0.5) * TEXEL;
+            let sample = cache.texel(probe);
             if sample.w <= 0.0 {
                 continue;
             }
-            let dz = map.probe_height(heights, target) + RAY_BIAS - point.z;
-            if trace::<true>(map, grid, point, (target - point.truncate()).extend(dz), 1.0).0 < 1.0 {
+            let dz = heights.texel(probe).x + RAY_BIAS - point.z;
+            let ray = (target - point.truncate()).extend(dz);
+            if trace::<true, true>(map, grid, point, ray, 1.0).0 < 1.0 {
                 continue;
             }
             let distance = (fraction - corner).abs();
@@ -357,12 +387,22 @@ fn gather(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, poi
                 Vec2::splat(0.75) - distance * distance,
                 shoulder * shoulder * 0.5,
             );
-            let blend = axis.x * axis.y;
-            value += sample * blend;
+            let mut openness: f32 = 1.0;
+            for offset in moving.x..moving.y {
+                let blocker = grid.item(offset);
+                if blocker.moving {
+                    openness = openness.min(probe_visibility(blocker, point, ray, 0.65 * TEXEL));
+                }
+            }
+            let blend = axis.x * axis.y * sample.w.clamp(0.0, 1.0);
+            // Keep the support of a probe whose path is being covered. Renormalizing
+            // by live visibility alone would make a tiny opening as bright as a wide one.
+            value += (sample.truncate() * openness).extend(sample.w) * blend;
             weight += blend;
         }
     }
-    if weight > 0.0 { value / weight } else { Vec4::W }
+    let support = weight.max(0.08);
+    (value + Vec4::W * (support - weight)) / support
 }
 
 // Sixty neighbors fit in four 15-bit masks, stored exactly in the float attachment.
@@ -393,7 +433,7 @@ pub fn filter_visibility(
             }
             let delta = vec2(x as f32, y as f32) * TEXEL;
             let dz = map.probe_height(heights, point + delta) - height;
-            if dz.abs() <= 0.09 && trace::<true>(map, grid, origin, delta.extend(dz), 1.0).0 >= 1.0 {
+            if dz.abs() <= 0.09 && trace::<true, true>(map, grid, origin, delta.extend(dz), 1.0).0 >= 1.0 {
                 mask |= filter_bit(index);
             }
             index += 1;
@@ -402,8 +442,8 @@ pub fn filter_visibility(
     mask.as_vec4()
 }
 
-pub fn filter(map: Map, visibility: &Image, cache: &Image, point: Vec2, cell: IVec2) -> Vec4 {
-    let center = cache.sample_raw(map.uv(point));
+pub fn filter(map: Map, visibility: &Image, cache: &Image, cell: IVec2) -> Vec4 {
+    let center = cache.texel(cell);
     if center.w == 0.0 {
         return center;
     }
@@ -422,7 +462,11 @@ pub fn filter(map: Map, visibility: &Image, cache: &Image, point: Vec2, cell: IV
             if !visible {
                 continue;
             }
-            let sample = cache.sample_raw(map.uv(point + vec2(x as f32, y as f32) * TEXEL));
+            let probe = cell + ivec2(x, y);
+            if probe.cmplt(IVec2::ZERO).any() || probe.cmpge(map.probes.as_ivec2()).any() {
+                continue;
+            }
+            let sample = cache.texel(probe);
             if sample.w > 0.0 {
                 let blend = (1.0 - r2 as f32 / 19.0).powi(2);
                 value += sample * blend;
@@ -436,19 +480,30 @@ pub fn filter(map: Map, visibility: &Image, cache: &Image, point: Vec2, cell: IV
 pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
     let range = grid.range(map.tile(point.truncate()));
     let mut edge = 1.42 * TEXEL;
+    let mut contact = 0.0f32;
+    let mut moving = UVec2::new(range.y, range.x);
     for index in range.x..range.y {
         let block = grid.item(index);
         let z = (block.heights.x - point.z).max(point.z - block.heights.y);
+        if !block.moving && z >= 0.11 {
+            continue;
+        }
+        let distance = footprint_distance(block, point.truncate());
+        if block.moving {
+            moving = uvec2(moving.x.min(index), index + 1);
+            let shade = (1.0 - distance.smoothstep(0.0, CONTACT_REACH)) * (1.0 - z.smoothstep(0.0, 0.18));
+            contact = contact.max(shade * 0.38);
+        }
         if z < 0.11 {
-            edge = edge.min(footprint_distance(block, point.truncate()));
+            edge = edge.min(distance);
         }
     }
-    let smooth = cache.sample_raw(map.uv(point.truncate()));
-    if edge >= 1.42 * TEXEL {
-        return smooth;
+    let mut bounce = cache.sample_raw(map.uv(point.truncate()));
+    if edge < 1.42 * TEXEL {
+        let visible = gather(map, grid, heights, cache, point, moving);
+        bounce = visible.lerp(bounce, edge.smoothstep(0.7 * TEXEL, 1.42 * TEXEL));
     }
-    let visible = gather(map, grid, heights, cache, point);
-    visible.lerp(smooth, (edge / TEXEL - 0.7).clamp(0.0, 0.72) / 0.72)
+    bounce * (1.0 - contact)
 }
 
 #[cfg(test)]
@@ -462,6 +517,7 @@ mod tests {
             radius: 0.0,
             heights: vec2(0.70, 0.90),
             albedo: Vec3::ONE,
+            moving: false,
         };
         let (distance, normal) = intersect::<false>(block, Vec3::Z, Vec3::NEG_Z);
         assert!((distance - 0.10).abs() < 0.0001);

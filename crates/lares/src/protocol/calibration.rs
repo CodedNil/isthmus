@@ -40,10 +40,19 @@ pub struct Preview {
     pub points: Vec<[Vec2; 3]>,
     pub empty_points: Vec<Vec2>,
     pub matched: u16,
+    pub missed: u16,
     pub empty: u16,
     pub before: f32,
     pub after: f32,
-    /// Cross-validation score for earlier sessions before and after applying this recording.
-    pub validation: Option<[f32; 2]>,
+    pub validation: Option<[ReplayMetrics; 2]>,
     pub can_save: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct ReplayMetrics {
+    pub frames: u16,
+    pub missed: u16,
+    pub extra: u16,
+    pub wrong_room: u16,
+    pub error: f32,
 }

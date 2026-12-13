@@ -174,6 +174,12 @@ fn readings(
     }
     let mut readings = ZONES.map(|zone| match occupied[zone as usize] {
         Some((seen, detection)) if seen >= since => (Reading::Occupied(seen), Some(detection)),
+        None if frame.held.iter().any(|&(until, position)| {
+            now < until && LightGroup::locate(origin + position * vec2(1.0, -1.0)) == Some(zone)
+        }) =>
+        {
+            (Reading::Unknown, None)
+        }
         None if zone.devices().coverage.iter().all(|&source| frame.coverage[source].known(now)) => {
             (Reading::Empty, None)
         }
@@ -204,19 +210,8 @@ fn readings(
 
 // Only use forecasts through openings when deciding to switch on a different room.
 fn predicted_zone(from: Vec2, to: Vec2, bedroom_open: bool) -> Option<LightGroup> {
-    let crosses = |axis: usize, boundary: f32, span: [f32; 2]| {
-        let progress = (boundary - from[axis]) / (to[axis] - from[axis]);
-        (0.0..=1.0).contains(&progress) && (span[0]..=span[1]).contains(&from.lerp(to, progress)[1 - axis])
-    };
-    let allowed = match (RoomId::at(from)?, RoomId::at(to)?) {
-        (RoomId::Hall, RoomId::Bedroom) | (RoomId::Bedroom, RoomId::Hall) => {
-            bedroom_open && crosses(0, 3.60, [0.10, 0.72])
-        }
-        (RoomId::Hall, RoomId::Lounge) | (RoomId::Lounge, RoomId::Hall) => crosses(1, -0.05, [-0.78, 0.18]),
-        (RoomId::Kitchen, RoomId::Lounge) | (RoomId::Lounge, RoomId::Kitchen) => crosses(1, -0.05, [-5.10, -3.10]),
-        _ => false,
-    };
-    allowed.then(|| LightGroup::locate(to)).flatten()
+    let doorway = RoomId::opening(from, to)?;
+    (doorway != RoomId::Bedroom || bedroom_open).then(|| LightGroup::locate(to)).flatten()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

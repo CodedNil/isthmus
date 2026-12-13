@@ -2,6 +2,8 @@
 use super::{App, connection, forecast};
 #[cfg(not(target_os = "android"))]
 use crate::protocol::{History, Snapshot};
+#[cfg(target_os = "android")]
+use crate::render::pipeline::prepare_font;
 use crate::{
     floor_plan::model,
     render::{
@@ -14,6 +16,7 @@ use isthmus::{
     glam::{Vec2, Vec3, Vec4, Vec4Swizzles as _},
     vk::{PhysicalDeviceProperties, PhysicalDeviceType},
 };
+use isthmus_2d::{Quad, Rect};
 #[cfg(not(target_os = "android"))]
 use std::net::SocketAddr;
 use std::{
@@ -36,7 +39,10 @@ pub struct Runtime {
     next_frame: Instant,
     gpu: Renderer,
     surface: SurfaceHandle,
-    view: View,
+    view: Option<View>,
+    preview_size: Option<[u32; 2]>,
+    startup_complete: bool,
+    first_plan: bool,
     connection: connection::Connection,
     weather: watch::Receiver<Option<Arc<forecast::Forecast>>>,
     animation_started: Instant,
@@ -54,7 +60,6 @@ impl Runtime {
         (self.connection.home.clone(), self.connection.history.clone())
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn reconfigure(&mut self) {
         self.last_rendered = None;
         self.redraw();
@@ -96,7 +101,7 @@ impl Runtime {
         let accepts = |adapter: &PhysicalDeviceProperties| {
             matches!(adapter.device_type, PhysicalDeviceType::DISCRETE_GPU | PhysicalDeviceType::INTEGRATED_GPU)
         };
-        let (mut gpu, surface) = Renderer::new_with_adapter_filter_and_cache(window, size, accepts, cache)
+        let (gpu, surface) = Renderer::new_with_adapter_filter_and_cache(window, size, accepts, cache)
             .map_err(|error| format!("Could not start the Lares hardware Vulkan renderer: {error}"))?;
         let mut app =
             App::new(Scene::new(&model::rooms(), utc_now()), Vec2::from_array(size.map(|pixels| pixels as f32)));
@@ -105,14 +110,17 @@ impl Runtime {
         app.scene.sync_history(&connection.history.borrow_and_update());
         app.scene.advance_lights(f32::INFINITY);
         app.scene.forecast.clone_from(&weather.borrow_and_update());
-        let view = View::new(&mut gpu, &app.scene);
+        app.scene.settle_initial_doors(&app.presence);
         let now = Instant::now();
         Ok(Self {
             app,
             next_frame: now,
             gpu,
             surface,
-            view,
+            view: None,
+            preview_size: None,
+            startup_complete: false,
+            first_plan: true,
             connection,
             weather,
             animation_started: now,
@@ -130,8 +138,86 @@ impl Runtime {
     }
 
     #[cfg(target_os = "android")]
-    pub fn ready(&mut self) -> Result<bool, RenderError> {
-        self.gpu.pipelines_ready()
+    pub fn detach_window(&mut self) {
+        self.gpu.remove_surface(self.surface);
+        self.setup_frame = None;
+        self.preview_size = None;
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn attach_window(&mut self, window: impl Window, size: [u32; 2]) -> Result<(), Box<dyn Error>> {
+        self.surface = self.gpu.add_surface(window, size)?;
+        self.last_frame = Instant::now();
+        self.reconfigure();
+        Ok(())
+    }
+
+    /// Present the authored layout while the driver prepares the full renderer.
+    pub fn startup(&mut self, size: [u32; 2], present: impl FnOnce()) -> Result<bool, RenderError> {
+        if self.startup_complete {
+            return Ok(true);
+        }
+        let viewport = Vec2::from_array(size.map(|value| value as f32));
+        self.app.resize(viewport);
+        let globals = Globals {
+            camera: self.app.view,
+            sun: self.app.scene.sun,
+            weather: WeatherCondition::default(),
+            weather_time: 0.0,
+        };
+        self.next_frame = Instant::now() + Duration::from_millis(8);
+        if self.preview_size != Some(size) {
+            self.gpu.resize(self.surface, size);
+            present();
+            self.gpu.render(|render| {
+                render.surface("Floor plan preview", self.surface, viewport, globals, |mut frame| {
+                    use crate::render::surface::{HEIGHT_SCALE, Layer, Mark};
+                    let camera = globals.camera;
+                    frame
+                        .shader("startup background")
+                        .bounds(Rect::new(Vec2::ZERO, viewport))
+                        .fill(Vec4::new(0.035, 0.062, 0.067, 1.0));
+                    let scene = &self.app.scene;
+                    let items = scene
+                        .floors
+                        .iter()
+                        .map(|&item| (item, Layer::Floor))
+                        .chain(scene.objects.iter().map(|&item| (item, Layer::Furniture)))
+                        .chain(scene.walls.iter().map(|&item| (item, Layer::Wall)));
+                    for (item, layer) in items {
+                        let mark = Mark::new(item, layer);
+                        let height =
+                            if layer == Layer::Floor { 0.0 } else { (item.pos.z + item.size.z * 0.5) * HEIGHT_SCALE };
+                        let (center, scale) = camera.project(mark.quad.center, height);
+                        let shape: Quad = Quad::new(center, mark.quad.size * scale, camera.direction(mark.quad.axis));
+                        let color = mark.color * if layer == Layer::Floor { 0.55 } else { 0.72 };
+                        frame.shader("startup footprint").with(shape).shape(|_| shape).fill(color.extend(1.0));
+                    }
+                });
+            })?;
+            self.preview_size = Some(size);
+            tracing::info!(elapsed = ?self.animation_started.elapsed(), "Floor plan preview submitted");
+            return Ok(false);
+        }
+        if self.gpu.frame_pending() {
+            return Ok(false);
+        }
+        if self.view.is_none() {
+            let scene = &mut self.app.scene;
+            scene.sync_home(&self.connection.home.borrow_and_update());
+            scene.advance_lights(f32::INFINITY);
+            scene.settle_initial_doors(&self.app.presence);
+            self.view = Some(View::new(&mut self.gpu, scene));
+        }
+        if !self.gpu.pipelines_ready()? {
+            return Ok(false);
+        }
+        let view = self.view.as_mut().expect("a view for startup lighting");
+        self.startup_complete = view.prepare_lighting(&mut self.gpu, globals)?;
+        if self.startup_complete {
+            tracing::info!(elapsed = ?self.animation_started.elapsed(), "Initial lighting ready");
+        }
+        Ok(self.startup_complete)
     }
 
     #[cfg(target_os = "android")]
@@ -148,12 +234,9 @@ impl Runtime {
     }
 
     #[cfg(target_os = "android")]
-    pub fn draw_setup(
-        &mut self,
-        size: [u32; 2],
-        setup: Option<&super::platform::ServerSetup>,
-    ) -> Result<(), RenderError> {
-        let stamp = (setup.map_or(0, |setup| setup.revision + 1), size);
+    pub fn draw_setup(&mut self, size: [u32; 2], setup: &super::platform::ServerSetup) -> Result<(), RenderError> {
+        prepare_font();
+        let stamp = (setup.revision, size);
         self.next_frame = Instant::now() + Duration::from_millis(100);
         if self.setup_frame == Some(stamp) {
             return Ok(());
@@ -168,19 +251,11 @@ impl Runtime {
         };
         self.gpu.render(|render| {
             render.surface("Server setup", self.surface, viewport, globals, |mut frame| {
-                if let Some(setup) = setup {
-                    setup.draw(&mut frame, viewport);
-                } else {
-                    use crate::render::overlay::{draw_text, fit_line};
-                    draw_text(
-                        &mut frame,
-                        fit_line("Opening floor plan…", 32.0, 680.0, viewport.x * 0.85).centered(viewport * 0.5),
-                        Vec4::splat(0.94),
-                    );
-                }
+                setup.draw(&mut frame, viewport);
             });
         })?;
         self.last_rendered = None;
+        self.preview_size = None;
         self.setup_frame = Some(stamp);
         Ok(())
     }
@@ -200,12 +275,14 @@ impl Runtime {
         let elapsed = started.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = started;
         self.send_commands();
+        let view = self.view.as_mut().expect("lighting is prepared before drawing the plan");
         let app = &mut self.app;
         app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
         consume(&mut self.connection.tracks, |tracks| app.presence.ingest(tracks));
+        let mut changed = consume(&mut self.connection.home, |snapshot| app.scene.sync_home(snapshot));
         // Anything that fades or glides needs another frame even if this one matches the last.
-        let mut changed = app.scene.advance_lights(elapsed);
-        changed |= consume(&mut self.connection.home, |snapshot| app.scene.sync_home(snapshot));
+        changed |= view.lighting_blending();
+        changed |= app.scene.advance_lights(elapsed);
         changed |= consume(&mut self.connection.history, |history| app.scene.sync_history(history));
         changed |= consume(&mut self.connection.calibration, |status| app.calibration.status(status.clone()));
         changed |= consume(&mut self.weather, |forecast| app.scene.forecast.clone_from(forecast));
@@ -224,7 +301,7 @@ impl Runtime {
         self.airflow_phase = (self.airflow_phase + (airflow.yzw() * 16.0 + 7.0) * step) % (TAU * 100.0);
 
         let weather = app.scene.forecast.as_ref().map(|forecast| forecast.current).unwrap_or_default();
-        let animated = weather != WeatherCondition::default()
+        let animated = weather.animates()
             || *airflow != Vec4::ZERO
             || app.overlays.tower_sweep > 0.0
             || app.scene.lit_bulbs().next().is_some();
@@ -254,7 +331,7 @@ impl Runtime {
         prepare();
         let globals = Globals { weather_time: animation_tick as f32 * tick.as_secs_f32(), ..globals };
         let overlays = Overlays { airflow_phase: self.airflow_phase, ..app.overlays };
-        match self.view.record(
+        match view.record(
             &mut self.gpu,
             globals,
             &app.scene,
@@ -264,6 +341,10 @@ impl Runtime {
             &app.calibration,
         ) {
             Ok(()) => {
+                if self.first_plan {
+                    self.first_plan = false;
+                    tracing::info!(elapsed = ?self.animation_started.elapsed(), "First lit plan submitted");
+                }
                 self.last_rendered = Some((stamp, animation_tick));
                 return Ok(true);
             }
@@ -273,7 +354,7 @@ impl Runtime {
             }
             Err(RenderError::Gpu(_) | RenderError::DeviceLost(_)) => {
                 self.gpu.recover()?;
-                self.view.invalidate();
+                view.invalidate();
             }
             Err(error) => return Err(error.into()),
         }

@@ -7,12 +7,12 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
     <!-- The presence radars are reached over the local network. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="Lares" android:hasCode="false" android:extractNativeLibs="false">
+    <application android:label="Lares" android:icon="@mipmap/lares" android:hasCode="false" android:extractNativeLibs="false">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|density|uiMode"
-            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            android:theme="@style/LaresTheme">
             <meta-data android:name="android.app.lib_name" android:value="lares" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

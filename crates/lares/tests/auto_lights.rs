@@ -6,6 +6,7 @@
 )]
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
     array,
@@ -144,7 +145,7 @@ impl Ha {
         self.replies
             .send(json!({
                 "type": "event", "id": subscription,
-                "event": {"event_type": kind, "data": data, "origin": "LOCAL", "context": context}
+                "event": {"event_type": kind, "data": data, "origin": "LOCAL", "context": context, "time_fired": Timestamp::now().to_string()}
             }))
             .await
             .unwrap();
@@ -301,6 +302,10 @@ async fn map_room_controls_lights_until_a_remote_takes_over() {
         let desk = Some((1.49, 5.19));
         publish(&mut kitchen, desk).await;
         ha.no_service(Duration::from_secs(2)).await;
+        publish(&mut kitchen, desk).await;
+        // LiveTrack continues reporting the person in the lounge. Keep coverage
+        // current until vacancy is established after the relocation is confirmed.
+        sleep(Duration::from_secs(2)).await;
         publish(&mut kitchen, desk).await;
         let first_off = ha.light_request("turn_off").await;
         let attempted = Instant::now();

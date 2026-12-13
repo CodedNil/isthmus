@@ -119,7 +119,7 @@ impl<'event> EntityState<'event> {
             value,
             attributes: &state["attributes"],
             changed: stamp(&state["last_changed"]),
-            reported: stamp(&state["last_reported"]).or_else(|| stamp(&state["last_updated"])),
+            reported: stamp(&state["last_reported"]),
             exists: !state.is_null(),
         }
     }
@@ -154,7 +154,7 @@ impl<'event> StateChange<'event> {
             entity: data["entity_id"].as_str()?,
             old: EntityState::read(&data["old_state"]),
             new: EntityState::read(new),
-            context: event.get("context").unwrap_or_else(|| &new["context"]),
+            context: &event["context"],
             fired: stamp(&event["time_fired"]),
         })
     }

@@ -15,6 +15,7 @@ let
     desktopName = "Lares";
     comment = "Smart-home floor plan";
     exec = "lares";
+    icon = "lares";
     terminal = false;
     categories = [ "Utility" ];
   };
@@ -124,6 +125,7 @@ let
             extraRustcOpts = wildLinkerFlags ++ [ "--remap-path-prefix=${rust}=/rustc" ];
             postFixup = ''
               patchelf --add-rpath "${vulkanRpath}" "$out/bin/lares"
+              install -Dm644 ${./crates/lares/assets/lares.svg} "$out/share/icons/hicolor/scalable/apps/lares.svg"
               mkdir -p "$out/share/applications"
               ln -s ${laresDesktopItem}/share/applications/lares.desktop "$out/share/applications/lares.desktop"
             '';

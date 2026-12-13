@@ -3,13 +3,11 @@ use crate::{
     protocol::{LIGHT_HISTORY_LIMIT, LightEvent, LightGroup, LightTrigger, Snapshot},
     server::home_assistant::event::{Reply, StateChange},
 };
-use jiff::Timestamp;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::Instant;
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
-const HARDWARE_ECHO: Duration = Duration::from_secs(2);
 const CONTEXT_LIFETIME: Duration = Duration::from_secs(30);
 
 struct Intent {
@@ -74,11 +72,11 @@ impl History {
 
     pub(super) fn record(&mut self, group: LightGroup, change: StateChange<'_>, at: Instant) {
         let Some(on) = change.new.power().filter(|&on| change.old.power() == Some(!on)) else { return };
-        let time = change.new.changed.or(change.fired).unwrap_or_else(Timestamp::now).as_second();
+        let Some(time) = change.fired else { return };
         let context = change.context;
         let trigger = if context["user_id"].is_string() { LightTrigger::HomeAssistant } else { LightTrigger::Unknown };
         let context = ["id", "parent_id"].map(|key| context[key].as_str().map(str::to_owned));
-        self.pending.push(Transition { group, at, context, event: LightEvent { time, on, trigger } });
+        self.pending.push(Transition { group, at, context, event: LightEvent { time: time.as_second(), on, trigger } });
     }
 
     pub(super) fn publish(&mut self, state: &mut Snapshot, now: Instant) -> bool {
@@ -133,23 +131,6 @@ fn trigger<'intent>(
     if let Some(intent) = candidates.clone().find(|intent| !own(intent) && context_matches(intent)) {
         return intent.trigger;
     }
-    let recent = candidates.clone().filter(|intent| (intent.at..intent.at + HARDWARE_ECHO).contains(&transition.at));
-    let mut local = recent.clone().filter(|intent| own(intent));
-    // Some hardware creates a new context for the state report. Use the successful local call only
-    // when its timing is unambiguous and there is no evidence of a different Home Assistant action.
-    if transition.event.trigger == LightTrigger::Unknown
-        && !recent.clone().any(|intent| {
-            !own(intent)
-                && !candidates
-                    .clone()
-                    .any(|local| own(local) && local.context.is_some() && local.context == intent.context)
-        })
-        && let Some(intent) = local.next()
-        && intent.request.is_none()
-        && local.next().is_none()
-    {
-        return intent.trigger;
-    }
     transition.event.trigger
 }
 
@@ -163,8 +144,9 @@ mod tests {
     fn transition(on: bool, context: &Value) -> Value {
         let (old, new) = if on { ("off", "on") } else { ("on", "off") };
         json!({
-            "context": context, "data": { "old_state": {"state":old}, "new_state": {
-                "state":new, "last_changed":"2026-12-06T12:00:00Z",
+            "context": context, "time_fired":"2026-12-06T12:00:00Z",
+            "data": { "old_state": {"state":old}, "new_state": {
+                "state":new,
             } }
         })
     }
@@ -191,6 +173,10 @@ mod tests {
         assert!(history.publish(&mut snapshot, now));
         assert_eq!(snapshot.light_history[LightGroup::Hall as usize][0].trigger, LightTrigger::Remote);
         assert_eq!(snapshot.light_history[LightGroup::Hall as usize][1].trigger, auto);
+
+        history.observe(LightGroup::Hall, &transition(true, &json!({"id":"physical"})), now);
+        assert!(history.publish(&mut snapshot, now));
+        assert_eq!(snapshot.light_history[LightGroup::Hall as usize][0].trigger, LightTrigger::Unknown);
 
         // Brightness-only reports never add a switch.
         history.observe(

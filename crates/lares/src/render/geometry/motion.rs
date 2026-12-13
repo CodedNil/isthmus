@@ -19,6 +19,7 @@ pub struct Mover {
     /// How far the object is from its authored pose (0) to its moved one (1).
     amount: f32,
     contact_open: bool,
+    moving_open: bool,
 }
 
 impl Mover {
@@ -31,7 +32,16 @@ impl Mover {
             Kind::Chair => (None, -4.0),
             _ => return None,
         };
-        Some(Self { index, rest: object, hinge, turn: turn.to_radians(), dwell: 0.0, amount: 0.0, contact_open: false })
+        Some(Self {
+            index,
+            rest: object,
+            hinge,
+            turn: turn.to_radians(),
+            dwell: 0.0,
+            amount: 0.0,
+            contact_open: false,
+            moving_open: false,
+        })
     }
 
     pub fn pose(&self, amount: f32) -> Object {
@@ -46,6 +56,33 @@ impl Mover {
 
     pub fn reach(&self) -> f32 {
         self.rest.pos.distance(self.pose(1.0).pos)
+    }
+
+    /// The endpoint used for the diffuse light field while the visible object moves.
+    pub fn target_pose(&self) -> Object {
+        self.pose(self.endpoint())
+    }
+
+    pub fn lighting_gap(&self) -> f32 {
+        self.gap_at(self.amount)
+    }
+
+    pub fn target_gap(&self) -> f32 {
+        self.gap_at(self.endpoint())
+    }
+
+    fn gap_at(&self, amount: f32) -> f32 {
+        let motion = amount.smoothstep(0.0, 1.0);
+        if self.hinge.is_some() {
+            // Light starts leaking after the free edge clears the leaf's thickness.
+            ((self.turn.abs() * motion).sin() * self.rest.size.x - self.rest.size.y * 0.5).max(0.0)
+        } else {
+            motion
+        }
+    }
+
+    pub const fn endpoint(&self) -> f32 {
+        if self.moving_open { 1.0 } else { 0.0 }
     }
 
     pub const fn contact(&self) -> Option<Door> {
@@ -87,11 +124,14 @@ impl Mover {
             (presence.occupied(self.pose(1.0).pos.truncate(), 0.45), 1.5, 1.2)
         };
         self.dwell = if wanted { self.dwell + dt } else { 0.0 };
-        let step = if wanted && self.dwell >= delay { dt } else { -dt } / duration;
+        let moving_open = wanted && self.dwell >= delay;
+        let retargeted = self.moving_open != moving_open;
+        self.moving_open = moving_open;
+        let step = if self.moving_open { dt } else { -dt } / duration;
         let amount = (self.amount + step).clamp(0.0, 1.0);
         let moved = self.amount.to_bits() != amount.to_bits();
         self.amount = amount;
-        moved.then(|| self.pose(amount))
+        (moved || retargeted).then(|| self.pose(amount))
     }
 }
 
@@ -99,6 +139,22 @@ impl Mover {
 mod tests {
     use super::*;
     use crate::protocol::tracks::Track;
+
+    #[test]
+    fn door_lighting_follows_the_actual_opening() {
+        let object = Object::new(Kind::Door, vec3(0.5, 0.0, 0.9), vec3(1.0, 0.04, 1.8));
+        let mut door = Mover::new(0, object, 1.0).unwrap();
+        let presence = Presence::default();
+        assert!(door.advance(true, None, &presence, 0.015).is_some_and(|pose| pose != door.target_pose()));
+        assert!(door.target_pose() == door.pose(1.0));
+        assert!(door.lighting_gap() < f32::EPSILON);
+        assert!(door.advance(true, None, &presence, 0.08).is_some());
+        assert!(door.lighting_gap() > 0.0 && door.lighting_gap() < door.target_gap());
+        assert!(door.advance(true, None, &presence, 0.05).is_some_and(|pose| pose != door.target_pose()));
+        assert!(door.target_pose() == door.pose(1.0));
+        assert!(door.advance(false, None, &presence, 0.0).is_some());
+        assert!(door.target_pose() == door.pose(0.0));
+    }
 
     #[test]
     fn the_chair_waits_for_someone_to_settle() {

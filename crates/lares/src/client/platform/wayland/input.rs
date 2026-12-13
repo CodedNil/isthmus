@@ -4,21 +4,17 @@ use crate::client::App;
 use isthmus::glam::{Vec2, vec2};
 use std::time::Instant;
 use wayland_client::{
-    Proxy as _, WEnum, delegate_noop,
+    WEnum, delegate_noop,
     protocol::{
         wl_pointer::{self, WlPointer},
         wl_seat::{self, WlSeat},
         wl_touch::{self, WlTouch},
     },
 };
-use wayland_protocols::wp::cursor_shape::v1::client::{
-    wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
-    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
-};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 
 #[derive(Default)]
 pub(super) struct Input {
-    pub(super) cursors: Option<WpCursorShapeManagerV1>,
     pub(super) cursor: Option<WpCursorShapeDeviceV1>,
     pub(super) pointer: Option<WlPointer>,
     pub(super) touch: Option<WlTouch>,
@@ -104,25 +100,20 @@ dispatch!(WlSeat, |state, proxy, event, queue| {
         if capabilities.contains(wl_seat::Capability::Pointer) {
             if state.input.pointer.is_none() {
                 let pointer = proxy.get_pointer(queue, ());
-                state.input.cursor =
-                    state.input.cursors.as_ref().map(|manager| manager.get_pointer(&pointer, queue, ()));
+                state.input.cursor = Some(state.shell.cursors.get_pointer(&pointer, queue, ()));
                 state.input.pointer = Some(pointer);
             }
         } else if let Some(pointer) = state.input.pointer.take() {
             if let Some(cursor) = state.input.cursor.take() {
                 cursor.destroy();
             }
-            if pointer.version() >= 3 {
-                pointer.release();
-            }
+            pointer.release();
             state.pointer_unfocused();
         }
         if capabilities.contains(wl_seat::Capability::Touch) {
             state.input.touch.get_or_insert_with(|| proxy.get_touch(queue, ()));
         } else if let Some(touch) = state.input.touch.take() {
-            if touch.version() >= 3 {
-                touch.release();
-            }
+            touch.release();
             if state.input.touch_id.is_some() {
                 state.release_input();
             }

@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use std::{array, collections::BTreeMap, io, mem, path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
-const EXPECTED_STATE_WINDOW: Duration = Duration::from_secs(2);
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTEXT_LIFETIME: Duration = Duration::from_secs(30);
 const RAIN_MAX_AGE: i64 = 24 * 60 * 60;
@@ -49,7 +48,7 @@ impl Conditions {
     }
 
     fn at(&self, ts: Timestamp) -> Environment {
-        let fresh = self.rain_reported.is_none_or(|sent| ts.as_second() - sent.as_second() <= RAIN_MAX_AGE);
+        let fresh = self.rain_reported.is_some_and(|sent| ts.as_second() - sent.as_second() <= RAIN_MAX_AGE);
         Environment { rain: self.environment.rain.filter(|_| fresh), ..self.environment }
     }
 }
@@ -152,7 +151,7 @@ impl Lighting {
             group.detection = None;
             // Treat a change during a connection gap as physical control.
             if let Some((before, after)) = group.previous.zip(actual)
-                && after.change_from(before).is_some()
+                && after.differs_from(before)
             {
                 group.visit.manual(after.on, now);
             }
@@ -163,7 +162,7 @@ impl Lighting {
     /// The group a light call switches, and whether it leaves it on.
     fn intent(entity: &str, service: &str, data: &Value, home: &Home) -> Option<(LightGroup, bool)> {
         let group = ZONES.into_iter().find(|&zone| matches(zone, entity, home)).or_else(|| home.group(entity))?;
-        let actual = home.lights.get(entity).and_then(LightState::from_light).or_else(|| current(group, home));
+        let actual = home.lights.get(entity).and_then(LightState::from_light);
         Some((group, intent_power(service, data, actual.map(|light| light.on))?))
     }
 
@@ -200,8 +199,7 @@ impl Lighting {
     /// Records that a decided switch went out as request `id`, so its echoes and result can be matched.
     pub(in crate::server) fn sent(&mut self, switch: &Switch, id: u64, now: Instant) {
         let on = switch.action.powered();
-        let brightness = request_brightness(&switch.call.data);
-        self.echoes.expect(switch.zone, LightState { on, brightness }, id, now);
+        self.echoes.expect(switch.zone, id, now);
         self.history.command(switch.zone, on, id, switch.trigger, now);
     }
 
@@ -211,7 +209,7 @@ impl Lighting {
         let Some((group, on)) = Self::intent(entity, call.service, &call.data, home) else { return };
         if let Some(zone) = self.groups.get_mut(group as usize) {
             zone.visit.manual(on, now);
-            self.echoes.expect(group, LightState { on, brightness: request_brightness(&call.data) }, id, now);
+            self.echoes.expect(group, id, now);
         }
         self.history.command(group, on, id, LightTrigger::Lares, now);
     }
@@ -230,8 +228,8 @@ impl Lighting {
                     && let Some(report) = LightState::from_ha(change.new)
                 {
                     zone.previous = Some(report.output());
-                    if let Some(output) = LightState::from_ha(change.old).and_then(|old| report.change_from(old)) {
-                        self.echoes.report(group, output, change.context, now);
+                    if LightState::from_ha(change.old).is_some_and(|old| report.differs_from(old)) {
+                        self.echoes.push(group, report.on, change.context, now);
                     }
                 }
             }
@@ -319,25 +317,14 @@ impl LightState {
         Self { brightness: self.brightness.filter(|&level| level <= 255), ..self }
     }
 
-    fn change_from(self, old: Self) -> Option<Self> {
-        if self.on != old.on {
-            return Some(Self { brightness: None, ..self });
-        }
-        let (now, before) = self.brightness.zip(old.brightness)?;
-        (self.on && now.abs_diff(before) > 1).then_some(Self { brightness: Some(now.min(255)), ..self })
+    fn differs_from(self, old: Self) -> bool {
+        self.on != old.on
+            || (self.on && self.brightness.zip(old.brightness).is_some_and(|(now, before)| now.abs_diff(before) > 1))
     }
 }
 
 fn percent_to_level(percent: f64) -> u8 {
     (percent * 255.0 / 100.0).round() as u8
-}
-
-/// The brightness a light service call asks for, from 0 to 255.
-fn request_brightness(data: &Value) -> Option<u64> {
-    data["brightness"]
-        .as_u64()
-        .filter(|&level| level <= 255)
-        .or_else(|| data["brightness_pct"].as_f64().map(|percent| u64::from(percent_to_level(percent))))
 }
 
 fn intent_power(service: &str, data: &Value, actual: Option<bool>) -> Option<bool> {
@@ -374,15 +361,13 @@ struct Signal {
 #[derive(Default)]
 struct Echoes {
     pending: BTreeMap<u64, (LightGroup, Instant)>,
-    expected: [Option<(LightState, Instant)>; 5],
     own: Vec<(String, Instant)>,
     signals: Vec<Signal>,
 }
 
 impl Echoes {
-    fn expect(&mut self, zone: LightGroup, target: LightState, id: u64, now: Instant) {
+    fn expect(&mut self, zone: LightGroup, id: u64, now: Instant) {
         self.pending.insert(id, (zone, now + ACK_TIMEOUT));
-        self.expected[zone as usize] = Some((target, now));
     }
 
     fn result(&mut self, reply: Reply<'_>, now: Instant) {
@@ -390,20 +375,6 @@ impl Echoes {
             && let Some(context) = reply.context()
         {
             self.own.push((context.to_owned(), now + CONTEXT_LIFETIME));
-        }
-    }
-
-    fn report(&mut self, zone: LightGroup, state: LightState, context: &Value, at: Instant) {
-        // Match fallback hardware echoes even when the integration invents a new context.
-        let matching = self.expected[zone as usize].is_some_and(|(target, sent)| {
-            state.on == target.on
-                && (sent..sent + EXPECTED_STATE_WINDOW).contains(&at)
-                && state
-                    .brightness
-                    .is_none_or(|level| target.brightness.is_some_and(|wanted| level.abs_diff(wanted) <= 2))
-        });
-        if !matching {
-            self.push(zone, state.on, context, at);
         }
     }
 
@@ -455,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_state_fallback_never_discards_an_external_service_intent() {
+    fn only_our_context_suppresses_a_light_echo() {
         let mut echoes = Echoes::default();
         let now = Instant::now();
         let zone = LightGroup::Hall;
@@ -464,7 +435,7 @@ mod tests {
             echoes.apply(at, |zone, on, at| drained.push((zone, on, at)));
             drained
         };
-        echoes.expect(zone, LightState { on: true, brightness: Some(80) }, 5, now);
+        echoes.expect(zone, 5, now);
         for id in ["our-context", "same-state-remote-on"] {
             echoes.push(zone, true, &json!({"id":id}), now);
         }
@@ -473,16 +444,9 @@ mod tests {
         echoes.result(Reply { id: 5, success: true, result: &json!({"context":{"id":"our-context"}}) }, later);
         assert_eq!(drain(&mut echoes, later), [(zone, true, now)]);
 
-        let after = now + EXPECTED_STATE_WINDOW;
-        for (id, at, on, brightness, manual) in [
-            ("radio-context", later, true, None, None),
-            ("radio-dim", later, true, Some(81), None),
-            ("different-intent", later, false, None, Some((zone, false, later))),
-            ("late-physical", after, true, None, Some((zone, true, after))),
-        ] {
-            echoes.report(zone, LightState { on, brightness }, &json!({"id":id}), at);
-            assert_eq!(drain(&mut echoes, at), manual.into_iter().collect::<Vec<_>>(), "{id}");
-        }
+        echoes.push(zone, true, &json!({"parent_id":"our-context"}), later);
+        echoes.push(zone, true, &json!({"id":"physical-same-state"}), later);
+        assert_eq!(drain(&mut echoes, later), [(zone, true, later)]);
     }
 
     #[test]
@@ -536,10 +500,10 @@ mod tests {
         let initial = run(&mut lighting, &state, &frame, arrived, 5);
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0]["target"]["entity_id"], group);
-        let level = request_brightness(&initial[0]["service_data"]).unwrap();
+        let level = u64::from(percent_to_level(initial[0]["service_data"]["brightness_pct"].as_f64().unwrap()));
         message(
             &mut lighting,
-            &json!({"id":1, "type":"event", "event":{"context":{"id":"auto"}, "data":{
+            &json!({"id":1, "type":"event", "event":{"context":{"id":"auto"}, "time_fired":Timestamp::now().to_string(), "data":{
                 "entity_id":group, "old_state":{"state":"off"}, "new_state":{"state":"on", "attributes":{"brightness":level}}
             }}}),
             &state,

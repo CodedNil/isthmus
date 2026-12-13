@@ -15,6 +15,20 @@ pub struct WeatherCondition {
     pub hail: f32,
 }
 
+impl WeatherCondition {
+    pub const fn animates_sky(self) -> bool {
+        self.cloud > VISIBLE_ALPHA || self.fog > VISIBLE_ALPHA
+    }
+
+    pub const fn animates(self) -> bool {
+        self.animates_sky()
+            || self.rain > VISIBLE_ALPHA
+            || self.snow > VISIBLE_ALPHA
+            || self.hail > VISIBLE_ALPHA
+            || self.lightning > 0.0
+    }
+}
+
 fn avalanche(mut value: UVec2) -> UVec2 {
     value = value.wrapping_mul(UVec2::splat(1_664_525)).wrapping_add(UVec2::splat(1_013_904_223));
     value.x = value.x.wrapping_add(value.y.wrapping_mul(1_664_525));

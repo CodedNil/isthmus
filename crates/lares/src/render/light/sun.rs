@@ -23,6 +23,10 @@ pub struct Sun {
 }
 
 impl Sun {
+    pub fn reaches_windows(self) -> bool {
+        self.sky.max_element() > 0.0 || self.radiance.max_element() > 0.0
+    }
+
     pub fn at_utc(unix_seconds: f64) -> Self {
         let timestamp = Timestamp::from_second(unix_seconds.floor() as i64).unwrap_or(Timestamp::UNIX_EPOCH);
         let date = TimeZone::UTC.to_datetime(timestamp).date();

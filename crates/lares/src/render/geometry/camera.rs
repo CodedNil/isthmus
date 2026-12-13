@@ -18,10 +18,6 @@ pub struct Perspective {
 
 impl Perspective {
     pub fn fit(bounds: Rect, viewport: Vec2) -> Self {
-        Self::fit_with_footer(bounds, viewport, 0.0)
-    }
-
-    pub fn fit_with_footer(bounds: Rect, viewport: Vec2, footer: f32) -> Self {
         let viewport = viewport.max(Vec2::ONE);
         let size = bounds.size().max(Vec2::splat(0.01));
         let rotated = viewport.y > viewport.x;
@@ -31,7 +27,7 @@ impl Perspective {
         let edge = (short_side * 0.035).min(32.0);
         // Leave room above the walls for both forecast rows even while weather is loading.
         let top = if viewport.x >= 270.0 && viewport.y >= 240.0 { edge + 74.0 } else { edge };
-        let available = (viewport - vec2(2.0 * edge, top + edge + footer)).max(Vec2::ONE);
+        let available = (viewport - vec2(2.0 * edge, top + edge)).max(Vec2::ONE);
         let height = WALL_TOP + size.max_element() * FOCAL_FACTOR;
         let scale = (size_on_screen / available).max_element() / (1.0 - WALL_TOP / height);
         let origin = vec2(viewport.x * 0.5, top + available.y * 0.5);

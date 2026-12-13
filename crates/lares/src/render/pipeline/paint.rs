@@ -27,21 +27,82 @@ fn insert_layer(layers: &mut [Surface; 2], surface: Surface, wall_cap: bool) {
     }
 }
 
+/// Static floor coverage, albedo and satin sheen at the plan's pixel centres.
+pub(super) fn floor_cache(map: Map, marks: Grid<'_, Mark>, sightline: (Vec2, Vec2, f32), floor_count: u32) -> Vec4 {
+    let point = sightline.0;
+    let mut range = marks.range(map.tile(point));
+    let mut end = range.x;
+    while end < range.y {
+        let index = marks.index(end);
+        if index >= floor_count {
+            break;
+        }
+        // Glossy tiles on desktop preserve their full normal and roughness during lighting.
+        #[cfg(not(feature = "android"))]
+        {
+            let mark = marks.get(index);
+            if mark.kind == Kind::Tile && surface::coverage(mark.distance(point), sightline.2) > 0.0 {
+                return -Vec4::W;
+            }
+        }
+        end += 1;
+    }
+    range.y = end;
+    let (response, _, alpha) = floor_material(marks, range, sightline);
+    response.extend(alpha)
+}
+
+fn floor_material(marks: Grid<'_, Mark>, range: UVec2, sightline: (Vec2, Vec2, f32)) -> (Vec3, Vec4, f32) {
+    let (point, lean, pixel) = sightline;
+    let mut floor = Vec3::ZERO;
+    let mut floor_finish = Vec4::ZERO;
+    let mut floor_sheen = 0.0;
+    let mut floor_alpha = 0.0;
+    for offset in range.x..range.y {
+        let mark = marks.item(offset);
+        let fill = surface::coverage(mark.distance(point), pixel);
+        if fill > 0.0 {
+            let (albedo, finish, sheen) = surface::floor_sample(mark, point, lean, pixel);
+            floor += albedo * fill;
+            floor_finish += finish * fill;
+            floor_sheen += sheen * fill;
+            floor_alpha += fill;
+        }
+    }
+    if floor_alpha > 0.0 {
+        let response = (floor + vec3(0.80, 0.76, 0.68) * floor_sheen) / floor_alpha;
+        (
+            response,
+            floor_finish.truncate().normalize_or_zero().extend(floor_finish.w / floor_alpha),
+            floor_alpha.min(1.0),
+        )
+    } else {
+        (Vec3::ZERO, Vec4::ZERO, 0.0)
+    }
+}
+
 pub(super) fn shade(
     lights: Lights<'_>,
     marks: Grid<'_, Mark>,
     light: &Image,
     heights: &Image,
+    flooring: &Image,
+    cell: IVec2,
     sightline: (Vec2, Vec2, f32),
     architecture: UVec2,
+    target_lighting: bool,
 ) -> Vec4 {
+    #[cfg(feature = "android")]
+    let _ = target_lighting;
     let (point, lean, pixel) = sightline;
     let Lights { map, geometry, .. } = lights;
     let range = marks.range(map.tile(point));
     if range.x == range.y {
         return Vec4::W;
     }
-    let (mut floor_end, mut wall_end) = (range.x, range.x);
+    let mut wall_end = range.x;
+    #[cfg(not(feature = "android"))]
+    let mut floor_end = range.x;
     let mut wall_cap = 0.0;
     let mut exterior_cap = 0.0;
     let mut bevel = Vec2::ZERO;
@@ -54,7 +115,10 @@ pub(super) fn shade(
         }
         wall_end = offset + 1;
         if index < architecture.x {
-            floor_end = wall_end;
+            #[cfg(not(feature = "android"))]
+            {
+                floor_end = wall_end;
+            }
             continue;
         }
         let mark = marks.get(index);
@@ -107,32 +171,22 @@ pub(super) fn shade(
 
     let [foreground, behind] = layers;
 
-    let mut floor = Vec3::ZERO;
-    let mut floor_finish = Vec4::ZERO;
-    let mut floor_sheen = 0.0;
-    let mut floor_alpha = 0.0;
-    if foreground.alpha < 1.0 && behind.alpha < 1.0 {
-        for offset in range.x..floor_end {
-            let mark = marks.item(offset);
-            let fill = surface::coverage(mark.distance(point), pixel);
-            if fill > 0.0 {
-                let (albedo, finish, sheen) = surface::floor_sample(mark, point, lean, pixel);
-                floor += albedo * fill;
-                floor_finish += finish * fill;
-                floor_sheen += sheen * fill;
-                floor_alpha += fill;
-            }
-        }
-    }
-    let floor = if floor_alpha > 0.0 {
-        let response = (floor + vec3(0.80, 0.76, 0.68) * floor_sheen) / floor_alpha;
+    let floor = if foreground.alpha < 1.0 && behind.alpha < 1.0 {
+        let cached = flooring.texel(cell);
+        #[cfg(not(feature = "android"))]
+        let (response, finish, alpha) = if cached.w < 0.0 {
+            floor_material(marks, UVec2::new(range.x, floor_end), sightline)
+        } else {
+            (cached.truncate(), Vec4::ZERO, cached.w)
+        };
+        #[cfg(feature = "android")]
+        let (response, finish, alpha) = (cached.truncate(), Vec4::ZERO, cached.w);
         Surface {
-            alpha: floor_alpha.min(1.0),
+            alpha,
             color: response * vec3(0.18, 0.22, 0.25),
             response,
             receiver: point,
-            normal: Vec3::Z,
-            finish: floor_finish.truncate().normalize_or_zero().extend(floor_finish.w / floor_alpha),
+            finish,
             height: 0.0,
             ..Surface::EMPTY
         }
@@ -178,16 +232,28 @@ pub(super) fn shade(
             #[cfg(feature = "android")]
             let (direct, specular) = (Vec3::ZERO, Vec3::ZERO);
             #[cfg(not(feature = "android"))]
-            let (direct, specular) = lights.illuminate::<true>(surface, view);
+            let (direct, specular) = lights.illuminate::<true>(surface, view, target_lighting);
             let height = surface.height / HEIGHT_SCALE + surface.normal.z * 0.004;
-            let bounce = if surface.thin_cap || surface.normal.z == 0.0 {
+            let bounce = if surface.door_axis != Vec2::ZERO {
+                // Sample room fill beside the leaf, rather than applying floor-contact
+                // shading to the full height of the wood.
+                let axis = surface.door_axis;
+                let side = axis.perp() * (illumination::TEXEL * 1.55);
+                let normal = surface.normal.truncate();
+                let receiver = surface.receiver + side * normal.dot(axis.perp());
+                let across = side * (1.0 - normal.length());
+                let along = axis * (illumination::TEXEL * 0.55);
+                let a = light.sample_raw(map.uv(receiver - across - along));
+                let b = light.sample_raw(map.uv(receiver + across + along));
+                ((a.truncate() + b.truncate()) * 0.5).extend(1.0)
+            } else if surface.thin_cap || surface.normal.z == 0.0 {
                 // Offset vertical faces into free space before sampling the probe cache.
                 let receiver = surface.receiver + surface.normal.truncate() * (illumination::TEXEL * 0.5);
                 light.sample_raw(map.uv(receiver))
             } else {
                 illumination::sample(map, geometry, heights, light, surface.receiver.extend(height))
             };
-            let indirect = bounce.truncate();
+            let indirect = bounce.truncate().max(Vec3::ZERO);
             // Lift dim bounce light with less gain in bright areas.
             let fill = 1.0 + 3.8 / (1.0 + indirect.max_element() * 22.0);
             irradiance = direct + indirect * fill;

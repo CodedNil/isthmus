@@ -93,7 +93,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
         tracing_subscriber::fmt()
             .with_target(false)
             .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(tracing::Level::INFO)
             .with_writer(Logcat::default)
             .try_init(),
     );
@@ -111,6 +111,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
     let mut window: Option<Window> = None;
     let mut runtime: Option<Runtime> = None;
     let mut resumed = false;
+    let mut attached = false;
     let mut running = true;
     while running {
         let wait = resumed.then(|| runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait));
@@ -118,7 +119,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Resume { .. }) => {
                 resumed = true;
                 if let Some(active) = &mut runtime {
-                    active.redraw();
+                    active.reconfigure();
                 }
             }
             PollEvent::Main(MainEvent::Pause) => resumed = false,
@@ -126,7 +127,10 @@ extern "Rust" fn android_main(app: AndroidApp) {
                 window = app.native_window().map(Window);
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                runtime = None;
+                if attached && let Some(runtime) = &mut runtime {
+                    runtime.detach_window();
+                }
+                attached = false;
                 window = None;
             }
             PollEvent::Main(MainEvent::Destroy) => running = false,
@@ -138,7 +142,13 @@ extern "Rust" fn android_main(app: AndroidApp) {
         let Some(surface) = &window else { continue };
         let size = [surface.0.width().max(1) as u32, surface.0.height().max(1) as u32];
         let active = match &mut runtime {
-            Some(active) => active,
+            Some(active) => {
+                if !attached && let Err(error) = active.attach_window(surface.clone(), size) {
+                    error!(%error, "Lares could not restore its window");
+                    return;
+                }
+                active
+            }
             None => match Runtime::with_connection(surface.clone(), size, cache.clone(), setup.subscribe()) {
                 Ok(started) => runtime.insert(started),
                 Err(error) => {
@@ -147,6 +157,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
                 }
             },
         };
+        attached = true;
         let viewport = Vec2::from_array(size.map(|pixels| pixels as f32));
         active.app.resize(viewport);
         if setup.sync(active.connection()) {
@@ -188,13 +199,14 @@ extern "Rust" fn android_main(app: AndroidApp) {
         if !active.ready_to_draw() {
             continue;
         }
-        let result = active.ready().map_err(Into::into).and_then(|ready| {
-            if setup.is_open() || !ready {
-                active.draw_setup(size, setup.is_open().then_some(&setup)).map_err(Into::into)
-            } else {
-                active.draw(surface, size, || {}).map(|_| ())
-            }
-        });
+        let result = if setup.is_open() {
+            active.draw_setup(size, &setup).map_err(Into::into)
+        } else {
+            active
+                .startup(size, || {})
+                .map_err(Into::into)
+                .and_then(|ready| if ready { active.draw(surface, size, || {}).map(|_| ()) } else { Ok(()) })
+        };
         if let Err(error) = result {
             error!(%error, "Lares stopped");
             return;

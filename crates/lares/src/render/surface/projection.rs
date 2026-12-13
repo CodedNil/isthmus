@@ -22,6 +22,7 @@ pub struct Surface {
     pub height: f32,
     pub finish: Vec4,
     pub thin_cap: bool,
+    pub door_axis: Vec2,
 }
 
 impl Surface {
@@ -34,6 +35,7 @@ impl Surface {
         normal: Vec3::Z,
         finish: Vec4::ZERO,
         thin_cap: false,
+        door_axis: Vec2::ZERO,
     };
 }
 
@@ -313,5 +315,6 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         height: if top { mark.top } else { side_height },
         finish: if top { finish } else { Vec4::ZERO },
         thin_cap: top && mark.solid && mark.quad.size.min_element() < TEXEL,
+        door_axis: if matches!(mark.kind, Kind::Door | Kind::EntryDoor) { mark.quad.axis } else { Vec2::ZERO },
     }
 }

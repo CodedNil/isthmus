@@ -1,12 +1,14 @@
 //! Fit a radar's planar alignment and posture measurements from labelled observations.
-use super::{Evidence, SessionData};
+use super::SessionData;
 use crate::{
-    floor_plan::RoomId,
     protocol::{calibration::Posture, tracks::Sensor},
+    server::radar::filter::Noise,
 };
 use glam::{Vec2, vec2};
+use std::{collections::BTreeMap, sync::Arc};
 
 const POSTURES: [Posture; 3] = [Posture::Standing, Posture::Sitting, Posture::Lying];
+const DEFAULT_NOISE: Vec2 = vec2(0.20, 0.08); // metres of range and radians of bearing
 
 #[derive(Clone, Copy)]
 struct Projection {
@@ -21,7 +23,11 @@ impl Projection {
     }
 
     fn project(self, raw: Vec2) -> Vec2 {
-        self.center + self.forward.perp() * raw.x + self.forward * raw.y
+        self.center + self.offset(raw)
+    }
+
+    fn offset(self, raw: Vec2) -> Vec2 {
+        self.forward.perp() * raw.x + self.forward * raw.y
     }
 }
 
@@ -60,15 +66,20 @@ impl Alignment {
                 break;
             }
             let (source, target) = (source / total, target / total);
-            let (alignment, spread) = weighted().fold((Vec2::ZERO, 0.0), |(sum, spread), (pair, weight)| {
-                let a = pair.base - source;
-                let b = pair.target - target;
-                (sum + weight * vec2(a.dot(b), a.perp_dot(b)), spread + weight * a.length_squared())
-            });
+            let (alignment, source_spread, target_spread) =
+                weighted().fold((Vec2::ZERO, 0.0, 0.0), |(sum, source_spread, target_spread), (pair, weight)| {
+                    let a = pair.base - source;
+                    let b = pair.target - target;
+                    (
+                        sum + weight * vec2(a.dot(b), a.perp_dot(b)),
+                        source_spread + weight * a.length_squared(),
+                        target_spread + weight * b.length_squared(),
+                    )
+                });
             // A stationary mark can refine the origin. A spread of landmarks is needed for angle and scale.
-            let multiplier = if samples.len() >= 3 && spread / total >= 0.30 {
-                let measured = (alignment + Vec2::X * 0.25) / (spread + 0.25);
-                let angle = measured.to_angle().clamp(-1.1, 1.1);
+            let multiplier = if samples.len() >= 3 && source_spread.min(target_spread) / total >= 0.30 {
+                let measured = (alignment + Vec2::X * 0.25) / (source_spread + 0.25);
+                let angle = measured.to_angle();
                 Vec2::from_angle(angle) * measured.length().clamp(0.70, 1.35)
             } else {
                 Vec2::X
@@ -87,6 +98,127 @@ struct Pair {
     base: Vec2,
     target: Vec2,
     weight: f32,
+}
+
+fn pairs(mount: Projection, sensor: Sensor, sessions: &[Arc<SessionData>]) -> Vec<Pair> {
+    let mut age = 0i32;
+    let mut pairs = Vec::new();
+    for session in sessions.iter().rev() {
+        let start = pairs.len();
+        pairs.extend(session.points.iter().filter(|point| point.sensor == sensor).filter_map(|point| {
+            Some(Pair {
+                base: mount.project(point.raw),
+                target: point.label?.position,
+                weight: point.weight * 0.92f32.powi(age).max(0.25),
+            })
+        }));
+        age += i32::from(pairs.len() > start);
+    }
+    pairs
+}
+
+/// A persistent change needs independent landmarks that predict each other's positions.
+/// Nearby repeats can help the estimate without counting as new landmarks.
+pub(super) fn active_start(sensor: Sensor, sessions: &[Arc<SessionData>]) -> usize {
+    let mount = Projection::mounted(sensor);
+    let mut active = 0;
+    for end in 1..sessions.len() {
+        let fresh = pairs(mount, sensor, &sessions[end..=end]);
+        if fresh.is_empty() {
+            continue;
+        }
+        let prior = pairs(mount, sensor, &sessions[active..end]);
+        let baseline = Alignment::fit(&prior, mount.center);
+        let mut errors: Vec<_> = fresh.iter().map(|p| baseline.map(p.base).distance(p.target)).collect();
+        errors.sort_by(f32::total_cmp);
+        if errors[errors.len() / 2] < 0.55 {
+            continue;
+        }
+
+        for split in (active + 1..=end)
+            .rev()
+            .filter(|&index| sessions[index].points.iter().any(|point| point.sensor == sensor && point.label.is_some()))
+            .take(4)
+        {
+            let recent = pairs(mount, sensor, &sessions[split..=end]);
+            let mut landmarks: Vec<Pair> = Vec::new();
+            for pair in recent {
+                if landmarks.iter().all(|other| pair.target.distance(other.target) >= 0.55) {
+                    landmarks.push(pair);
+                    if landmarks.len() == 12 {
+                        break;
+                    }
+                }
+            }
+            if landmarks.len() < 4 {
+                continue;
+            }
+            let older = pairs(mount, sensor, &sessions[active..split]);
+            if older.len() < 3 {
+                continue;
+            }
+            let old = Alignment::fit(&older, mount.center);
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            for (index, pair) in landmarks.iter().enumerate() {
+                let training: Vec<_> =
+                    landmarks.iter().enumerate().filter_map(|(i, &point)| (i != index).then_some(point)).collect();
+                let updated = Alignment::fit(&training, mount.center);
+                before.push(old.map(pair.base).distance(pair.target));
+                after.push(updated.map(pair.base).distance(pair.target));
+            }
+            before.sort_by(f32::total_cmp);
+            after.sort_by(f32::total_cmp);
+            let check = landmarks.len() * 3 / 4;
+            if before[landmarks.len() / 2] >= 0.70 && after[check] <= 0.45 && after[check] < 0.55 * before[check] {
+                active = split;
+                break;
+            }
+        }
+    }
+    active
+}
+
+fn measurement_noise(sensor: Sensor, sessions: &[Arc<SessionData>]) -> Vec2 {
+    let mut recordings = Vec::new();
+    for session in sessions
+        .iter()
+        .rev()
+        .filter(|session| session.points.iter().any(|point| point.sensor == sensor && point.label.is_some()))
+        .take(12)
+    {
+        let mut marks = BTreeMap::<_, Vec<Vec2>>::new();
+        for point in session.points.iter().filter(|point| point.sensor == sensor) {
+            if let Some(label) = point.label {
+                let mark = (label.position * 20.0).round().as_ivec2().to_array();
+                marks.entry((mark, label.posture as usize)).or_default().push(point.raw);
+            }
+        }
+        let mut spreads = Vec::new();
+        for measurements in marks.values().filter(|measurements| measurements.len() >= 3) {
+            let axis = measurements[0].normalize_or(Vec2::Y);
+            // Use a common bearing reference so points near ±π share a single cluster.
+            let mut polar: Vec<_> =
+                measurements.iter().map(|raw| vec2(raw.length(), axis.perp_dot(*raw).atan2(axis.dot(*raw)))).collect();
+            let center = coordinate_median(&mut polar);
+            if center.x < 0.35 {
+                continue;
+            }
+            for report in &mut polar {
+                *report = (*report - center).abs();
+            }
+            let spread = coordinate_median(&mut polar) / 0.6745;
+            spreads.push(spread.clamp(vec2(0.06, 0.025), vec2(0.50, 0.25)));
+        }
+        if !spreads.is_empty() {
+            recordings.push(coordinate_median(&mut spreads));
+        }
+    }
+    if recordings.is_empty() {
+        return DEFAULT_NOISE;
+    }
+    let count = recordings.len() as f32;
+    DEFAULT_NOISE.lerp(coordinate_median(&mut recordings), count / (count + 2.0))
 }
 
 #[derive(Clone, Copy)]
@@ -120,17 +252,13 @@ pub(super) struct Fit {
     residuals: Vec<Pair>,
     postures: [Option<PostureEstimate>; 3],
     delay: f32,
+    noise: Vec2,
 }
 
 impl Fit {
-    pub(super) fn train(sensor: Sensor, sessions: &[SessionData]) -> Self {
+    pub(super) fn train(sensor: Sensor, sessions: &[Arc<SessionData>]) -> Self {
         let mount = Projection::mounted(sensor);
-        let points = || sessions.iter().flat_map(|session| &session.points).filter(|point| point.sensor == sensor);
-        let pairs: Vec<_> = points()
-            .filter_map(|point| {
-                Some(Pair { base: mount.project(point.raw), target: point.label?.position, weight: point.weight })
-            })
-            .collect();
+        let pairs = pairs(mount, sensor, sessions);
         let alignment = Alignment::fit(&pairs, mount.center);
         let residuals = pairs
             .into_iter()
@@ -162,7 +290,7 @@ impl Fit {
         let mut delays: Vec<_> = sessions.iter().filter_map(|session| session.delay[sensor as usize]).collect();
         delays.sort_by(f32::total_cmp);
         let delay = delays.get(delays.len() / 2).copied().unwrap_or_default();
-        Self { mount, alignment, residuals, postures, delay }
+        Self { mount, alignment, residuals, postures, delay, noise: measurement_noise(sensor, sessions) }
     }
 
     pub(super) fn map(&self, raw: Vec2) -> Vec2 {
@@ -200,6 +328,13 @@ impl Fit {
         (*best <= 2.8 && second - best >= 0.7).then_some(*posture)
     }
 
+    pub(super) fn noise(&self, raw: Vec2) -> Noise {
+        let offset = self.mount.offset(raw);
+        let radial = self.alignment.multiplier.rotate(offset).normalize_or(self.mount.forward);
+        let deviation = vec2(self.noise.x, self.noise.y * raw.length().min(12.0)) * self.alignment.multiplier.length();
+        Noise::new(radial, deviation.clamp(vec2(0.06, 0.09), vec2(0.55, 0.70)))
+    }
+
     pub(super) const fn delay(&self) -> f32 {
         self.delay
     }
@@ -211,25 +346,4 @@ pub(super) fn coordinate_median(values: &mut [Vec2]) -> Vec2 {
     let x = values[middle].x;
     values.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
     vec2(x, values[middle].y)
-}
-
-pub(super) fn validation_score(
-    fits: &[Fit; 3],
-    observations: &[Evidence],
-    room: impl Fn(Vec2) -> Option<RoomId>,
-) -> Option<f32> {
-    let mut errors = observations
-        .iter()
-        .filter_map(|point| {
-            let target = point.label?.position;
-            let mapped = fits[point.sensor as usize].map(point.raw);
-            // A wrong room matters more than a small position error.
-            let boundary = if room(target) == room(mapped) { 0.0 } else { 1.0 };
-            Some(mapped.distance(target).min(3.0) + boundary)
-        })
-        .collect::<Vec<_>>();
-    (!errors.is_empty()).then(|| {
-        errors.sort_by(f32::total_cmp);
-        0.55 * errors[errors.len() / 2] + 0.45 * errors[errors.len() * 4 / 5]
-    })
 }

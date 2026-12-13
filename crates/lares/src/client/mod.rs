@@ -96,15 +96,12 @@ impl App {
 
     pub fn resize(&mut self, viewport: Vec2) {
         if self.view.viewport != viewport {
-            self.fit_view(viewport);
+            self.view = Perspective::fit(self.scene.bounds, viewport);
+            self.calibration.release();
             self.gesture = Gesture::Idle;
             self.slider = None;
             self.overlays.dismiss();
         }
-    }
-
-    fn fit_view(&mut self, viewport: Vec2) {
-        self.view = Perspective::fit_with_footer(self.scene.bounds, viewport, self.calibration.footer(viewport));
     }
 
     /// Advances moving objects and overlays.
@@ -172,7 +169,6 @@ impl App {
         }
         let (view, pointer) = (self.view, self.pointer);
         if self.calibration.press(view, &self.scene, pointer, &mut self.commands) {
-            self.fit_view(view.viewport);
             self.overlays.dismiss();
             self.slider = None;
             return;

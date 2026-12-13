@@ -1,22 +1,26 @@
 //! Labelled radar recordings, validation, and the active calibration.
-use self::fit::{Fit, coordinate_median, validation_score};
-use super::radar::Observation;
+use self::{
+    fit::{Fit, active_start},
+    recording::Run,
+    replay::{Detectability, Report},
+};
+use super::radar::{Coverage, Observation, filter::Noise};
 use crate::{
     floor_plan::RoomId,
     protocol::{
-        calibration::{Action, Label, Posture, Preview, Status},
+        calibration::{Action, Label, Posture, ReplayMetrics, Status},
         decode, encode,
         socket::invalid,
-        tracks::{RadarTrack, Sensor},
+        tracks::Sensor,
     },
 };
 use glam::{Vec2, vec2};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -28,8 +32,10 @@ use tokio::{
 use tracing::warn;
 
 mod fit;
+mod recording;
+mod replay;
 
-const FILE_HEADER: &[u8] = b"LARES-PRESENCE\x02";
+const FILE_HEADER: &[u8] = b"LARES-PRESENCE\x03";
 const MAX_SESSIONS: usize = 64;
 const CELL: f32 = 0.75;
 
@@ -54,12 +60,16 @@ struct Evidence {
 struct SessionData {
     points: Vec<Evidence>,
     delay: [Option<f32>; 3],
+    replay: Vec<Report>,
 }
 
 #[derive(Clone)]
 pub(super) struct Model {
-    sessions: Vec<SessionData>,
+    sessions: Vec<Arc<SessionData>>,
+    coverage: [Detectability; 3],
+    origin: Vec2,
     fits: [Fit; 3],
+    active_from: [usize; 3],
 }
 
 impl Default for Model {
@@ -69,12 +79,18 @@ impl Default for Model {
 }
 
 impl Model {
-    fn new(sessions: Vec<SessionData>) -> Self {
-        let fits = Sensor::ALL.map(|sensor| Fit::train(sensor, &sessions));
-        Self { sessions, fits }
+    fn new(sessions: Vec<Arc<SessionData>>) -> Self {
+        let active_from = Sensor::ALL.map(|sensor| active_start(sensor, &sessions));
+        let fits = Sensor::ALL.map(|sensor| Fit::train(sensor, &sessions[active_from[sensor as usize]..]));
+        let origin = RoomId::plan_origin();
+        let coverage = Sensor::ALL.map(|sensor| {
+            let slot = sensor as usize;
+            Detectability::train(sensor, &fits[slot], &sessions[active_from[slot]..], origin)
+        });
+        Self { sessions, coverage, origin, fits, active_from }
     }
 
-    fn with(&self, session: SessionData) -> Self {
+    fn with(&self, session: Arc<SessionData>) -> Self {
         let mut sessions = self.sessions.clone();
         if sessions.len() >= MAX_SESSIONS {
             sessions.remove(0);
@@ -91,66 +107,95 @@ impl Model {
         self.fits[sensor as usize].posture(height?)
     }
 
+    pub(super) fn noise(&self, sensor: Sensor, raw: Vec2) -> Noise {
+        self.fits[sensor as usize].noise(raw)
+    }
+
     pub(super) fn delay(&self, sensor: Sensor) -> Duration {
         Duration::from_secs_f32(self.fits[sensor as usize].delay())
     }
 
-    pub(super) fn suspect(&self, sensor: Sensor, raw: Vec2) -> bool {
-        let location = cell(raw);
+    pub(super) fn detectability(&self, sensor: Sensor, position: Vec2, posture: Option<Posture>) -> Option<f32> {
+        self.coverage[sensor as usize].at(position, posture, self.origin)
+    }
+
+    pub(super) fn clutter(&self, sensor: Sensor, raw: Vec2) -> f32 {
         let mut empty = 0;
         let mut occupied = 0;
-        for session in &self.sessions {
-            let points = || session.points.iter().filter(|point| point.sensor == sensor && cell(point.raw) == location);
-            if points().any(|point| point.label.is_some()) {
+        for session in &self.sessions[self.active_from[sensor as usize]..] {
+            let mut nearby_empty = false;
+            let occupied_here = session.points.iter().any(|point| {
+                if point.sensor != sensor || point.raw.distance_squared(raw) > 0.55 * 0.55 {
+                    return false;
+                }
+                nearby_empty |= point.label.is_none();
+                point.label.is_some()
+            });
+            if occupied_here {
                 occupied += 1;
-            } else if points().any(|point| point.label.is_none()) {
+            } else if nearby_empty {
                 empty += 1;
             }
         }
-        empty >= 2 && empty > occupied * 2
+        if empty >= 2 && empty > occupied * 2 { 1.5 } else { 0.0 }
     }
 
-    fn validate(&self, proposed: &SessionData, origin: Vec2) -> Option<[f32; 2]> {
-        // Hold out earlier recordings in turn. Keep the same evaluation data for both fits.
-        if self.sessions.len() < 2 {
-            return None;
+    fn validate(&self, proposed: &Arc<SessionData>) -> Option<[ReplayMetrics; 2]> {
+        // Training and scoring never see the same recording. Old mount regimes
+        // cannot score a proposed physical reorientation against the wrong geometry.
+        let mut all = self.sessions.clone();
+        all.push(Arc::clone(proposed));
+        let active = Sensor::ALL.map(|sensor| active_start(sensor, &all));
+        let mut touched = [false; 3];
+        for report in &proposed.replay {
+            touched[report.sensor as usize] = true;
         }
-        let mut changed = [false; 3];
-        for point in proposed.points.iter().filter(|point| point.label.is_some()) {
-            changed[point.sensor as usize] = true;
-        }
-        let region = |point| room(point, origin);
-        let mut scores = [0.0; 2];
-        let mut count = 0.0;
-        for (held, session) in self
+        let mut totals = [ReplayMetrics::default(); 2];
+        let mut folds = 0;
+        for (held, clip) in self
             .sessions
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, session)| {
-                session.points.iter().any(|point| point.label.is_some() && changed[point.sensor as usize])
+            .filter(|(index, clip)| {
+                clip.replay.iter().any(|report| {
+                    let sensor = report.sensor as usize;
+                    touched[sensor] && *index >= active[sensor]
+                })
             })
             .take(4)
         {
+            let reports: Vec<_> =
+                clip.replay.iter().filter(|report| held >= active[report.sensor as usize]).cloned().collect();
             let mut training: Vec<_> = self
                 .sessions
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != held)
-                .map(|(_, session)| session.clone())
+                .map(|(_, clip)| Arc::clone(clip))
                 .collect();
-            let relevant: Vec<_> =
-                session.points.iter().filter(|point| changed[point.sensor as usize]).copied().collect();
-            let baseline = Sensor::ALL.map(|sensor| Fit::train(sensor, &training));
-            let Some(before) = validation_score(&baseline, &relevant, region) else { continue };
-            training.push(proposed.clone());
-            let trial = Sensor::ALL.map(|sensor| Fit::train(sensor, &training));
-            let Some(after) = validation_score(&trial, &relevant, region) else { continue };
-            scores[0] += before;
-            scores[1] += after;
-            count += 1.0;
+            let baseline = Self::new(training.clone());
+            training.push(Arc::clone(proposed));
+            let trial = Self::new(training);
+            let evaluated = [&baseline, &trial].map(|model| replay::run(&reports, model, None, self.origin).metrics);
+            if evaluated[0].frames < 2 {
+                continue;
+            }
+            for (total, part) in totals.iter_mut().zip(evaluated) {
+                total.frames += part.frames;
+                total.missed += part.missed;
+                total.extra += part.extra;
+                total.wrong_room += part.wrong_room;
+                total.error += part.error * f32::from(part.frames - part.missed);
+            }
+            folds += 1;
         }
-        (count >= 2.0).then(|| scores.map(|score| score / count))
+        (folds >= 2).then(|| {
+            totals.map(|mut total| {
+                total.error /= f32::from((total.frames - total.missed).max(1));
+                total
+            })
+        })
     }
 }
 
@@ -161,14 +206,14 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open(state_path: Option<&Path>) -> (Self, Model) {
-        let path = state_path.map(|path| path.with_file_name("presence.postcard"));
+        let path = state_path.map(|path| path.with_file_name("presence-recordings.postcard"));
         let model = path.as_ref().map_or_else(Model::default, |path| {
             match fs::read(path).and_then(|bytes| {
                 let payload =
                     bytes.strip_prefix(FILE_HEADER).ok_or_else(|| invalid("unsupported calibration format"))?;
-                decode(payload)
+                decode::<Vec<SessionData>>(payload)
             }) {
-                Ok(sessions) => Model::new(sessions),
+                Ok(sessions) => Model::new(sessions.into_iter().map(Arc::new).collect()),
                 Err(error) => {
                     if error.kind() != io::ErrorKind::NotFound {
                         warn!(%error, "Could not load Lares presence calibration");
@@ -191,7 +236,7 @@ impl Store {
         let next = spawn_blocking(move || {
             let Some(next) = edit(current) else { return Ok::<_, io::Error>(None) };
             if let Some(path) = path {
-                let bytes = encode(&next.sessions)?;
+                let bytes = encode(&next.sessions.iter().map(Arc::as_ref).collect::<Vec<_>>())?;
                 let directory =
                     path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
                 fs::create_dir_all(directory)?;
@@ -214,217 +259,22 @@ impl Store {
     }
 }
 
-struct Run {
-    until: Instant,
-    labels: Vec<(Instant, Label)>,
-    observations: Vec<Observation>,
-    last: [Option<Instant>; 3],
-    origin: Vec2,
-}
-
-impl Run {
-    fn sample(&mut self, observations: &[Observation]) {
-        for reading in observations.iter().filter(|reading| !reading.tracks.is_empty()) {
-            let last = &mut self.last[reading.sensor as usize];
-            if last.is_some_and(|seen| seen >= reading.seen)
-                || reading.seen < self.labels[0].0
-                || reading.seen > self.until
-            {
-                continue;
-            }
-            *last = Some(reading.seen);
-            if self.observations.len() < 1800 {
-                self.observations.push(reading.clone());
-            }
-        }
-    }
-
-    fn label_at(&self, at: Instant) -> Option<(Label, bool)> {
-        let index = self.labels.partition_point(|(seen, _)| *seen <= at).checked_sub(1)?;
-        let (start, mut label) = self.labels[index];
-        let moving = if let Some(&(end, following)) = self.labels.get(index + 1)
-            && end > start
-            && end.duration_since(start) < Duration::from_millis(500)
-        {
-            let t = at.duration_since(start).as_secs_f32() / end.duration_since(start).as_secs_f32();
-            let moving = label.position.distance(following.position) > 0.03;
-            label.position = label.position.lerp(following.position, t);
-            moving
-        } else {
-            false
+fn acceptable(validation: Option<[ReplayMetrics; 2]>) -> bool {
+    validation.is_none_or(|[before, after]| {
+        let cost = |metrics: ReplayMetrics| {
+            let bad =
+                f32::from(metrics.missed) * 1.25 + f32::from(metrics.wrong_room) * 0.8 + f32::from(metrics.extra) * 0.3;
+            (bad + metrics.error * f32::from(metrics.frames - metrics.missed)) / f32::from(metrics.frames.max(1))
         };
-        Some((label, moving))
-    }
-
-    fn candidate<'reading>(
-        reading: &'reading Observation,
-        label: Label,
-        model: &Model,
-    ) -> Option<&'reading RadarTrack> {
-        let fit = &model.fits[reading.sensor as usize];
-        let radius = fit.matching_radius();
-        let mut ranked = reading
-            .tracks
-            .iter()
-            .filter_map(|track| {
-                let raw = vec2(track.x, track.y);
-                let distance = fit.map(raw).distance(label.position);
-                (distance <= radius)
-                    .then_some((distance + fit.height_cost(label.posture, track.height_bounds()), track))
-            })
-            .collect::<Vec<_>>();
-        ranked.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
-        let &(score, track) = ranked.first()?;
-        ranked.get(1).is_none_or(|other| other.0 - score >= 0.40).then_some(track)
-    }
-
-    fn lag(&self, sensor: Sensor, model: &Model) -> Option<f32> {
-        let prior = model.delay(sensor);
-        let samples: Vec<_> = self
-            .observations
-            .iter()
-            .filter(|sample| sample.sensor == sensor)
-            .filter_map(|sample| {
-                let (label, _) = self.label_at(sample.seen - prior)?;
-                let track = Self::candidate(sample, label, model)?;
-                Some((sample.seen, model.map(sensor, vec2(track.x, track.y))))
-            })
-            .collect();
-        let score = |delay: f32| {
-            let lag = Duration::from_secs_f32(delay);
-            let mut errors = Vec::new();
-            for pair in samples.windows(2) {
-                let [(first, a), (last, b)] = pair else { continue };
-                let interval = last.saturating_duration_since(*first);
-                if !(Duration::from_millis(220)..=Duration::from_secs(2)).contains(&interval) {
-                    continue;
-                }
-                let (Some((from, _)), Some((to, _))) = (self.label_at(*first - lag), self.label_at(*last - lag)) else {
-                    continue;
-                };
-                let labelled = to.position - from.position;
-                if labelled.length() >= 0.17 || b.distance(*a) >= 0.22 {
-                    errors.push(((b - a) - labelled).length().min(1.3));
-                }
-            }
-            if errors.len() < 5 {
-                return None;
-            }
-            errors.sort_by(f32::total_cmp);
-            Some(0.65 * errors[errors.len() / 2] + 0.35 * errors[errors.len() * 4 / 5])
-        };
-        let baseline = score(prior.as_secs_f32())?;
-        let (delay, error) = (0..=9)
-            .map(|step| step as f32 * 0.1)
-            .filter_map(|delay| Some((delay, score(delay)? + 0.03 * delay)))
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))?;
-        (error + 0.08 < baseline && error < baseline * 0.90).then_some(delay)
-    }
-
-    fn review(self, model: &Model) -> (SessionData, Preview) {
-        let delay = Sensor::ALL.map(|sensor| self.lag(sensor, model));
-        let mut hits = BTreeMap::<_, Vec<Evidence>>::new();
-        let mut empty = BTreeMap::<_, (Sensor, Vec2, Instant, usize)>::new();
-        let mut matches = Vec::new();
-        for reading in &self.observations {
-            let lag =
-                delay[reading.sensor as usize].map_or_else(|| model.delay(reading.sensor), Duration::from_secs_f32);
-            let Some((label, moving)) = self.label_at(reading.seen - lag) else { continue };
-            let Some(occupied) = room(label.position, self.origin) else { continue };
-            let chosen = Self::candidate(reading, label, model);
-            for track in &reading.tracks {
-                let sensor = reading.sensor;
-                let raw = vec2(track.x, track.y);
-                let mapped = model.map(sensor, raw);
-                let index = cell(raw);
-                if chosen.is_some_and(|chosen| chosen.id == track.id) {
-                    let observation = Evidence {
-                        sensor,
-                        raw,
-                        label: Some(label),
-                        height: track.height_bounds(),
-                        weight: if moving { 0.5 } else { 1.0 },
-                    };
-                    matches.push(observation);
-                    hits.entry((sensor as usize, index, label.posture as usize)).or_default().push(observation);
-                } else if mapped.distance(label.position) > 2.3
-                    && room(mapped, self.origin).is_some_and(|other| other != occupied)
-                {
-                    let entry = empty.entry((sensor as usize, index)).or_insert((sensor, raw, reading.seen, 1));
-                    if entry.2 != reading.seen {
-                        entry.2 = reading.seen;
-                        entry.3 += 1;
-                    }
-                }
-            }
-        }
-
-        let mut points = Vec::new();
-        for ((sensor, location, _), observations) in hits {
-            empty.remove(&(sensor, location));
-            // A whole stationary minute contributes at most one full weight at this spot.
-            let mut raw: Vec<_> = observations.iter().map(|point| point.raw).collect();
-            let mut positions: Vec<_> =
-                observations.iter().filter_map(|point| point.label.map(|label| label.position)).collect();
-            let mut heights: Vec<_> = observations.iter().filter_map(|point| point.height).collect();
-            let mut representative = observations[0];
-            representative.raw = coordinate_median(&mut raw);
-            if let Some(label) = &mut representative.label {
-                label.position = coordinate_median(&mut positions);
-            }
-            representative.height = (!heights.is_empty()).then(|| coordinate_median(&mut heights));
-            representative.weight = (observations.iter().map(|point| point.weight).sum::<f32>() / 3.0).min(1.0);
-            points.push(representative);
-        }
-        let empty_start = points.len();
-        if matches.len() >= 3 {
-            points.extend(
-                empty.into_values().filter(|(_, _, _, count)| *count >= 2).map(|(sensor, raw, ..)| Evidence {
-                    sensor,
-                    raw,
-                    label: None,
-                    height: None,
-                    weight: 0.0,
-                }),
-            );
-        }
-        let proposed = SessionData { points, delay };
-        let validation = model.validate(&proposed, self.origin);
-        let trial = model.with(proposed.clone());
-        let samples: Vec<_> = matches
-            .iter()
-            .filter_map(|point| {
-                Some([point.label?.position, model.map(point.sensor, point.raw), trial.map(point.sensor, point.raw)])
-            })
-            .collect();
-        let median = |index: usize| {
-            let mut errors: Vec<_> = samples.iter().map(|point| point[index].distance(point[0])).collect();
-            errors.sort_by(f32::total_cmp);
-            errors.get(errors.len() / 2).copied().unwrap_or_default()
-        };
-        let preview = Preview {
-            matched: samples.len() as u16,
-            empty: (proposed.points.len() - empty_start) as u16,
-            before: median(1),
-            after: median(2),
-            validation,
-            can_save: !proposed.points.is_empty() && validation.is_none_or(|[before, after]| after <= before + 0.12),
-            empty_points: proposed.points[empty_start..]
-                .iter()
-                .take(48)
-                .map(|point| model.map(point.sensor, point.raw))
-                .collect(),
-            points: samples.iter().step_by(samples.len().div_ceil(96).max(1)).copied().collect(),
-        };
-        (proposed, preview)
-    }
+        cost(after) <= cost(before) + 0.12
+    })
 }
 
 #[derive(Default)]
 pub(super) struct Session {
     running: Option<Run>,
-    pending: Option<SessionData>,
-    saved: Option<SessionData>,
+    pending: Option<Arc<SessionData>>,
+    saved: Option<Arc<SessionData>>,
 }
 
 impl Session {
@@ -435,6 +285,12 @@ impl Session {
     pub(super) fn sample(&mut self, observations: &[Observation]) {
         if let Some(run) = &mut self.running {
             run.sample(observations);
+        }
+    }
+
+    pub(super) fn sample_empty(&mut self, coverage: [Coverage; 3], now: Instant) {
+        if let Some(run) = &mut self.running {
+            run.sample_empty(coverage, now);
         }
     }
 
@@ -492,14 +348,9 @@ impl Session {
             }
             Action::Save => {
                 let session = self.pending.clone()?;
-                let reviewed = session.clone();
+                let reviewed = Arc::clone(&session);
                 match store
-                    .update(model, move |current| {
-                        current
-                            .validate(&session, RoomId::plan_origin())
-                            .is_none_or(|[before, after]| after <= before + 0.12)
-                            .then(|| current.with(session))
-                    })
+                    .update(model, move |current| acceptable(current.validate(&session)).then(|| current.with(session)))
                     .await
                 {
                     Ok(true) => {
@@ -518,7 +369,7 @@ impl Session {
                 let saved = self.saved.clone()?;
                 match store
                     .update(model, move |mut current| {
-                        if current.sessions.last() != Some(&saved) {
+                        if current.sessions.last().is_none_or(|last| !Arc::ptr_eq(last, &saved)) {
                             return None;
                         }
                         current.sessions.truncate(current.sessions.len() - 1);
@@ -544,6 +395,11 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{protocol::tracks::RadarTrack, server::radar::ReportState};
+
+    fn model_from<const N: usize>(sessions: [SessionData; N]) -> Model {
+        Model::new(sessions.into_iter().map(Arc::new).collect())
+    }
 
     fn match_point(sensor: Sensor, raw: Vec2, label: Label, height: Option<Vec2>) -> Evidence {
         Evidence { sensor, raw, label: Some(label), height, weight: 1.0 }
@@ -572,7 +428,7 @@ mod tests {
         };
         let first = recording(&[vec2(-1.4, 0.6), vec2(1.1, 1.1), vec2(0.3, 2.9)]);
         let second = recording(&[vec2(-0.8, 0.4), vec2(1.4, 1.9), vec2(-0.1, 3.4)]);
-        let prior = Model::new(vec![first, second]);
+        let prior = model_from([first, second]);
         let mut candidate = recording(&[vec2(-0.6, 1.1), vec2(1.2, 2.3), vec2(-0.8, 3.0)]);
         candidate.points.push(match_point(
             sensor,
@@ -580,13 +436,69 @@ mod tests {
             Label { position: vec2(-1.0, 2.1), posture: Posture::Standing },
             None,
         ));
-        let [before, after] = prior.validate(&candidate, RoomId::plan_origin()).unwrap();
-        assert!(after <= before + 0.12, "{before} → {after}");
-        let model = prior.with(candidate);
+        let model = prior.with(Arc::new(candidate));
         let test = vec2(0.1, 2.65);
         assert!(
             model.map(sensor, test).distance(location(test)) < mount.map(sensor, test).distance(location(test)) * 0.35
         );
+    }
+
+    #[test]
+    fn independent_new_landmarks_can_replace_a_rotated_mount() {
+        let sensor = Sensor::Bedroom;
+        let authored = Model::default();
+        let mount = sensor.mount().center();
+        let landmarks = [vec2(-1.4, 0.7), vec2(1.25, 0.6), vec2(-0.9, 2.6), vec2(1.1, 2.55), vec2(0.1, 1.45)];
+        let recording = |angle, raw_points: &[Vec2]| SessionData {
+            points: raw_points
+                .iter()
+                .map(|&raw| {
+                    let mapped = authored.map(sensor, raw);
+                    let position = mount + Vec2::from_angle(angle).rotate(mapped - mount);
+                    match_point(sensor, raw, Label { position, posture: Posture::Standing }, None)
+                })
+                .collect(),
+            ..SessionData::default()
+        };
+        let old = model_from([recording(0.0, &landmarks), recording(0.0, &landmarks)]);
+        let bad = old.with(Arc::new(recording(1.35, &landmarks[..1])));
+        assert_eq!(bad.active_from[sensor as usize], 0);
+        let moved = old.with(Arc::new(recording(1.35, &landmarks)));
+        assert_eq!(moved.active_from[sensor as usize], 2);
+        assert_eq!(moved.active_from[Sensor::Lounge as usize], 0);
+        assert_eq!(moved.sessions.len(), 3);
+        let unseen = vec2(-0.75, 1.8);
+        let expected = mount + Vec2::from_angle(1.35).rotate(authored.map(sensor, unseen) - mount);
+        assert!(moved.map(sensor, unseen).distance(expected) < 0.20);
+        let mut settled = moved;
+        for _ in 0..6 {
+            settled = settled.with(Arc::new(recording(1.35, &landmarks)));
+        }
+        assert_eq!(settled.active_from[sensor as usize], 2);
+    }
+
+    #[test]
+    fn learns_stationary_measurement_noise_beyond_the_labelled_spot() {
+        let sensor = Sensor::Lounge;
+        let raw = vec2(0.0, 1.0);
+        let baseline = Model::default();
+        let label = Label { position: baseline.map(sensor, raw), posture: Posture::Sitting };
+        let recording = SessionData {
+            points: [-0.04, -0.02, 0.0, 0.02, 0.04]
+                .into_iter()
+                .map(|jitter| match_point(sensor, raw + Vec2::X * jitter, label, None))
+                .collect(),
+            ..SessionData::default()
+        };
+        let learned = model_from([recording.clone(), recording]);
+        let forward = sensor.mount().forward();
+        let distant = raw * 4.0;
+        assert!(learned.noise(sensor, distant).along(forward) < baseline.noise(sensor, distant).along(forward) - 0.05);
+        assert!(
+            learned.noise(sensor, distant).along(forward.perp()) > learned.noise(sensor, raw).along(forward.perp())
+        );
+        let kitchen = |model: &Model| model.noise(Sensor::Kitchen, distant).along(forward);
+        assert_eq!(kitchen(&learned), kitchen(&baseline));
     }
 
     #[test]
@@ -604,8 +516,8 @@ mod tests {
                 .to_vec(),
             ..SessionData::default()
         };
-        assert_eq!(Model::new(vec![session(0.0)]).posture(sensor, Some(training[0].1)), None);
-        let model = Model::new(vec![session(0.0), session(0.025)]);
+        assert_eq!(model_from([session(0.0)]).posture(sensor, Some(training[0].1)), None);
+        let model = model_from([session(0.0), session(0.025)]);
         for (posture, height) in training {
             assert_eq!(model.posture(sensor, Some(height)), Some(posture));
             assert_eq!(model.posture(Sensor::Kitchen, Some(height)), None);
@@ -621,15 +533,97 @@ mod tests {
             points: vec![Evidence { sensor, raw, label: None, height: None, weight: 0.0 }],
             ..SessionData::default()
         };
-        let model = Model::new(vec![empty.clone()]);
-        assert!(!model.suspect(sensor, raw));
-        let model = model.with(empty);
-        assert!(model.suspect(sensor, raw));
-        assert!(!model.suspect(Sensor::Kitchen, raw));
+        let model = model_from([empty.clone()]);
+        assert_eq!(model.clutter(sensor, raw), 0.0);
+        let model = model.with(Arc::new(empty));
+        assert!(model.clutter(sensor, raw) > 0.0);
+        assert!(model.clutter(sensor, raw - vec2(0.15, 0.26)) > 0.0);
+        assert_eq!(model.clutter(sensor, raw - vec2(0.5, 0.5)), 0.0);
+        assert_eq!(model.clutter(Sensor::Kitchen, raw), 0.0);
         let label = Label { position: model.map(sensor, raw), posture: Posture::Standing };
-        let corrected =
-            model.with(SessionData { points: vec![match_point(sensor, raw, label, None)], ..SessionData::default() });
-        assert!(!corrected.suspect(sensor, raw));
+        let corrected = model.with(Arc::new(SessionData {
+            points: vec![match_point(sensor, raw, label, None)],
+            ..SessionData::default()
+        }));
+        assert_eq!(corrected.clutter(sensor, raw), 0.0);
+    }
+
+    #[test]
+    fn coverage_learns_misses_by_posture_and_replay_keeps_outages_unknown() {
+        use crate::server::radar::tracker::Tracker;
+        let sensor = Sensor::Kitchen;
+        let raw = vec2(-1.43, 1.01);
+        let position = Model::default().map(sensor, raw);
+        let origin = RoomId::plan_origin();
+        let hit = RadarTrack { id: 1, x: raw.x, y: raw.y, ..RadarTrack::default() };
+        let report = |index: u32, posture, tracks, state| Report {
+            elapsed_ms: index * 1000,
+            delay_ms: 0,
+            sensor,
+            state,
+            label: Label { position, posture },
+            tracks,
+        };
+        let clip = SessionData {
+            replay: (0..6)
+                .map(|index| {
+                    if index < 3 {
+                        report(index, Posture::Standing, vec![hit.clone()], ReportState::Complete)
+                    } else {
+                        report(index, Posture::Sitting, Vec::new(), ReportState::Complete)
+                    }
+                })
+                .collect(),
+            ..SessionData::default()
+        };
+        let single = model_from([clip.clone()]);
+        assert_eq!(single.detectability(sensor, position, Some(Posture::Sitting)), None);
+        let model = model_from([clip.clone(), clip.clone()]);
+        assert!(model.detectability(sensor, position, Some(Posture::Sitting)).unwrap() < 0.40);
+        assert!(model.detectability(sensor, position, Some(Posture::Standing)).unwrap() > 0.60);
+        assert_eq!(model.detectability(Sensor::Lounge, position, None), None);
+        let mut tracker = Tracker::new(origin);
+        let start = Instant::now();
+        let observe = |seconds, tracks, state| Observation {
+            sensor,
+            seen: start + Duration::from_secs(seconds),
+            tracks,
+            state,
+            delay: Duration::ZERO,
+        };
+        for index in 0..2 {
+            tracker.report(&observe(index, vec![hit.clone()], ReportState::Complete), &model);
+        }
+        let empty = observe(2, Vec::new(), ReportState::Complete);
+        tracker.report(&empty, &model);
+        let frame = tracker.frame(empty.seen, &model);
+        assert_eq!(frame.seen, []);
+        // With no posture estimate, the opposite posture's findings keep this neutral.
+        assert_eq!(frame.held, []);
+        let outage = observe(3, Vec::new(), ReportState::Offline);
+        tracker.report(&outage, &model);
+        assert_eq!(tracker.frame(outage.seen, &model).held, []);
+        let scores = model.validate(&Arc::new(clip)).unwrap();
+        assert_eq!(scores[0].frames, scores[1].frames);
+        assert_eq!(scores[0].missed, 6);
+        assert!(acceptable(Some(scores)));
+
+        let blind = SessionData {
+            replay: (0..3).map(|index| report(index, Posture::Sitting, Vec::new(), ReportState::Complete)).collect(),
+            ..SessionData::default()
+        };
+        let model = model_from([blind.clone(), blind]);
+        let mut tracker = Tracker::new(origin);
+        for index in 0..2 {
+            tracker.report(&observe(index, vec![hit.clone()], ReportState::Complete), &model);
+        }
+        assert_eq!(tracker.frame(start + Duration::from_secs(1), &model).seen.len(), 1);
+        tracker.report(&empty, &model);
+        let frame = tracker.frame(empty.seen, &model);
+        assert_eq!(frame.seen, []);
+        assert_eq!(frame.held.len(), 1);
+        tracker.report(&outage, &model);
+        assert_eq!(tracker.frame(outage.seen, &model).held, []);
     }
 
     #[test]
@@ -659,7 +653,13 @@ mod tests {
                     y: raw.dot(mount.forward()),
                     ..RadarTrack::default()
                 };
-                Observation { sensor, seen: start + Duration::from_secs_f32(time), tracks: vec![track] }
+                Observation {
+                    sensor,
+                    seen: start + Duration::from_secs_f32(time),
+                    tracks: vec![track],
+                    state: ReportState::Complete,
+                    delay: Duration::ZERO,
+                }
             })
             .collect();
         let run = Run {
@@ -692,7 +692,13 @@ mod tests {
         for step in 0..4 {
             let track =
                 RadarTrack { id: 1, x: raw.x, y: raw.y, minz: Some(0.25), maxz: Some(1.5), ..RadarTrack::default() };
-            session.sample(&[Observation { sensor, seen: now + Duration::from_secs(step), tracks: vec![track] }]);
+            session.sample(&[Observation {
+                sensor,
+                seen: now + Duration::from_secs(step),
+                tracks: vec![track],
+                state: ReportState::Complete,
+                delay: Duration::ZERO,
+            }]);
         }
         let Some(Status::Preview(preview)) = session.finish(&model).await else { panic!("expected preview") };
         assert!(preview.can_save && preview.matched == 4 && preview.after < preview.before);

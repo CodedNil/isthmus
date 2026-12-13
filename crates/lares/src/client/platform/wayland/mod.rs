@@ -17,11 +17,8 @@ use wayland_client::{
     Connection, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_callback::WlCallback,
-        wl_compositor::WlCompositor,
-        wl_registry::WlRegistry,
-        wl_seat::WlSeat,
-        wl_surface::{self, WlSurface},
+        wl_callback::WlCallback, wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_seat::WlSeat,
+        wl_surface::WlSurface,
     },
 };
 use wayland_protocols::{
@@ -73,44 +70,37 @@ pub fn run(background: &Handle, local: Option<SocketAddr>) -> Result<(), Box<dyn
     let (globals, events) = registry_queue_init::<Wayland>(&connection)?;
     let queue = events.handle();
     let compositor: WlCompositor = globals.bind(&queue, 6..=6, ())?;
-    let shell: XdgWmBase = globals.bind(&queue, 1..=6, ())?;
-    let _seat: Option<WlSeat> = globals.bind(&queue, 1..=8, ()).ok();
+    let shell: XdgWmBase = globals.bind(&queue, 6..=6, ())?;
+    let _seat: WlSeat = globals.bind(&queue, 8..=8, ())?;
     let wl = compositor.create_surface(&queue, ());
     let surface = shell.get_xdg_surface(&wl, &queue, ());
     let toplevel = surface.get_toplevel(&queue, ());
     toplevel.set_title("Lares".to_owned());
     toplevel.set_app_id("lares".to_owned());
-    let decoration = globals.bind::<ZxdgDecorationManagerV1, _, _>(&queue, 1..=1, ()).ok().map(|manager| {
-        let decoration = manager.get_toplevel_decoration(&toplevel, &queue, ());
-        decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        manager.destroy();
-        decoration
-    });
-    let scaling = globals
-        .bind::<WpViewporter, _, _>(&queue, 1..=1, ())
-        .ok()
-        .zip(globals.bind::<WpFractionalScaleManagerV1, _, _>(&queue, 1..=1, ()).ok())
-        .map(|(viewporter, manager)| {
-            let viewport = viewporter.get_viewport(&wl, &queue, ());
-            let fractional = manager.get_fractional_scale(&wl, &queue, ());
-            viewporter.destroy();
-            manager.destroy();
-            (viewport, fractional)
-        });
+    let decorations: ZxdgDecorationManagerV1 = globals.bind(&queue, 1..=1, ())?;
+    let decoration = decorations.get_toplevel_decoration(&toplevel, &queue, ());
+    decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    decorations.destroy();
+    let viewporter: WpViewporter = globals.bind(&queue, 1..=1, ())?;
+    let manager: WpFractionalScaleManagerV1 = globals.bind(&queue, 1..=1, ())?;
+    let viewport = viewporter.get_viewport(&wl, &queue, ());
+    let fractional = manager.get_fractional_scale(&wl, &queue, ());
+    viewporter.destroy();
+    manager.destroy();
+    let cursors = globals.bind(&queue, 1..=1, ())?;
     wl.commit();
 
     let (light_ready, light_events) = channel::sync_channel(1);
     let mut app = Wayland {
         window: Arc::new(WaylandWindow::new(wl)),
-        shell: Shell { surface, toplevel, scaling, decoration },
+        shell: Shell { surface, toplevel, viewport, fractional, cursors, decoration },
         runtime: None,
         local,
         light_ready,
-        input: Input { cursors: globals.bind(&queue, 1..=1, ()).ok(), ..Input::default() },
+        input: Input::default(),
         logical: [1280, 800],
         pending: Configure::default(),
-        integer_scale: 1,
-        fractional_scale: None,
+        scale: 120,
         frame_callback: None,
         status: WindowStatus::Hidden,
         activated: false,
@@ -139,19 +129,18 @@ pub fn run(background: &Handle, local: Option<SocketAddr>) -> Result<(), Box<dyn
 struct Shell {
     surface: XdgSurface,
     toplevel: XdgToplevel,
-    scaling: Option<(WpViewport, WpFractionalScaleV1)>,
-    decoration: Option<ZxdgToplevelDecorationV1>,
+    viewport: WpViewport,
+    fractional: WpFractionalScaleV1,
+    cursors: WpCursorShapeManagerV1,
+    decoration: ZxdgToplevelDecorationV1,
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        if let Some(decoration) = &self.decoration {
-            decoration.destroy();
-        }
-        if let Some((viewport, fractional)) = &self.scaling {
-            fractional.destroy();
-            viewport.destroy();
-        }
+        self.decoration.destroy();
+        self.cursors.destroy();
+        self.fractional.destroy();
+        self.viewport.destroy();
         self.toplevel.destroy();
         self.surface.destroy();
     }
@@ -165,8 +154,7 @@ struct Wayland {
     input: Input,
     logical: [i32; 2],
     pending: Configure,
-    integer_scale: i32,
-    fractional_scale: Option<u32>,
+    scale: u32,
     frame_callback: Option<WlCallback>,
     status: WindowStatus,
     activated: bool,
@@ -197,14 +185,7 @@ impl Wayland {
     }
 
     fn request_reconfigure(&mut self) {
-        if self.fractional_scale.is_some()
-            && let Some((viewport, _)) = &self.shell.scaling
-        {
-            viewport.set_destination(self.logical[0], self.logical[1]);
-            self.window.wl.set_buffer_scale(1);
-        } else {
-            self.window.wl.set_buffer_scale(self.integer_scale);
-        }
+        self.shell.viewport.set_destination(self.logical[0], self.logical[1]);
         if let Some(runtime) = &mut self.runtime {
             runtime.reconfigure();
         }
@@ -212,12 +193,7 @@ impl Wayland {
     }
 
     fn pixel_size(&self) -> [u32; 2] {
-        self.logical.map(|size| {
-            self.fractional_scale.map_or_else(
-                || size.saturating_mul(self.integer_scale) as u32,
-                |scale| ((u64::from(size as u32) * u64::from(scale) + 60) / 120).max(1) as u32,
-            )
-        })
+        self.logical.map(|size| ((u64::from(size as u32) * u64::from(self.scale) + 60) / 120).max(1) as u32)
     }
 
     fn draw(&mut self, queue: &QueueHandle<Self>) -> Result<(), Box<dyn Error>> {
@@ -237,10 +213,14 @@ impl Wayland {
             });
             self.runtime.insert(runtime)
         };
-        let presented = runtime.draw(window, size, || {
+        let ready = runtime.startup(size, || {
             self.frame_callback = Some(window.wl.frame(queue, ()));
         })?;
-        if !presented {
+        if ready
+            && !runtime.draw(window, size, || {
+                self.frame_callback = Some(window.wl.frame(queue, ()));
+            })?
+        {
             // A recovered surface can be unmapped until the next frame is presented.
             self.frame_callback = None;
         } else if self.frame_callback.is_some() {
@@ -299,29 +279,18 @@ dispatch!(WlCallback, |state, proxy, _event, _queue| {
     }
 });
 
-dispatch!(WlSurface, |state, _proxy, event, _queue| {
-    if let wl_surface::Event::PreferredBufferScale { factor } = event
-        && factor > 0
-        && factor != state.integer_scale
-    {
-        state.integer_scale = factor;
-        if state.fractional_scale.is_none() {
-            state.request_reconfigure();
-        }
-    }
-});
-
 dispatch!(WpFractionalScaleV1, |state, _proxy, event, _queue| {
     if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
         && scale > 0
-        && state.fractional_scale != Some(scale)
+        && state.scale != scale
     {
-        state.fractional_scale = Some(scale);
+        state.scale = scale;
         state.request_reconfigure();
     }
 });
 
 delegate_noop!(Wayland: ignore WlCompositor);
+delegate_noop!(Wayland: ignore WlSurface);
 delegate_noop!(Wayland: ignore WpViewporter);
 delegate_noop!(Wayland: ignore WpViewport);
 delegate_noop!(Wayland: ignore WpFractionalScaleManagerV1);

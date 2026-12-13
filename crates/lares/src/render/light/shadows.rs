@@ -36,10 +36,11 @@ fn blocks_tile(tile: Rect, source: Rect, wall: Rect) -> bool {
 }
 
 const PATH_WORDS: usize = 3;
+const AREA_PATH: u32 = 1 << 31;
 const WINDOW_REACH: f32 = 5.4;
 
 fn source_active(source: &Source) -> bool {
-    source.half_width > 0.0 || source.color.max_element() > 0.0
+    source.half_width > 0.0 || source.color.max(source.direct_color).max_element() > 0.0
 }
 
 pub fn activity_changed(old: &[Source], new: &[Source]) -> bool {
@@ -111,6 +112,9 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
                 }
             }
             candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            if candidates.iter().any(|&(_, index)| walls[index as usize].0.moving) {
+                paths[slot] |= AREA_PATH;
+            }
             paths[slot + 1] = paths.len() as u32;
             paths.extend(candidates.iter().map(|&(_, index)| index));
             paths[slot + 2] = paths.len() as u32;
@@ -119,18 +123,30 @@ pub fn paths(map: Map, sources: &[Source], walls: &[(Blocker, Rect, bool)]) -> V
     paths
 }
 
+/// Which moving blockers can affect each receiver bin, through any of its light paths.
+pub fn moving_shadows(map: Map, paths: &[u32], movers: &[u32]) -> impl Iterator<Item = u32> {
+    let count = (map.tiles.x * map.tiles.y) as usize;
+    paths[..count * PATH_WORDS].as_chunks::<PATH_WORDS>().0.iter().map(move |header| {
+        paths[header[0] as usize..header[1] as usize].as_chunks::<PATH_WORDS>().0.iter().fold(0, |bits, path| {
+            paths[path[1] as usize..path[2] as usize]
+                .iter()
+                .fold(bits, |bits, &blocker| bits | movers[blocker as usize])
+        })
+    })
+}
+
 /// Builds per-tile activity masks without rebuilding any shadow paths.
-pub fn active_headers(map: Map, paths: &[u32], sources: &[Source]) -> Vec<u32> {
-    let active: Vec<_> = sources.iter().map(source_active).collect();
+pub fn active_headers(map: Map, paths: &[u32], sources: &[Source], daylight: bool) -> Vec<u32> {
+    let active: Vec<_> =
+        sources.iter().map(|source| if source.half_width > 0.0 { daylight } else { source_active(source) }).collect();
     let end = (map.tiles.x * map.tiles.y) as usize * PATH_WORDS;
     let mut headers = paths[..end].to_vec();
     for header in headers.as_chunks_mut::<PATH_WORDS>().0 {
         let range = header[0] as usize..header[1] as usize;
         if range.len() / PATH_WORDS <= u32::BITS as usize {
-            header[2] = range
-                .step_by(PATH_WORDS)
-                .enumerate()
-                .fold(0, |mask, (bit, offset)| mask | (u32::from(active[paths[offset] as usize]) << bit));
+            header[2] = range.step_by(PATH_WORDS).enumerate().fold(0, |mask, (bit, offset)| {
+                mask | (u32::from(active[(paths[offset] & !AREA_PATH) as usize]) << bit)
+            });
         }
     }
     headers
@@ -144,9 +160,11 @@ fn wall_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, sprea
     if end <= near {
         return EMPTY;
     }
+    footprint_interval(blocker, point.truncate(), direction.truncate(), near, end, spread)
+}
+
+fn footprint_interval(blocker: Blocker, point: Vec2, direction: Vec2, near: f32, end: f32, spread: f32) -> Vec2 {
     let quad = blocker.quad;
-    let point = point.truncate();
-    let direction = direction.truncate();
     let across = direction.perp();
     let project = |p: Vec2| vec2(p.dot(direction), p.dot(across));
     let center = project(quad.center - point);
@@ -239,11 +257,34 @@ fn rectangle_interval(center: Vec2, x: Vec2, y: Vec2, near: f32, end: f32) -> Ve
     )
 }
 
+/// Soften the transition as a live leaf crosses a short ray to a fixed probe.
+pub(super) fn probe_visibility(blocker: Blocker, point: Vec3, ray: Vec3, aperture: f32) -> f32 {
+    let length = ray.truncate().length();
+    if length <= 0.002 {
+        return 1.0;
+    }
+    let spread = aperture / length;
+    let interval =
+        wall_interval(blocker, point, ray / length, length, spread).clamp(Vec2::splat(-spread), Vec2::splat(spread));
+    1.0 - ((interval.y - interval.x) / (2.0 * spread)).clamp(0.0, 1.0)
+}
+
 /// Project the footprint crossings onto a vertical strip of the aperture.
-fn vertical_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, spread: f32) -> Vec2 {
+fn vertical_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, spread: f32, area: bool) -> Vec2 {
     let quad = blocker.quad;
     let local = quad.local(point.truncate());
-    let ray = direction.truncate();
+    let mut ray = direction.truncate();
+    let lateral = if area {
+        let lateral = footprint_interval(blocker, point.truncate(), ray, 0.002, end, spread)
+            .clamp(Vec2::splat(-spread), Vec2::splat(spread));
+        if lateral.x >= lateral.y {
+            return EMPTY;
+        }
+        ray += ray.perp() * f32::midpoint(lateral.x, lateral.y);
+        lateral
+    } else {
+        EMPTY
+    };
     let local_ray = vec2(ray.dot(quad.axis), ray.dot(quad.axis.perp()));
     let half = quad.size * 0.5;
     let (x, y) = slabs(local, local_ray, half);
@@ -268,10 +309,15 @@ fn vertical_interval(blocker: Blocker, point: Vec3, direction: Vec3, end: f32, s
     let a = heights / span.x;
     let b = heights / span.y;
     let slopes = (span_union(a, b) - direction.z).clamp(Vec2::splat(-spread), Vec2::splat(spread));
+    if area {
+        // Keep the horizontal intervals on a common axis so the leaf and jambs
+        // can cover one aperture together. The vertical span accounts for light over the leaf.
+        let coverage = ((slopes.y - slopes.x) / (2.0 * spread)).clamp(0.0, 1.0);
+        return Vec2::splat(f32::midpoint(lateral.x, lateral.y)).lerp(lateral, coverage);
+    }
     if blocker.radius <= 0.0 {
         return slopes;
     }
-    // Taper each strip near a rounded silhouette so lateral samples blend together.
     let middle = point.truncate() + ray * f32::midpoint(span.x, span.y);
     let coverage = (-illumination::footprint_distance(blocker, middle)).smoothstep(0.0, 0.09);
     Vec2::splat(f32::midpoint(slopes.x, slopes.y)).lerp(slopes, coverage)
@@ -283,6 +329,7 @@ struct Occluders<'data> {
     span: UVec2,
     paths: Slice<'data, u32>,
     blockers: Slice<'data, Blocker>,
+    area: bool,
 }
 
 impl Occluders<'_> {
@@ -311,8 +358,8 @@ fn visibility(point: Vec3, target: Vec3, radius: f32, occluders: Occluders<'_>, 
     let spread = radius / length;
     let interval_at = |slot: u32| {
         let blocker = occluders.get(slot);
-        if vertical {
-            vertical_interval(blocker, point, direction, end, spread)
+        if vertical && (!occluders.area || blocker.moving) {
+            vertical_interval(blocker, point, direction, end, spread, occluders.area)
         } else {
             wall_interval(blocker, point, direction, end, spread)
         }
@@ -465,10 +512,10 @@ pub struct Lights<'data> {
 impl Lights<'_> {
     pub fn incident(self, point: Vec3, normal: Vec3) -> Vec3 {
         let surface = Surface { receiver: point.truncate(), height: point.z * HEIGHT_SCALE, normal, ..Surface::EMPTY };
-        self.illuminate::<false>(surface, Vec3::Z).0
+        self.illuminate::<false>(surface, Vec3::Z, true).0
     }
 
-    pub fn illuminate<const REFLECTIONS: bool>(self, surface: Surface, view: Vec3) -> (Vec3, Vec3) {
+    pub fn illuminate<const REFLECTIONS: bool>(self, surface: Surface, view: Vec3, target: bool) -> (Vec3, Vec3) {
         let Self { map, geometry, paths, sources, sun } = self;
         let point = surface.receiver;
         let tile = map.tile(point);
@@ -499,8 +546,14 @@ impl Lights<'_> {
             };
             next = slot + PATH_WORDS as u32;
             let path = path_at(paths, slot as usize);
-            let source = load(sources, path.x as usize);
-            let occluders = Occluders { span: path.yz(), paths, blockers: geometry.items };
+            let source = load(sources, (path.x & !AREA_PATH) as usize);
+            let color = if REFLECTIONS && !target { source.direct_color } else { source.color };
+            let occluders = Occluders {
+                span: path.yz(),
+                paths,
+                blockers: geometry.items,
+                area: REFLECTIONS && path.x & AREA_PATH != 0,
+            };
             let mut rays = [LightRay::NONE; 5];
             let count;
             if source.half_width > 0.0 {
@@ -570,7 +623,7 @@ impl Lights<'_> {
                     }
                 }
                 count = 5;
-            } else if source.color.max_element() > 0.0 {
+            } else if color.max_element() > 0.0 {
                 let target = source.center.extend(source.height);
                 let ray = target - receiver;
                 let fade = (1.0 - ray.truncate().length_squared() / 10.24).max(0.0);
@@ -581,9 +634,10 @@ impl Lights<'_> {
                 let beam = direction.z.max(0.0).powf(source.beam_exponent);
                 let diffuse_weight = surface.normal.dot(direction).max(0.0);
                 let highlight = if glossy { 0.179 * specular(surface.finish, view, direction) } else { 0.0 };
-                let irradiance = source.color * (fade * beam / (ray.length_squared() + 0.42));
+                let attenuation = fade * beam / (ray.length_squared() + 0.42);
+                let irradiance = color * attenuation;
                 let strength = irradiance.max_element() * (diffuse_weight + highlight);
-                if strength <= 0.002 {
+                if (REFLECTIONS && strength <= 0.002) || (!REFLECTIONS && attenuation * diffuse_weight <= 0.000_15) {
                     continue;
                 }
                 if occluders.span.x == occluders.span.y {
@@ -652,23 +706,28 @@ mod tests {
     #[test]
     fn source_masks() {
         let map = Map { origin: Vec2::ZERO, size: Vec2::ONE, tiles: UVec2::ONE, probes: UVec2::ONE };
-        let paths = [3, 12, 0, 0, 12, 12, 2, 12, 12, 1, 12, 12];
+        let paths = [3, 12, 0, 0, 12, 12, 2, 12, 12, 1 | AREA_PATH, 12, 12];
         let lamp = |level| Source { radius: 0.22, color: Vec3::splat(level), ..Source::default() };
         let on = [lamp(1.0), lamp(1.0), lamp(0.0)];
         let switched = [lamp(0.0), lamp(0.0), lamp(1.0)];
-        assert_eq!(active_headers(map, &paths, &on), [3, 12, 0b101]);
-        assert_eq!(active_headers(map, &paths, &switched), [3, 12, 0b010]);
+        assert_eq!(active_headers(map, &paths, &on, false), [3, 12, 0b101]);
+        assert_eq!(active_headers(map, &paths, &switched, false), [3, 12, 0b010]);
         assert!(activity_changed(&on, &switched));
         assert!(!activity_changed(&on, &[lamp(0.5), lamp(1.0), lamp(0.0)]));
     }
 
     fn blocker(center: Vec2, size: Vec2, height: f32) -> Blocker {
         let quad = Quad::new(center, size, Vec2::X);
-        Blocker { quad, radius: 0.0, heights: vec2(0.0, height), albedo: Vec3::ONE }
+        Blocker { quad, radius: 0.0, heights: vec2(0.0, height), albedo: Vec3::ONE, moving: false }
     }
 
     fn occluders(blockers: &[Blocker]) -> Occluders<'_> {
-        Occluders { span: uvec2(0, blockers.len() as u32), paths: &[0, 1, 2], blockers }
+        Occluders {
+            span: uvec2(0, blockers.len() as u32),
+            paths: &[0, 1, 2],
+            blockers,
+            area: blockers.iter().any(|block| block.moving),
+        }
     }
 
     #[test]
@@ -688,10 +747,28 @@ mod tests {
         let jamb = |y| blocker(vec2(1.0, y), vec2(0.10, 1.0), 2.4);
         let leaf = Object::new(Kind::Door, vec3(1.0, 0.0, 1.0), vec3(0.10, 0.044, 2.0));
         let door = Mark::new(Object { axis: Vec2::Y, ..leaf }, Layer::Furniture);
-        let blockers = [jamb(0.55), jamb(-0.55), Blocker { quad: door.light_footprint(), ..jamb(0.0) }];
+        let blockers = [jamb(0.55), jamb(-0.55), Blocker { quad: door.light_footprint(), moving: true, ..jamb(0.0) }];
         let visible = |count| visibility(Vec3::ZERO, vec3(2.0, 0.0, 0.0), 0.2, occluders(&blockers[..count]), false);
         assert!(visible(2) > 0.4);
         assert!(visible(3) < 0.001);
+        let res = |y| visibility(vec3(0.0, y, 0.0), vec3(2.0, y, 1.5), 0.2, occluders(&blockers), true);
+        for y in [-0.055, -0.045, 0.0, 0.045, 0.055] {
+            assert!(res(y) < 0.001, "light through the closed jamb at {y}");
+        }
+    }
+
+    #[test]
+    fn moving_leaf_softens_the_edge_in_both_light_fields() {
+        let leaf = Blocker { moving: true, ..blocker(vec2(0.50, 0.0), vec2(0.04, 1.0), 2.0) };
+        let near = |y| vec3(0.0, y, 0.0);
+        let direct = |y: f32| visibility(near(y), vec3(1.0, y, 1.5), 0.16, occluders(&[leaf]), true);
+        let bounce = |y: f32| probe_visibility(leaf, near(y), Vec3::X, 0.16);
+        for (blocked, edge, clear) in
+            [(direct(0.35), direct(0.50), direct(0.65)), (bounce(0.35), bounce(0.50), bounce(0.65))]
+        {
+            assert!(blocked < 0.001 && clear > 0.999);
+            assert!((0.35..0.65).contains(&edge));
+        }
     }
 
     #[test]

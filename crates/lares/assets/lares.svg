@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Lares</title>
+  <desc>A golden hearth lamp inside a bronze Roman shrine.</desc>
+  <defs>
+    <linearGradient id="tile" x1="15%" y1="0" x2="86%" y2="100%">
+      <stop stop-color="#254C4A"/>
+      <stop offset="1" stop-color="#0B242D"/>
+    </linearGradient>
+    <radialGradient id="niche" cx="50%" cy="64%" r="67%">
+      <stop stop-color="#413530"/>
+      <stop offset="1" stop-color="#102A2E"/>
+    </radialGradient>
+    <linearGradient id="bronze" x1="14%" y1="0" x2="82%" y2="100%">
+      <stop stop-color="#F2CD8E"/>
+      <stop offset=".54" stop-color="#D49A66"/>
+      <stop offset="1" stop-color="#A96244"/>
+    </linearGradient>
+    <linearGradient id="flame" x2="0" y2="100%">
+      <stop stop-color="#FFF4C5"/>
+      <stop offset="1" stop-color="#FFB65B"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="55" fill="url(#tile)"/>
+  <g id="emblem">
+    <path d="M33 196v-78a95 95 0 0 1 190 0v78" fill="url(#niche)"
+          stroke="url(#bronze)" stroke-width="12" stroke-linecap="round"/>
+    <path d="M48 85a87 87 0 0 1 160 0" fill="none" stroke="#FFE4AB" stroke-width="3" stroke-linecap="round" opacity=".55"/>
+    <path d="m128 17 9 9-9 9-9-9Z" fill="#FFE4AC"/>
+    <path d="m59 121 8-8 8 8-8 8Zm122 0 8-8 8 8-8 8Z" fill="#B78155"/>
+    <path fill="url(#flame)"
+          d="M132 56c3 20 29 38 33 62 3 22-13 39-37 39-23 0-38-14-38-33 0-17 10-30 23-41-3 15 0 24 7 28-2-20 11-34 12-55Z"/>
+    <path fill="#FFF4C5"
+          d="M128 150c-10 0-16-6-15-14 1-7 7-12 13-20 1 10 15 13 15 22 0 7-5 12-13 12Z"/>
+    <path d="M83 161H63a10 10 0 0 0 0 20h25m85-20h20a10 10 0 0 1 0 20h-25"
+          fill="none" stroke="url(#bronze)" stroke-width="7"/>
+    <path d="M74 160h108c-4 21-23 32-45 34v9h-18v-9c-22-2-41-13-45-34Z" fill="url(#bronze)"/>
+    <path d="M81 164h94m-74 16c16 5 38 5 54 0" fill="none" stroke="#F8D49B" stroke-width="3" stroke-linecap="round"/>
+    <path d="M39 203h178l9 13H30Z" fill="url(#bronze)"/>
+    <path d="M39 204h178" stroke="#FFE3A9" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>
