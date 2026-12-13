@@ -51,7 +51,7 @@ fn entries(scene: &Scene, group: LightGroup, viewport: Vec2) -> &[LightEvent] {
     &entries[..entries.len().min(LIGHT_HISTORY_LIMIT).min(capacity)]
 }
 
-pub(super) fn card(scene: &Scene, camera: Perspective, fixture: usize) -> Option<(Vec2, Rect)> {
+pub fn card(scene: &Scene, camera: Perspective, fixture: usize) -> Option<(Vec2, Rect)> {
     let size = camera.viewport;
     if size.x < 180.0 || size.y < 120.0 {
         return None;
@@ -60,7 +60,23 @@ pub(super) fn card(scene: &Scene, camera: Perspective, fixture: usize) -> Option
     let (anchor, radius) = scene.marker(camera, fixture);
     let height = if count == 0 { 74.0 } else { HEADER + ROW * count as f32 };
     let extent = vec2((size.x - 16.0).min(366.0), height.min(size.y - 16.0));
-    Some((anchor, history::beside(anchor, extent, size, radius + 10.0)))
+    let panel = if scene.touch_scale > 0.0 {
+        // Leave the rail and the finger over it clear, even at the ends of a drag.
+        let gap = (32.0 * scene.touch_scale).max(radius + 10.0);
+        let right = size.x - anchor.x - gap - 8.0;
+        let left = anchor.x - gap - 8.0;
+        let width = extent.x.min(left.max(right));
+        if width < 80.0 {
+            return None;
+        }
+        let x = if right >= width { anchor.x + gap } else { anchor.x - gap - width };
+        let y = (anchor.y - 22.0).clamp(8.0, size.y - extent.y - 8.0);
+        let min = vec2(x, y);
+        Rect::new(min, min + vec2(width, extent.y))
+    } else {
+        history::beside(anchor, extent, size, radius + 10.0)
+    };
+    Some((anchor, panel))
 }
 
 pub fn draw_history(frame: &mut Frame<'_>, scene: &Scene, camera: Perspective, fixture: usize) {

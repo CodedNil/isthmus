@@ -30,10 +30,16 @@ const RECORDING_LIMIT: Duration = Duration::from_secs(180);
 
 pub(super) fn replay_journal(state: &Path) -> io::Result<()> {
     let (_, model) = Store::open(Some(state))?;
-    let validation = neural::fit(&model)
-        .and_then(|snapshot| snapshot.validation())
+    let snapshot = neural::fit(&model).ok_or_else(|| io::Error::other("Replay needs usable calibration recordings"))?;
+    let validation = snapshot
+        .validation()
         .ok_or_else(|| io::Error::other("Lighting replay needs usable training and held-out recordings"))?;
+    let clips:Vec<_>=model.recordings.iter().enumerate().filter_map(|(i,clip)|{
+        let (scores,motion)=replay::diagnostics(clip,&snapshot)?;
+        Some(serde_json::json!({"clip":i,"held_out":snapshot.held_out.iter().any(|c|Arc::ptr_eq(c,clip)),"quality":scores,"motion":motion}))
+    }).collect();
     let report = serde_json::json!({
+        "clips":clips,
         "recordings": validation.recordings,
         "position_error_m": validation.position_error,
         "lighting": validation.lighting,
@@ -285,6 +291,40 @@ mod tests {
 
     fn marks(label: Label) -> Marks {
         [Some(Person { label, facing: None }), None, None, None]
+    }
+
+    #[test]
+    fn occupied_calibration_requires_repeated_detections_but_empty_labels_are_valid() {
+        let start = Instant::now();
+        let label = Label { position: Vec2::ZERO, posture: Posture::Sitting };
+        let mut run = Run {
+            until: start + Duration::from_secs(5),
+            labels: vec![(start, marks(label))],
+            observations: (0..3)
+                .map(|i| Observation {
+                    sensor: Sensor::Kitchen,
+                    seen: start + Duration::from_secs(i),
+                    tracks: Vec::new(),
+                    delay: Duration::ZERO,
+                    state: ReportState::Complete,
+                    event: None,
+                })
+                .collect(),
+            last: [None; 3],
+            origin: RoomId::plan_origin(),
+        };
+        assert!(!run.has_reports());
+        run.labels[0].1 = Marks::default();
+        assert!(run.has_reports());
+        run.labels[0].1 = marks(label);
+        run.observations[0].tracks.push(RadarTrack::default());
+        assert!(!run.has_reports());
+        for r in &mut run.observations[1..] {
+            r.tracks.push(RadarTrack::default());
+        }
+        assert!(run.has_reports());
+        run.observations[1].state = ReportState::Partial;
+        assert!(!run.has_reports());
     }
 
     #[tokio::test]

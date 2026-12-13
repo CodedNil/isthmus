@@ -225,10 +225,8 @@ impl Lighting {
     pub(in crate::server) fn manual(&mut self, call: &Call, id: u64, home: &Home, now: Instant) {
         let Some(entity) = call.target.as_str().filter(|_| call.domain == "light") else { return };
         let Some((group, on)) = Self::intent(entity, call.service, &call.data, home) else { return };
-        if let Some(zone) = self.groups.get_mut(group as usize) {
-            zone.visit.manual(on, now);
-            self.echoes.expect(group, id, now);
-        }
+        self.groups[group as usize].visit.manual(on, now);
+        self.echoes.expect(group, id, now);
         self.history.command(group, on, id, LightTrigger::Lares, now);
     }
 
@@ -242,10 +240,8 @@ impl Lighting {
                 self.conditions.observe(change.entity, change.new);
                 let Some(group) = home.group(change.entity) else { return self.flush(now) };
                 self.history.record(group, change, now);
-                if let Some(zone) = self.groups.get_mut(group as usize)
-                    && let Some(report) = LightState::from_ha(change.new)
-                {
-                    zone.previous = Some(report.output());
+                if let Some(report) = LightState::from_ha(change.new) {
+                    self.groups[group as usize].previous = Some(report.output());
                     if LightState::from_ha(change.old).is_some_and(|old| report.differs_from(old)) {
                         self.echoes.push(group, report.on, change.context, now);
                     }
@@ -254,9 +250,7 @@ impl Lighting {
             Message::Service(call) if call.domain == "light" => {
                 for entity in call.entities() {
                     let Some((group, on)) = Self::intent(entity, call.service, call.data, home) else { continue };
-                    if ZONES.contains(&group) {
-                        self.echoes.push(group, on, call.context, now);
-                    }
+                    self.echoes.push(group, on, call.context, now);
                     self.history.external(group, on, call.context, now);
                 }
             }
@@ -266,7 +260,6 @@ impl Lighting {
     }
 
     pub(in crate::server) fn publish_overrides(&self, state: &mut Snapshot, now: Instant) -> bool {
-        // Indexed by `LightGroup`, whose presence zones come first.
         let next = array::from_fn(|index| match self.groups.get(index).filter(|_| state.connected)?.visit.manual {
             Manual::OnUntil(until) if until > now => Some(LightOverride::On),
             Manual::Off => Some(LightOverride::Off),

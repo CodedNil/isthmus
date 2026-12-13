@@ -33,6 +33,8 @@ pub struct Scene {
     pub opening_walls: Vec<Object>,
     pub objects: Vec<Object>,
     pub bounds: Rect,
+    /// Physical pixels per Android dp. Zero for a mouse.
+    pub touch_scale: f32,
     pub movers: Vec<Mover>,
     fixtures: Vec<Fixture>,
     pub home: Snapshot,
@@ -119,6 +121,7 @@ impl Scene {
             power: power::Trace::default(),
             equipment_power: Default::default(),
             forecast: None,
+            touch_scale: 0.0,
             lighting_revision: 0,
             geometry_revision: 0,
             sun: Sun::at_utc(unix_seconds),
@@ -243,7 +246,8 @@ impl Scene {
             let mark = Mark::new(self.objects[index], Layer::Furniture);
             mark.parts().any(|part| projection::paint(part, point, lean, pixel).alpha >= 0.5)
         } else {
-            distance <= radius.max(13.0)
+            let minimum = if self.bulb_group(index).is_some() { 24.0 * self.touch_scale } else { 0.0 };
+            distance <= radius.max(13.0).max(minimum)
         };
         inside.then_some(distance)
     }

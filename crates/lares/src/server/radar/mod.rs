@@ -248,6 +248,8 @@ fn parse_tracks(events: &Value) -> Option<Sample> {
     })
 }
 
+const MAX_OBJECTS: usize = 10;
+
 pub(super) fn decode_event(event: &Value) -> (Vec<RadarTrack>, ReportState) {
     if event["event"] == "no_track" {
         return (Vec::new(), ReportState::Complete);
@@ -255,7 +257,7 @@ pub(super) fn decode_event(event: &Value) -> (Vec<RadarTrack>, ReportState) {
     let Some(objects) = event["object"].as_array() else { return (Vec::new(), ReportState::Partial) };
     let tracks: Vec<_> = objects
         .iter()
-        .take(10)
+        .take(MAX_OBJECTS)
         .filter_map(|value| RadarTrack::deserialize(value).ok())
         .filter(RadarTrack::in_range)
         .collect();
@@ -288,6 +290,7 @@ pub(super) fn subscribe(calibration: watch::Receiver<Model>) -> watch::Receiver<
     tokio::spawn(async move {
         let mut identities = Identities::default();
         let mut history = neural::History::default();
+        let mut learner = neural::Learner::default();
         let mut query: Option<Instant> = None;
         let timing = env::var_os("LARES_PRESENCE_TIMING").is_some();
         loop {
@@ -304,7 +307,7 @@ pub(super) fn subscribe(calibration: watch::Receiver<Model>) -> watch::Receiver<
                 query = None;
                 if let Some(snapshot) = snapshot {
                     let mut update = Frame::default();
-                    identities.refresh(&snapshot, &history, now, &mut update);
+                    identities.refresh(&snapshot, now, &mut update);
                     query = snapshot.next_query(&history, now, !update.people.is_empty());
                     latest.send_modify(|frame| {
                         frame.tracks = update.tracks;
@@ -314,6 +317,8 @@ pub(super) fn subscribe(calibration: watch::Receiver<Model>) -> watch::Receiver<
                 }
                 continue;
             }
+            let neural::TrainingState { model: predictor, readiness } = predictor.borrow_and_update().clone();
+            let predictor = learner.current(predictor).await;
             let samples = changes.borrow_and_update();
             let coverage = samples.each_ref().map(Sample::coverage);
             let mut observations = Vec::new();
@@ -348,12 +353,12 @@ pub(super) fn subscribe(calibration: watch::Receiver<Model>) -> watch::Receiver<
             }
             let now = Instant::now();
             history.sample_empty(coverage, now);
-            let neural::TrainingState { model: predictor, readiness } = predictor.borrow_and_update().clone();
             let untrained = predictor.as_ref().map_or([true; 3], |snapshot| snapshot.untrained());
             let mut frame = Frame { timed_report, coverage, observations, untrained, readiness, ..Frame::default() };
             if let Some(snapshot) = &predictor {
                 let estimates = snapshot.estimates(&history, now);
                 identities.publish(snapshot, estimates, now, &mut frame);
+                learner.observe(&history, now, matches!(&frame.tracks[..], [track] if !track.provisional));
             }
             query =
                 predictor.as_ref().and_then(|snapshot| snapshot.next_query(&history, now, !frame.people.is_empty()));

@@ -3,7 +3,7 @@ use crate::{
     floor_plan::model::{self, Kind, Object, Room},
     protocol::{DeviceId, Door, Heater, Light, LightGroup, Purifier, Snapshot},
     render::{
-        overlay::{equipment, history, power},
+        overlay::{bulbs, equipment, history, power},
         pipeline::prepare_font,
         surface::WALL_TOP,
     },
@@ -340,8 +340,7 @@ fn bulb_history_on_hover_and_touch_hold() {
     app.pointer_left();
     let held = now + LIGHT_HOLD;
     app.advance(held, 0.0);
-    assert_eq!(app.overlays.detail, Some(Detail::Light(0)));
-    assert!(!app.overlays.dimmer.active());
+    assert!(app.overlays.dimmer.active());
     app.release(held, true);
     assert_eq!(app.commands, []);
     app.advance(held, 0.0);
@@ -357,10 +356,62 @@ fn bulb_history_on_hover_and_touch_hold() {
     app.pointer_moved(origin - Vec2::Y * 40.0);
     app.pointer_left();
     app.advance(held, 0.0);
-    assert_eq!(app.overlays.detail, None);
+    assert_eq!(app.overlays.detail, Some(Detail::Light(0)));
     assert!(app.overlays.dimmer.active());
     app.release(held, true);
     assert!(matches!(level_action(&app), (DeviceId::Light(LightGroup::Hall), LevelAction::Set(level)) if level > 0.5));
+}
+
+#[test]
+fn phone_light_tap_tolerates_finger_drift_and_hold_opens_dimmer() {
+    let (mut app, _) = lit_room(0.5);
+    let now = Instant::now();
+    app.scene.touch_scale = 3.0;
+    let origin = app.pointer + Vec2::Y * 58.0;
+    assert_eq!(app.scene.bulb_at(app.view, origin), Some(0));
+    app.pointer_moved(origin);
+    app.press(now, true);
+    app.pointer_moved(origin + Vec2::Y * 17.0);
+    app.release(now + Duration::from_millis(80), true);
+    assert_eq!(level_action(&app).1, LevelAction::Toggle);
+    app.commands.clear();
+    app.pointer_moved(origin);
+    app.press(now, true);
+    app.pointer_left();
+    assert!(dimmer(&mut app, now + LIGHT_HOLD).active());
+    app.pointer_moved(origin - Vec2::Y * 65.0);
+    app.release(now + LIGHT_HOLD, true);
+    assert!(matches!(level_action(&app).1, LevelAction::Set(level) if level > 0.5));
+}
+
+#[test]
+fn mobile_light_history_stays_beside_the_rail_and_distant_drag_cancels() {
+    let (mut app, _) = lit_room(0.5);
+    app.scene.touch_scale = 2.0;
+    let now = Instant::now();
+    let origin = app.pointer;
+    app.press(now, true);
+    app.pointer_left();
+    let slider = dimmer(&mut app, now + LIGHT_HOLD);
+    assert!(slider.active());
+    assert_eq!(app.overlays.detail, Some(Detail::Light(0)));
+    let card = bulbs::card(&app.scene, app.view, 0).unwrap().1;
+    assert!(card.min.x > slider.rail_x + slider.radius && card.max.x <= VIEW.x);
+    app.pointer_moved(origin - Vec2::Y * 40.0);
+    app.pointer_moved(origin + Vec2::X * 160.0);
+    app.pointer_left();
+    app.release(now + LIGHT_HOLD, true);
+    assert!(!dimmer(&mut app, now + LIGHT_HOLD).active());
+    assert_eq!(app.overlays.detail, None);
+    assert_eq!(app.commands, []);
+    app.pointer_moved(origin);
+    app.press(now, true);
+    app.release(now, true);
+    assert_eq!(level_action(&app).1, LevelAction::Toggle);
+
+    app.resize(vec2(770.0, 700.0));
+    let (anchor, card) = bulbs::card(&app.scene, app.view, 1).unwrap();
+    assert!(card.max.x < anchor.x && card.min.x >= 7.99);
 }
 
 #[test]

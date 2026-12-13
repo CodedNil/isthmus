@@ -4,23 +4,27 @@ use super::{Model, Recording};
 use crate::{
     floor_plan::RoomId,
     protocol::{
-        calibration::{NeuralFrame, NeuralTrack, NeuralValidation, Person, Readiness},
+        calibration::{NeuralFrame, NeuralTrack, NeuralValidation, Person, Posture, Readiness},
         tracks::{RadarTrack, Sensor},
     },
     server::radar::{Coverage, Observation, ReportState},
 };
-use glam::Vec2;
+use glam::{Vec2, Vec3, vec3};
 pub(in crate::server) use network::Signature;
+pub(in crate::server) use online::Learner;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::spawn_blocking, time::Instant};
 use tracing::{info, warn};
+pub(in crate::server) use trajectory::Forecast;
 
 mod network;
+mod online;
 mod training;
+mod trajectory;
 
-const SECONDS: usize = 5;
-const STEPS: usize = 10;
-const INPUT: usize = 13;
+const SECONDS: usize = 12;
+const STEPS: usize = 16;
+const INPUT: usize = 17;
 
 #[derive(Clone, Copy)]
 struct Sequence {
@@ -29,10 +33,24 @@ struct Sequence {
     sensor: Sensor,
 }
 
+impl Sequence {
+    fn measurement(&self, back: usize) -> Option<Vec3> {
+        let row = self.steps[self.len.checked_sub(back + 1)?];
+        (row[6] > 0.0 && row[3] * SECONDS as f32 <= 2.0).then(|| vec3(row[7] * 6., row[8] * 6., row[9] * 3.))
+    }
+}
+
+#[derive(Clone)]
+struct Rest {
+    sensor: Sensor,
+    center: Vec3,
+    person: Person,
+}
+
 pub(in crate::server) const QUERY_INTERVAL: Duration = Duration::from_millis(100);
 const QUERY_STEPS: u32 = 9;
 pub(in crate::server) const QUERY_AGE: Duration = QUERY_INTERVAL.saturating_mul(QUERY_STEPS);
-pub(in crate::server) const RECENT: Duration = Duration::from_millis(1800);
+pub(in crate::server) const RECENT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(in crate::server) struct History {
@@ -53,7 +71,11 @@ struct Example {
     weight: f32,
 }
 
+#[derive(Clone)]
 pub(in crate::server) struct Snapshot {
+    decoder: Option<Arc<trajectory::Decoder>>,
+    rests: Vec<Rest>,
+    pub(super) held_out: Vec<Arc<Recording>>,
     network: Network,
     validation: Option<NeuralValidation>,
     trained: [bool; 3],
@@ -69,16 +91,51 @@ pub(in crate::server) struct Estimate {
     elapsed: f32,
     pub height: Option<Vec2>,
     pub track: NeuralTrack,
+    pub rest: Option<Person>,
+    pub stationary: bool,
     pub state: Embedding,
 }
 
 impl Snapshot {
+    fn resting(&self, input: &Sequence, track: &NeuralTrack) -> Option<Person> {
+        let now = input.measurement(0)?;
+        let previous = input.measurement(1)?;
+        if now.distance(previous) > 0.42 {
+            return None;
+        }
+        let mut nearby = self.rests.iter().filter(|r| {
+            r.sensor == input.sensor && now.distance(r.center) < 0.42 && previous.distance(r.center) < 0.42
+        });
+        let first = nearby.next()?.person;
+        if nearby.any(|r| {
+            r.person.label.position.distance(first.label.position) > 0.3
+                || r.person.label.posture != first.label.posture
+        }) {
+            return None;
+        }
+        (track.position.distance(first.label.position) < 1.0
+            && track.posture[first.label.posture as usize].is_some_and(|p| p >= 0.45))
+        .then_some(first)
+    }
+
     pub(super) const fn validation(&self) -> Option<NeuralValidation> {
         self.validation
     }
 
     pub(in crate::server) fn untrained(&self) -> [bool; 3] {
         self.trained.map(|trained| !trained)
+    }
+
+    const fn horizon(&self) -> Duration {
+        if self.decoder.is_some() { RECENT } else { QUERY_AGE }
+    }
+
+    pub(in crate::server) fn advance_time(&self, estimate: &mut Estimate, now: Instant) -> bool {
+        let age = now.saturating_duration_since(estimate.seen);
+        if self.moving[estimate.sensor as usize] {
+            estimate.elapsed = age.min(self.horizon()).as_secs_f32();
+        }
+        age <= RECENT
     }
 
     pub(in crate::server) fn next_query(&self, history: &History, now: Instant, tracking: bool) -> Option<Instant> {
@@ -91,24 +148,30 @@ impl Snapshot {
             .filter(|&sensor| self.moving[sensor as usize])
             .filter_map(|sensor| history.reports[sensor as usize].back())
             .filter(|report| !report.tracks.is_empty())
-            .map(|report| report.seen + QUERY_AGE)
+            .map(|report| report.seen + self.horizon())
             .any(|until| next <= until)
             .then_some(next)
     }
 
     pub(in crate::server) fn estimates(&self, history: &History, now: Instant) -> Vec<Estimate> {
-        Sensor::ALL
+        let mut candidates: Vec<_> = Sensor::ALL
             .into_iter()
             .filter(|&sensor| self.trained[sensor as usize])
             .flat_map(|sensor| {
                 history.candidates(sensor, now).map(move |candidate| {
                     let elapsed = if self.moving[sensor as usize] {
-                        now.saturating_duration_since(candidate.seen).min(QUERY_AGE)
+                        now.saturating_duration_since(candidate.seen).min(self.horizon())
                     } else {
                         Duration::ZERO
                     };
-                    let (track, state) = self.network.predict(&history.input(&candidate));
+                    let input = history.input(&candidate);
+                    let (track, state) = self.network.predict(&input);
                     Estimate {
+                        rest: self.resting(&input, &track),
+                        stationary: input
+                            .measurement(0)
+                            .zip(input.measurement(1))
+                            .is_some_and(|(a, b)| a.distance(b) < 0.25),
                         sensor,
                         id: candidate.track.id,
                         seen: candidate.seen,
@@ -120,7 +183,20 @@ impl Snapshot {
                     }
                 })
             })
-            .collect()
+            // A predicted reflection must not acquire a person ID or influence fusion.
+            .collect();
+        if let Some(decoder) = &self.decoder
+            && candidates.len() > 1
+        {
+            let signatures: Vec<_> = candidates.iter().map(Estimate::signature).collect();
+            candidates.retain(|a| {
+                !signatures
+                    .iter()
+                    .any(|b| b.sensor == a.sensor && b.id != a.id && decoder.reflection(&a.signature(), b))
+            });
+        }
+        candidates.retain(|e| e.track.presence.is_none_or(|p| p >= 0.5));
+        candidates
     }
 
     pub(in crate::server) fn association(&self, previous: Signature, current: Signature) -> f32 {
@@ -129,6 +205,10 @@ impl Snapshot {
 
     pub(in crate::server) fn fuse(&self, sources: &[Signature]) -> (NeuralTrack, Signature) {
         self.network.fuse(sources)
+    }
+
+    pub(in crate::server) fn trajectory(&self, sources: &[Signature]) -> Option<Forecast> {
+        self.decoder.as_ref().map(|d| d.predict(&self.network, sources))
     }
 
     pub(super) fn preview(&self, recording: &Recording) -> NeuralFrame {
@@ -162,7 +242,8 @@ impl History {
             return false;
         }
         while rows.front().is_some_and(|first| {
-            rows.len() >= 20 || report.seen.saturating_duration_since(first.seen) >= Duration::from_secs(SECONDS as u64)
+            rows.len() >= STEPS
+                || report.seen.saturating_duration_since(first.seen) >= Duration::from_secs(SECONDS as u64)
         }) {
             rows.pop_front();
         }
@@ -219,6 +300,7 @@ impl History {
             .filter(|report| {
                 now.checked_duration_since(report.seen).is_some_and(|age| age <= Duration::from_secs(SECONDS as u64))
             })
+            .take_while(|report| report.state != ReportState::Offline)
             .take(STEPS);
         let mut steps = [[0.0; INPUT]; STEPS];
         let mut len = 0;
@@ -243,6 +325,18 @@ impl History {
             len += 1;
         }
         steps[..len].reverse();
+        // Supply relative motion as well as absolute coordinates. A missing
+        // report breaks the pair so reacquisition cannot masquerade as a jump.
+        for i in 1..len {
+            let previous = steps[i - 1];
+            let row = &mut steps[i];
+            if previous[6] > 0. && row[6] > 0. {
+                row[13] = 1.;
+                row[14] = (row[7] - previous[7]) * 3.;
+                row[15] = (row[8] - previous[8]) * 3.;
+                row[16] = row[9] - previous[9];
+            }
+        }
         Sequence { steps, len, sensor: candidate.sensor }
     }
 }

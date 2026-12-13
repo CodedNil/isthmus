@@ -9,6 +9,7 @@ use isthmus::glam::Vec2;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 use std::{
+    error::Error,
     ffi::CString,
     io::{self, Write},
     sync::{
@@ -69,11 +70,11 @@ impl Drop for Logcat {
     }
 }
 
-fn touch(app: &mut App, event: &InputEvent<'_>) {
+fn touch(app: &mut App, event: &InputEvent<'_>, pixels_per_unit: f32) {
     let InputEvent::MotionEvent(motion) = event else { return };
     let point = || {
         let pointer = motion.pointer_at_index(0);
-        Vec2::new(pointer.x(), pointer.y())
+        Vec2::new(pointer.x(), pointer.y()) / pixels_per_unit
     };
     let now = Instant::now();
     match motion.action() {
@@ -82,7 +83,10 @@ fn touch(app: &mut App, event: &InputEvent<'_>) {
             app.press(now, true);
         }
         MotionAction::Move if motion.pointer_count() == 1 => app.pointer_moved(point()),
-        MotionAction::Up => app.release(now, true),
+        MotionAction::Up => {
+            app.cancel_distant_slider(point());
+            app.release(now, true);
+        }
         MotionAction::PointerDown | MotionAction::Cancel => app.release(now, false),
         _ => {}
     }
@@ -116,10 +120,17 @@ extern "Rust" fn android_main(app: AndroidApp) {
     let mut runtime: Option<Runtime> = None;
     let resumed = Arc::new(AtomicBool::new(false));
     let mut attached = false;
+    let density = || app.config().density().unwrap_or(160) as f32 / 160.0;
+    let mut scale = density();
+    let mut focused = true;
+    let mut resumed_at = None;
+    let mut first_submission = None;
     let mut running = true;
     while running {
-        let wait =
-            resumed.load(Ordering::Relaxed).then(|| runtime.as_ref().map_or(Duration::from_millis(100), Runtime::wait));
+        // A resumed activity may have no surface yet. A stale frame deadline
+        // must not spin the looper during window creation or task transitions.
+        let wait = (focused && window.is_some() && resumed.load(Ordering::Relaxed))
+            .then(|| runtime.as_ref().map_or(Duration::ZERO, Runtime::wait));
         app.poll_events(wait, |event| match event {
             PollEvent::Wake => {
                 if let Some(active) = &mut runtime {
@@ -127,9 +138,19 @@ extern "Rust" fn android_main(app: AndroidApp) {
                 }
             }
             PollEvent::Main(MainEvent::Resume { .. }) => {
+                resumed_at = Some(Instant::now());
+                first_submission = None;
                 resumed.store(true, Ordering::Relaxed);
                 if let Some(active) = &mut runtime {
                     active.reconfigure();
+                }
+            }
+            PollEvent::Main(MainEvent::ConfigChanged { .. }) => scale = density(),
+            PollEvent::Main(MainEvent::LostFocus) => focused = false,
+            PollEvent::Main(MainEvent::GainedFocus) => {
+                focused = true;
+                if let Some(active) = &mut runtime {
+                    active.redraw();
                 }
             }
             PollEvent::Main(MainEvent::Pause) => resumed.store(false, Ordering::Relaxed),
@@ -138,7 +159,9 @@ extern "Rust" fn android_main(app: AndroidApp) {
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                 if attached && let Some(runtime) = &mut runtime {
+                    let start = Instant::now();
                     runtime.detach_window();
+                    tracing::info!(elapsed = ?start.elapsed(), "Released Android window");
                 }
                 attached = false;
                 window = None;
@@ -146,7 +169,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Destroy) => running = false,
             _ => {}
         });
-        if !running || !resumed.load(Ordering::Relaxed) {
+        if !running || !focused || !resumed.load(Ordering::Relaxed) {
             continue;
         }
         let Some(surface) = &window else { continue };
@@ -180,7 +203,12 @@ extern "Rust" fn android_main(app: AndroidApp) {
             },
         };
         attached = true;
-        let viewport = Vec2::from_array(size.map(|pixels| pixels as f32));
+        // Keep overlays and hit testing in the same logical space. The swapchain
+        // stays at native resolution, including text and the final composite.
+        let physical = Vec2::from_array(size.map(|pixels| pixels as f32));
+        let pixels_per_unit = (scale / 1.45).min(physical.min_element() / 480.0).max(1.0);
+        let viewport = physical / pixels_per_unit;
+        active.app.scene.touch_scale = scale / pixels_per_unit;
         active.app.resize(viewport);
         if setup.sync(active.connection()) {
             active.redraw();
@@ -192,7 +220,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
                     match event {
                         InputEvent::MotionEvent(motion) if motion.action() == MotionAction::Up => {
                             let point = motion.pointer_at_index(0);
-                            setup.tap(viewport, Vec2::new(point.x(), point.y()), active.connection());
+                            setup.tap(viewport, Vec2::new(point.x(), point.y()) / pixels_per_unit, active.connection());
                         }
                         InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => match key.key_code() {
                             Keycode::Enter => setup.submit(active.connection()),
@@ -209,7 +237,7 @@ extern "Rust" fn android_main(app: AndroidApp) {
                         _ => {}
                     }
                 } else if matches!(event, InputEvent::MotionEvent(_)) {
-                    touch(&mut active.app, event);
+                    touch(&mut active.app, event, pixels_per_unit);
                 } else {
                     return InputStatus::Unhandled;
                 }
@@ -221,13 +249,19 @@ extern "Rust" fn android_main(app: AndroidApp) {
         if !active.ready_to_draw() {
             continue;
         }
-        let result = if setup.is_open() {
+        if let Some(start) = first_submission.take() {
+            tracing::info!(elapsed = ?Instant::now().duration_since(start), "First plan GPU work complete after resume");
+        }
+        let result: Result<(), Box<dyn Error>> = if setup.is_open() {
             active.draw_setup(size, &setup).map_err(Into::into)
         } else {
-            active
-                .startup(size, || {})
-                .map_err(Into::into)
-                .and_then(|ready| if ready { active.draw(surface, size, || {}).map(|_| ()) } else { Ok(()) })
+            active.startup().map_err(Into::into).and_then(|ready| {
+                if ready && active.draw(surface, size, || {})? && resumed_at.is_some() {
+                    first_submission = resumed_at.take();
+                    active.redraw();
+                }
+                Ok(())
+            })
         };
         if let Err(error) = result {
             error!(%error, "Lares stopped");

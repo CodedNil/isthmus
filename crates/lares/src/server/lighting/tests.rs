@@ -22,11 +22,29 @@ fn map_rooms_and_lounge_halves() {
         ([3.2, -1.4], Some(LightGroup::Bedroom)),
         ([1.4, -2.4], Some(LightGroup::Bedroom)), // Ensuite.
         ([1.4, 2.7], None),                       // Main bathroom, not the hall's L-shaped footprint.
-        ([4.2, 2.1], None),                       // Spare room remains manual.
+        ([4.2, 2.1], Some(LightGroup::Spare)),
         ([f32::NAN, 0.0], None),
     ];
     for (point, expected) in cases {
         assert_eq!(LightGroup::locate(point.into()), expected, "wrong map zone at {point:?}");
+    }
+}
+
+#[test]
+fn every_mapped_group_has_presence_and_an_override() {
+    use crate::server::{home::Home, home_assistant::event::Call};
+    let mut home = Home::new(&BTreeMap::new());
+    home.snapshot.connected = true;
+    let mut lighting = controller::Lighting::new(&BTreeMap::new()).unwrap();
+    let now = Instant::now();
+    let dark = Environment { sun_below: true, ..Environment::default() };
+    for group in LightGroup::ALL {
+        assert!(RoomId::ALL.iter().any(|room| room.lights().iter().any(|&(g, _)| g == group)));
+        assert!(dark.turn_on(group, 20 * 60).is_some());
+        let call = Call::new("light", group.entity(), "turn_off", None);
+        lighting.manual(&call, group as u64, &home, now);
+        assert!(lighting.publish_overrides(&mut home.snapshot, now));
+        assert!(home.snapshot.light_overrides[group as usize].is_some());
     }
 }
 

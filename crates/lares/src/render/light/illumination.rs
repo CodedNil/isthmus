@@ -442,11 +442,41 @@ pub fn filter_visibility(
     mask.as_vec4()
 }
 
-pub fn filter(map: Map, visibility: &Image, cache: &Image, cell: IVec2) -> Vec4 {
+// The cached visibility mask only includes static walls. Test the current
+// door leaf before blending probes, including probes inside the leaf itself.
+fn crosses_leaf(grid: Grid<'_, Blocker>, range: UVec2, point: Vec2, delta: Vec2) -> bool {
+    for i in range.x..range.y {
+        let block = grid.item(i);
+        if block.moving && block.heights.y > 1.8 && block.heights.x < 0.1 {
+            let q = block.quad;
+            let dir = vec2(delta.dot(q.axis), delta.dot(q.axis.perp()));
+            let (x, y) = slabs(q.local(point), dir, q.size * 0.5);
+            let span = span_intersection(x, y);
+            if span.x.max(0.0) < span.y.min(1.0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn filter(map: Map, grid: Grid<'_, Blocker>, visibility: &Image, cache: &Image, cell: IVec2) -> Vec4 {
     let center = cache.texel(cell);
     if center.w == 0.0 {
         return center;
     }
+    let point = map.origin + (cell.as_vec2() + 0.5) * TEXEL;
+    let tile = grid.range(map.tile(point));
+    let mut range = uvec2(tile.y, tile.x);
+    for i in tile.x..tile.y {
+        let block = grid.item(i);
+        if block.moving && block.heights.y > 1.8 && block.heights.x < 0.1 {
+            range = uvec2(range.x.min(i), i + 1);
+        }
+    }
+    // Occlusion (alpha) is static, only bounced radiance follows doors.
+    let mut occlusion = center.w;
+    let mut total = 1.0;
     let mask = visibility.texel(cell).as_uvec4();
     let mut value = center;
     let mut weight = 1.0;
@@ -469,12 +499,17 @@ pub fn filter(map: Map, visibility: &Image, cache: &Image, cell: IVec2) -> Vec4 
             let sample = cache.texel(probe);
             if sample.w > 0.0 {
                 let blend = (1.0 - r2 as f32 / 19.0).powi(2);
-                value += sample * blend;
-                weight += blend;
+                occlusion += sample.w * blend;
+                total += blend;
+                if range.x >= range.y || !crosses_leaf(grid, range, point, vec2(x as f32, y as f32) * TEXEL) {
+                    value += sample * blend;
+                    weight += blend;
+                }
             }
         }
     }
-    value / weight
+    let rgb = if crosses_leaf(grid, range, point, Vec2::ZERO) { Vec3::ZERO } else { value.truncate() / weight };
+    rgb.extend(occlusion / total)
 }
 
 pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image, point: Vec3) -> Vec4 {
@@ -482,6 +517,7 @@ pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image,
     let mut edge = 1.42 * TEXEL;
     let mut contact = 0.0f32;
     let mut moving = UVec2::new(range.y, range.x);
+    let mut receiver = point.truncate();
     for index in range.x..range.y {
         let block = grid.item(index);
         let z = (block.heights.x - point.z).max(point.z - block.heights.y);
@@ -491,6 +527,12 @@ pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image,
         let distance = footprint_distance(block, point.truncate());
         if block.moving {
             moving = uvec2(moving.x.min(index), index + 1);
+            // Keep the bilinear footprint on this side of the door.
+            if block.heights.y > 1.8 && block.heights.x < 0.1 && distance < TEXEL {
+                let normal = block.quad.axis.perp();
+                let side = (point.truncate() - block.quad.center).dot(normal);
+                receiver += normal * side.signum() * (TEXEL - side.abs()).max(0.0);
+            }
             let shade = (1.0 - distance.smoothstep(0.0, CONTACT_REACH)) * (1.0 - z.smoothstep(0.0, 0.18));
             contact = contact.max(shade * 0.38);
         }
@@ -498,8 +540,9 @@ pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image,
             edge = edge.min(distance);
         }
     }
-    let mut bounce = cache.sample_raw(map.uv(point.truncate()));
-    if edge < 1.42 * TEXEL {
+    let mut bounce = cache.sample_raw(map.uv(receiver));
+    // The phone already filters occlusion in the probe pass. Avoid tracing nine additional rays per fragment.
+    if !cfg!(feature = "android") && edge < 1.42 * TEXEL {
         let visible = gather(map, grid, heights, cache, point, moving);
         bounce = visible.lerp(bounce, edge.smoothstep(0.7 * TEXEL, 1.42 * TEXEL));
     }
@@ -509,6 +552,24 @@ pub fn sample(map: Map, grid: Grid<'_, Blocker>, heights: &Image, cache: &Image,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_cannot_mix_across_a_closed_leaf_or_through_its_interior() {
+        let leaf = Blocker {
+            quad: Quad::new(Vec2::ZERO, vec2(0.8, 0.044), Vec2::X),
+            heights: vec2(0.0, 2.05),
+            radius: 0.0,
+            albedo: Vec3::ONE,
+            moving: true,
+        };
+        let blockers = [leaf];
+        let grid = Grid::new(&blockers, &[0]);
+        let range = uvec2(0, 1);
+        assert!(crosses_leaf(grid, range, Vec2::ZERO, Vec2::ZERO));
+        assert!(crosses_leaf(grid, range, vec2(0.1, -0.12), Vec2::Y * 0.24));
+        assert!(!crosses_leaf(grid, range, vec2(0.1, 0.12), Vec2::Y * 0.24));
+        assert!(!crosses_leaf(grid, range, vec2(0.5, -0.12), Vec2::Y * 0.24));
+    }
 
     #[test]
     fn prism_intersection() {

@@ -7,8 +7,12 @@ use crate::render::pipeline::prepare_font;
 use crate::{
     floor_plan::model,
     render::{
-        Globals, Renderer, light::sun::utc_now, overlay::Overlays, pipeline::View, scene::Scene,
-        weather::WeatherCondition,
+        Globals, Renderer,
+        light::sun::utc_now,
+        overlay::Overlays,
+        pipeline::View,
+        scene::Scene,
+        weather::{ANIMATION_TICK_MS, SKY_TICK_MS, WeatherCondition},
     },
 };
 use isthmus::{
@@ -16,7 +20,6 @@ use isthmus::{
     glam::{Vec2, Vec3, Vec4, Vec4Swizzles as _},
     vk::{PhysicalDeviceProperties, PhysicalDeviceType},
 };
-use isthmus_2d::{Quad, Rect};
 #[cfg(not(target_os = "android"))]
 use std::net::SocketAddr;
 use std::{
@@ -28,7 +31,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-const ANIMATION_TICK_MS: u64 = 42;
 const INTERACTION_TICK_MS: u64 = if cfg!(target_os = "android") { 16 } else { 8 };
 
 /// What a frame was drawn from, except for the clocks of its ambient animations.
@@ -40,7 +42,6 @@ pub struct Runtime {
     gpu: Renderer,
     surface: SurfaceHandle,
     view: Option<View>,
-    preview_size: Option<[u32; 2]>,
     startup_complete: bool,
     first_plan: bool,
     presence_timing: Option<connection::PresenceArrival>,
@@ -123,7 +124,6 @@ impl Runtime {
             gpu,
             surface,
             view: None,
-            preview_size: None,
             startup_complete: false,
             first_plan: true,
             presence_timing: None,
@@ -147,7 +147,6 @@ impl Runtime {
     pub fn detach_window(&mut self) {
         self.gpu.remove_surface(self.surface);
         self.setup_frame = None;
-        self.preview_size = None;
     }
 
     #[cfg(target_os = "android")]
@@ -158,53 +157,18 @@ impl Runtime {
         Ok(())
     }
 
-    /// Present the authored layout while the driver prepares the full renderer.
-    pub fn startup(&mut self, size: [u32; 2], present: impl FnOnce()) -> Result<bool, RenderError> {
+    /// Build the scene while pipelines compile, then warm lighting offscreen.
+    pub fn startup(&mut self) -> Result<bool, RenderError> {
         if self.startup_complete {
             return Ok(true);
         }
-        let viewport = Vec2::from_array(size.map(|value| value as f32));
-        self.app.resize(viewport);
         let globals = Globals {
             camera: self.app.view,
             sun: self.app.scene.sun,
             weather: WeatherCondition::default(),
             weather_time: 0.0,
         };
-        self.next_frame = Instant::now() + Duration::from_millis(8);
-        if self.preview_size != Some(size) {
-            self.gpu.resize(self.surface, size);
-            present();
-            self.gpu.render(|render| {
-                render.surface("Floor plan preview", self.surface, viewport, globals, |mut frame| {
-                    use crate::render::surface::{HEIGHT_SCALE, Layer, Mark};
-                    let camera = globals.camera;
-                    frame
-                        .shader("startup background")
-                        .bounds(Rect::new(Vec2::ZERO, viewport))
-                        .fill(Vec4::new(0.035, 0.062, 0.067, 1.0));
-                    let scene = &self.app.scene;
-                    let items = scene
-                        .floors
-                        .iter()
-                        .map(|&item| (item, Layer::Floor))
-                        .chain(scene.objects.iter().map(|&item| (item, Layer::Furniture)))
-                        .chain(scene.walls.iter().map(|&item| (item, Layer::Wall)));
-                    for (item, layer) in items {
-                        let mark = Mark::new(item, layer);
-                        let height =
-                            if layer == Layer::Floor { 0.0 } else { (item.pos.z + item.size.z * 0.5) * HEIGHT_SCALE };
-                        let (center, scale) = camera.project(mark.quad.center, height);
-                        let shape: Quad = Quad::new(center, mark.quad.size * scale, camera.direction(mark.quad.axis));
-                        let color = mark.color * if layer == Layer::Floor { 0.55 } else { 0.72 };
-                        frame.shader("startup footprint").with(shape).shape(|_| shape).fill(color.extend(1.0));
-                    }
-                });
-            })?;
-            self.preview_size = Some(size);
-            tracing::info!(elapsed = ?self.animation_started.elapsed(), "Floor plan preview submitted");
-            return Ok(false);
-        }
+        self.next_frame = Instant::now() + Duration::from_millis(2);
         if self.gpu.frame_pending() {
             return Ok(false);
         }
@@ -216,6 +180,7 @@ impl Runtime {
             self.view = Some(View::new(&mut self.gpu, scene));
         }
         if !self.gpu.pipelines_ready()? {
+            self.next_frame = Instant::now() + Duration::from_millis(8);
             return Ok(false);
         }
         let view = self.view.as_mut().expect("a view for startup lighting");
@@ -241,13 +206,17 @@ impl Runtime {
 
     #[cfg(target_os = "android")]
     pub fn draw_setup(&mut self, size: [u32; 2], setup: &super::platform::ServerSetup) -> Result<(), RenderError> {
+        if !self.gpu.pipelines_ready()? {
+            self.next_frame = Instant::now() + Duration::from_millis(8);
+            return Ok(());
+        }
         prepare_font();
         let stamp = (setup.revision, size);
         self.next_frame = Instant::now() + Duration::from_millis(100);
         if self.setup_frame == Some(stamp) {
             return Ok(());
         }
-        let viewport = Vec2::from_array(size.map(|pixels| pixels as f32));
+        let viewport = self.app.view.viewport;
         self.gpu.resize(self.surface, size);
         let globals = Globals {
             camera: self.app.view,
@@ -261,7 +230,6 @@ impl Runtime {
             });
         })?;
         self.last_rendered = None;
-        self.preview_size = None;
         self.setup_frame = Some(stamp);
         Ok(())
     }
@@ -283,7 +251,6 @@ impl Runtime {
         self.send_commands();
         let view = self.view.as_mut().expect("lighting is prepared before drawing the plan");
         let app = &mut self.app;
-        app.resize(Vec2::from_array(size.map(|pixels| pixels as f32)));
         let mut changed = false;
         consume(&mut self.connection.tracks, |presence| {
             changed = app.presence.ingest(&presence.tracks);
@@ -316,13 +283,16 @@ impl Runtime {
         self.airflow_phase = (self.airflow_phase + (airflow.yzw() * 16.0 + 7.0) * step) % (TAU * 100.0);
 
         let weather = app.scene.forecast.as_ref().map(|forecast| forecast.current).unwrap_or_default();
-        let animated = weather.animates()
+        // Slow sky drift and bulb highlights shouldn't drive the phone at the
+        // same rate as precipitation, fan motion, or direct manipulation.
+        let fast = weather.animates_precipitation()
             || *airflow != Vec4::ZERO
             || app.overlays.tower_sweep > 0.0
-            || app.scene.lit_bulbs().next().is_some();
-        let tick = Duration::from_millis(ANIMATION_TICK_MS);
-        let animation_tick =
-            if animated { (started - self.animation_started).as_millis() as u64 / ANIMATION_TICK_MS } else { 0 };
+            || (!cfg!(target_os = "android") && app.scene.lit_bulbs().next().is_some());
+        let animated = fast || weather.animates_sky();
+        let interval = if fast { ANIMATION_TICK_MS } else { SKY_TICK_MS };
+        let animation_ms =
+            if animated { (started - self.animation_started).as_millis() as u64 / interval * interval } else { 0 };
 
         let globals = Globals { camera, sun: app.scene.sun, weather, weather_time: 0.0 };
         let stamp = (globals, app.overlays, [
@@ -334,17 +304,18 @@ impl Runtime {
         let next_frame = if changed {
             started + Duration::from_millis(INTERACTION_TICK_MS)
         } else if animated {
-            self.animation_started + Duration::from_millis((animation_tick + 1) * ANIMATION_TICK_MS)
+            (self.animation_started + Duration::from_millis(animation_ms + interval))
+                .min(started + Duration::from_millis(100))
         } else {
             started + Duration::from_millis(100)
         };
         self.next_frame = app.slider_deadline().map_or(next_frame, |deadline| next_frame.min(deadline));
-        if !changed && self.last_rendered.as_ref().is_some_and(|(_, tick)| *tick == animation_tick) {
+        if !changed && self.last_rendered.as_ref().is_some_and(|(_, tick)| *tick == animation_ms) {
             return Ok(true);
         }
         self.gpu.resize(self.surface, size);
         prepare();
-        let globals = Globals { weather_time: animation_tick as f32 * tick.as_secs_f32(), ..globals };
+        let globals = Globals { weather_time: animation_ms as f32 * 0.001, ..globals };
         let overlays = Overlays { airflow_phase: self.airflow_phase, ..app.overlays };
         match view.record(
             &mut self.gpu,
@@ -368,7 +339,7 @@ impl Runtime {
                         "Presence frame submitted"
                     );
                 }
-                self.last_rendered = Some((stamp, animation_tick));
+                self.last_rendered = Some((stamp, animation_ms));
                 return Ok(true);
             }
             Err(RenderError::SurfaceLost) => {

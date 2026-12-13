@@ -215,6 +215,26 @@ impl Run {
     }
 
     pub(super) fn has_reports(&self) -> bool {
-        self.observations.iter().any(|report| report.state == ReportState::Complete)
+        let occupied = self.labels.iter().any(|(_, marks)| marks.iter().any(Option::is_some));
+        // Simultaneous views of one instant aren't repeated evidence.
+        let mut last = None;
+        let mut samples = 0;
+        for report in &self.observations {
+            if report.state != ReportState::Complete
+                || (occupied
+                    && (report.tracks.is_empty()
+                        || !self.marks_at(report.seen - report.delay).iter().any(Option::is_some)))
+            {
+                continue;
+            }
+            if last.is_none_or(|at| report.seen.saturating_duration_since(at) >= Duration::from_millis(400)) {
+                last = Some(report.seen);
+                samples += 1;
+                if samples == 3 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }

@@ -2,6 +2,9 @@
 use core::f32::consts::TAU;
 use isthmus::prelude::*;
 
+pub const ANIMATION_TICK_MS: u64 = 42;
+pub const SKY_TICK_MS: u64 = if cfg!(target_os = "android") { 168 } else { ANIMATION_TICK_MS };
+
 const VISIBLE_ALPHA: f32 = 1.0 / 1024.0;
 
 #[derive(Clone, Copy, Default, PartialEq, ShaderData)]
@@ -20,12 +23,8 @@ impl WeatherCondition {
         self.cloud > VISIBLE_ALPHA || self.fog > VISIBLE_ALPHA
     }
 
-    pub const fn animates(self) -> bool {
-        self.animates_sky()
-            || self.rain > VISIBLE_ALPHA
-            || self.snow > VISIBLE_ALPHA
-            || self.hail > VISIBLE_ALPHA
-            || self.lightning > 0.0
+    pub const fn animates_precipitation(self) -> bool {
+        self.rain > VISIBLE_ALPHA || self.snow > VISIBLE_ALPHA || self.hail > VISIBLE_ALPHA || self.lightning > 0.0
     }
 }
 

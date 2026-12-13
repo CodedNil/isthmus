@@ -1,11 +1,11 @@
 //! Fuse radar observations that the recurrent model assigns to the same person.
-use super::{Frame, TrackedPresence};
+use super::{Frame, MAX_OBJECTS, TrackedPresence};
 use crate::{
     protocol::{
         calibration::Posture,
         tracks::{Detection, Track},
     },
-    server::calibration::neural::{Estimate, History, QUERY_AGE, RECENT, Signature, Snapshot},
+    server::calibration::neural::{Estimate, Forecast, QUERY_AGE, RECENT, Signature, Snapshot},
 };
 use glam::Vec2;
 use std::time::Duration;
@@ -28,6 +28,8 @@ struct Person {
     active: [bool; 3],
     previous: Option<Vec2>,
     position: Vec2,
+    forecast: Option<Forecast>,
+    displayed: Option<(Instant, Vec2)>,
     memory: Option<Signature>,
 }
 
@@ -71,6 +73,29 @@ impl Person {
     }
 }
 
+// Maximum-weight one-to-one assignment. One bit per object in the radar
+// report (at most ten), so the cost stays bounded even during a handoff.
+fn assign(count: usize, rows: impl Iterator<Item = [f32; MAX_OBJECTS]>) -> [Option<usize>; MAX_OBJECTS] {
+    let mut best = vec![(f32::NEG_INFINITY, [None; MAX_OBJECTS]); 1 << count];
+    best[0].0 = 0.0;
+    for (slot, scores) in rows.enumerate() {
+        for mask in (0..best.len()).rev() {
+            let (total, chosen) = best[mask];
+            if !total.is_finite() {
+                continue;
+            }
+            for (i, &score) in scores[..count].iter().enumerate() {
+                let next = mask | (1 << i);
+                if next != mask && score > 0.0 && total + score > best[next].0 {
+                    best[next] = (total + score, chosen);
+                    best[next].1[i] = Some(slot);
+                }
+            }
+        }
+    }
+    best.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap().1
+}
+
 impl Identities {
     pub(in crate::server) fn publish(
         &mut self,
@@ -81,46 +106,63 @@ impl Identities {
     ) {
         self.people.retain(|person| now.saturating_duration_since(person.updated) <= HANDOFF);
         self.people.iter_mut().for_each(|person| person.active = [false; 3]);
-        estimates.sort_unstable_by_key(|estimate| estimate.seen);
-        for estimate in estimates {
-            let existing = self.people.iter().position(|person| person.contains(&estimate));
-            if !estimate.fresh {
-                if let Some(person) = existing.map(|index| &self.people[index])
-                    && person.previous.is_some()
-                {
-                    frame.held.push((estimate.seen + RECENT, person.position));
+        estimates.sort_unstable_by_key(|e| (e.seen, e.sensor as usize));
+        let mut incoming = estimates.into_iter().peekable();
+        while let Some(first) = incoming.peek() {
+            let source = first.sensor as usize;
+            let seen = first.seen;
+            let mut group = Vec::new();
+            while let Some(estimate) = incoming.next_if(|e| e.sensor as usize == source && e.seen == seen) {
+                if let Some(person) = self.people.iter_mut().find(|p| p.contains(&estimate)) {
+                    if estimate.fresh {
+                        person.remember(estimate);
+                    } else if person.previous.is_some() {
+                        frame.held.push((estimate.seen + RECENT, person.position));
+                    }
+                } else if estimate.fresh {
+                    group.push(estimate);
                 }
-                continue;
             }
-            let source = estimate.sensor as usize;
-            let matched = existing.or_else(|| {
-                self.people
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, person)| {
-                        !person.active[source]
-                            && person.sources[source].as_ref().is_none_or(|sample| sample.seen < estimate.seen)
-                    })
-                    .map(|(slot, person)| (slot, person.affinity(model, &estimate)))
-                    .filter(|&(_, score)| score > 0.0)
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(slot, _)| slot)
-            });
-            let slot = matched.unwrap_or_else(|| {
-                self.next_id = self.next_id.wrapping_add(1);
-                self.people.push(Person {
-                    id: self.next_id,
-                    started: estimate.seen,
-                    updated: estimate.seen,
-                    sources: [None, None, None],
-                    active: [false; 3],
-                    position: estimate.track.position,
-                    memory: None,
-                    previous: None,
-                });
-                self.people.len() - 1
-            });
-            self.people[slot].remember(estimate);
+            for chunk in group.chunks(MAX_OBJECTS) {
+                let matches = assign(
+                    chunk.len(),
+                    self.people.iter().map(|person| {
+                        let mut scores = [0.; MAX_OBJECTS];
+                        if !person.active[source] && person.sources[source].as_ref().is_none_or(|s| s.seen < seen) {
+                            for (score, estimate) in scores.iter_mut().zip(chunk) {
+                                *score = person.affinity(model, estimate);
+                                if *score > 0.
+                                    && person.sources[source]
+                                        .as_ref()
+                                        .is_some_and(|s| s.id == estimate.id && seen.duration_since(s.seen) <= HANDOFF)
+                                {
+                                    *score += 1.0;
+                                }
+                            }
+                        }
+                        scores
+                    }),
+                );
+                for (estimate, matched) in chunk.iter().cloned().zip(matches) {
+                    let slot = matched.unwrap_or_else(|| {
+                        self.next_id = self.next_id.wrapping_add(1);
+                        self.people.push(Person {
+                            id: self.next_id,
+                            started: estimate.seen,
+                            updated: estimate.seen,
+                            sources: [None, None, None],
+                            active: [false; 3],
+                            position: estimate.track.position,
+                            forecast: None,
+                            displayed: None,
+                            memory: None,
+                            previous: None,
+                        });
+                        self.people.len() - 1
+                    });
+                    self.people[slot].remember(estimate);
+                }
+            }
         }
 
         // A second instrument can acquire someone after an earlier frame
@@ -166,15 +208,18 @@ impl Identities {
         self.render(model, now, true, frame);
     }
 
-    pub(in crate::server) fn refresh(&mut self, model: &Snapshot, history: &History, now: Instant, frame: &mut Frame) {
+    pub(in crate::server) fn refresh(&mut self, model: &Snapshot, now: Instant, frame: &mut Frame) {
         // Only a fresh radar frame may associate observations or confirm a person.
         // The clock changes the query time for measurements we already own.
-        self.people.iter_mut().for_each(|person| person.active = [false; 3]);
-        for estimate in model.estimates(history, now).into_iter().filter(|estimate| estimate.fresh) {
-            if let Some(person) = self.people.iter_mut().find(|person| person.contains(&estimate)) {
-                let sensor = estimate.sensor as usize;
-                person.active[sensor] = true;
-                person.sources[sensor] = Some(estimate);
+        for person in &mut self.people {
+            for (active, source) in person.active.iter_mut().zip(&mut person.sources) {
+                if *active
+                    && let Some(estimate) = source
+                    && !model.advance_time(estimate, now)
+                {
+                    *active = false;
+                    person.forecast = None;
+                }
             }
         }
         frame.tracks.clear();
@@ -185,7 +230,7 @@ impl Identities {
     fn render(&mut self, model: &Snapshot, now: Instant, observed: bool, frame: &mut Frame) {
         for person in &mut self.people {
             let provisional = person.previous.is_none();
-            let Some(latest) = person.active().max_by_key(|sample| sample.seen) else { continue };
+            let Some(latest) = person.active().max_by_key(|sample| sample.seen).cloned() else { continue };
             let seen = latest.seen;
             let sensor = latest.sensor;
             let height = latest.height;
@@ -195,7 +240,53 @@ impl Identities {
                 sources[length] = sample.signature();
                 length += 1;
             }
-            let (track, memory) = model.fuse(&sources[..length]);
+            let (mut track, mut memory) = model.fuse(&sources[..length]);
+            // A timer evaluates the cached trajectory, never counts as evidence.
+            if observed || person.forecast.is_none() {
+                person.forecast = model.trajectory(&sources[..length]);
+            }
+            if let Some(forecast) = person.forecast {
+                if length == 1
+                    && (forecast.real < 0.25 || forecast.real < 0.5 && track.presence.is_some_and(|p| p < 0.85))
+                {
+                    continue;
+                }
+                let t = now.saturating_duration_since(seen).min(RECENT).as_secs_f32();
+                let (delta, error) = forecast.query(t, track.position - memory.position);
+                track.position = memory.position + delta;
+                track.uncertainty = track.uncertainty.hypot(error);
+            }
+            // A stationary radar signature can constrain the fused result.
+            // Release immediately on movement or disagreement between sensors.
+            if let Some(rest) = latest.rest
+                && person.active().all(|e| {
+                    e.track.position.distance(rest.label.position) < 1.0
+                        && e.rest.is_none_or(|r| r.label.position.distance(rest.label.position) < 0.3)
+                })
+            {
+                let target = rest.label.position;
+                memory.position = target + (memory.position - target).clamp_length_max(0.8) * 0.12;
+                track.position = memory.position;
+                track.posture[rest.label.posture as usize] = Some(1.0);
+            }
+            // Suppress jitter only with fresh evidence of a stationary target.
+            // Query ticks must not integrate the same observation repeatedly.
+            if latest.stationary
+                && let Some(last) = person.memory
+                && seen.saturating_duration_since(last.seen) <= RECENT
+                && latest.rest.is_none_or(|r| last.position.distance(r.label.position) < 0.12)
+            {
+                let delta = memory.position - last.position;
+                let motion = track.position - memory.position;
+                // Let the network's uncertainty damp small, low-confidence shifts.
+                let gain = (delta.length() / (0.75 + track.uncertainty)).clamp(0.14, 1.0);
+                if seen == last.seen {
+                    memory.position = last.position;
+                } else {
+                    memory.position = last.position + gain * delta;
+                }
+                track.position = memory.position + motion * gain;
+            }
             if observed && !provisional && person.memory.is_none_or(|last| last.seen != seen) {
                 person.memory = Some(memory);
                 person.position = memory.position;
@@ -214,9 +305,18 @@ impl Identities {
                 .filter_map(|(posture, score)| Some((posture, score?)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .and_then(|(posture, score)| (score >= 0.70).then_some(posture));
+            // Bound visible corrections without delaying observed lighting decisions.
+            let mut position = track.position;
+            if let Some((at, last)) = person.displayed
+                && person.forecast.is_some()
+            {
+                let dt = now.saturating_duration_since(at).as_secs_f32();
+                position = last + (position - last).clamp_length_max(2.6 * dt);
+            }
+            person.displayed = Some((now, position));
             frame.tracks.push(Track {
                 id: person.id,
-                position: track.position,
+                position,
                 height,
                 posture,
                 facing: track.facing,
@@ -236,5 +336,21 @@ impl Identities {
                 }),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn assignment_preserves_both_tracks_when_first_detection_is_ambiguous() {
+        let mut a = [0.; MAX_OBJECTS];
+        a[..2].copy_from_slice(&[5., 4.]);
+        let mut b = [0.; MAX_OBJECTS];
+        b[0] = 3.;
+        assert_eq!(assign(2, [a, b].into_iter())[..2], [Some(1), Some(0)]);
+        a.swap(0, 1);
+        b.swap(0, 1);
+        assert_eq!(assign(2, [a, b].into_iter())[..2], [Some(0), Some(1)]);
     }
 }

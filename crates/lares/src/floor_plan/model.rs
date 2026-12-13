@@ -1,6 +1,6 @@
 //! The furnished rooms, authored in metres around each room's position with y up the plan.
 use crate::{
-    floor_plan::{BED, RoomId},
+    floor_plan::{BED, DESK, PASSAGES, RoomId, SOFA},
     protocol::{AirMonitor, DeviceId, Door, LightGroup, Purifier, equipment::Device, tracks::Sensor},
     render::{EXTERIOR_WALL_THICKNESS, OPENING_HEAD, WALL_HEIGHT, WALL_THICKNESS, light::photometry::indoor_white},
 };
@@ -167,7 +167,7 @@ impl Room {
         self
     }
 
-    pub fn door(self, pos: Vec2, rotation: f32, width: f32, contact: impl Into<Option<Door>>) -> Self {
+    pub fn door(self, (pos, width): (Vec2, f32), rotation: f32, contact: impl Into<Option<Door>>) -> Self {
         let size = (width, 0.044, OPENING_HEAD);
         self.opening(pos, rotation, width, 0.0).device(
             contact.into().map(DeviceId::Door),
@@ -255,18 +255,21 @@ pub fn rooms() -> Vec<Room> {
 }
 
 fn furnished(id: RoomId) -> Room {
+    let doorway = || id.doorway().expect("authored door");
     let floor = match id {
         RoomId::Bedroom | RoomId::Spare => Kind::Carpet,
         RoomId::Ensuite | RoomId::Bathroom => Kind::Tile,
         _ => Kind::Floorboards,
     };
     let (position, outline) = id.footprint();
-    let room = Room::new(position, outline, floor);
+    let mut room = Room::new(position, outline, floor);
+    for &(group, positions) in id.lights() {
+        room = room.downlights(group, positions);
+    }
     match id {
         RoomId::Hall => room
             .walls(&[Side::Top])
-            .downlights(LightGroup::Hall, &[(-1.675, 0.0), (0.0, 0.0), (1.675, 0.0), (-1.7, 1.55)])
-            .opening(vec2(-1.7, 2.55), 0.0, 0.8, 0.0)
+            .opening(doorway().0, 0.0, doorway().1, 0.0)
             .device(
                 DeviceId::Door(Door::Entrance),
                 Kind::EntryDoor,
@@ -279,9 +282,8 @@ fn furnished(id: RoomId) -> Room {
             .furniture(Kind::Alocasia, (-1.35, 1.70, 0.902), (0.58, 0.58, 0.82), 0.0),
         RoomId::Lounge => lounge(room),
         RoomId::Kitchen => kitchen(room),
-        RoomId::EntranceStorage | RoomId::Storage => room.door(vec2(0.75, 0.0), -90.0, 0.8, None),
+        RoomId::EntranceStorage | RoomId::Storage => room.door(doorway(), -90.0, None),
         RoomId::Bedroom => room
-            .downlights(LightGroup::Bedroom, &[(-0.95, -0.95), (0.95, -0.95), (-0.95, 0.15), (0.95, 0.15)])
             .window(vec2(0.0, -1.8), 0.0, 1.2, 0.9)
             .furniture(Kind::Bed, BED.0.extend(0.0), (BED.1.y, BED.1.x, 0.66), 90.0)
             .furniture(Kind::Headboard, (1.84, -0.45, 0.15), (1.44, 0.11, 1.11), 90.0)
@@ -301,11 +303,11 @@ fn furnished(id: RoomId) -> Room {
             )
             .furniture(Kind::WhiteBlossom, (1.625, -1.45, 0.50), (0.34, 0.34, 0.40), 0.0)
             .device(DeviceId::TowerFan, Kind::TowerFan, (1.60, 0.82, 0.0), (0.18, 0.18, 0.98), 90.0)
-            .door(vec2(-0.25, 1.35), 90.0, 0.8, Door::Bedroom)
+            .door(doorway(), 90.0, Door::Bedroom)
             .sensor(Sensor::Bedroom, vec3(0.075, 0.09, 0.055)),
         RoomId::Ensuite => room
             .downlights(None, &[(0.0, -0.4), (-0.4, 0.7)])
-            .door(vec2(0.8, -0.85), -90.0, 0.8, Door::Ensuite)
+            .door(doorway(), -90.0, Door::Ensuite)
             .window(vec2(0.0, -1.35), 0.0, 0.8, 0.9)
             .furniture(Kind::Shower, (-0.4, 0.65, 0.0), (0.7, 1.3, 0.15), 0.0)
             .furniture(Kind::Toilet, (-0.425, -0.9, 0.0), (0.40, 0.65, 0.80), -90.0)
@@ -313,21 +315,20 @@ fn furnished(id: RoomId) -> Room {
             .furniture(Kind::GlassPane, (-0.4, 0.025, 0.15), (0.65, 0.006, 2.25), 0.0)
             .furniture(Kind::GlassPane, (-0.075, 0.65, 0.15), (0.006, 1.24, 2.25), 0.0)
             .furniture(Kind::SillGrass, (-0.22, -1.35, 1.0), (0.22, 0.22, 0.29), 0.0),
-        RoomId::Boiler => Room { opens_outward: true, ..room.door(vec2(0.0, 0.5), 180.0, 0.6, None) }.furniture(
+        RoomId::Boiler => Room { opens_outward: true, ..room.door(doorway(), 180.0, None) }.furniture(
             Kind::Boiler,
             (0.0, -0.1, 0.0),
             (0.6, 0.6, 1.6),
             180.0,
         ),
         RoomId::Spare => room
-            .downlights(LightGroup::Spare, &[(-0.725, -0.1), (0.725, -0.1)])
-            .door(vec2(-1.1, -0.9), 0.0, 0.8, None)
+            .door(doorway(), 0.0, None)
             .window(vec2(1.6, 0.0), -90.0, 1.2, 0.9)
             .furniture(Kind::Cupboard, (0.0, 0.75, 0.0), (3.1, 0.6, WALL_HEIGHT), 0.0)
             .furniture(Kind::Radiator, (1.5, 0.0, 0.0), (0.75, 0.1, 0.6), 90.0),
         RoomId::Bathroom => room
             .downlights(None, &[(0.0, 0.0), (0.85, 0.55)])
-            .door(vec2(0.7, -1.0), 180.0, 0.8, Door::Bathroom)
+            .door(doorway(), 180.0, Door::Bathroom)
             .furniture(Kind::Shower, (0.85, 0.525, 0.0), (0.6, 0.85, 0.15), 0.0)
             // The bath ends at the face of the wall nib, 24 cm out from the end wall.
             .furniture(Kind::Bath, (-0.75, -0.095, 0.0), (0.8, 1.71, 0.55), 0.0)
@@ -344,15 +345,13 @@ fn furnished(id: RoomId) -> Room {
 fn lounge(room: Room) -> Room {
     let dining_chair = (0.44, 0.49, 0.94);
     room.walls(&[Side::Left, Side::Bottom])
-        .downlights(LightGroup::LoungeLeft, &[(0.70, -0.65), (2.10, -0.65), (0.70, 0.65), (2.10, 0.65)])
-        .downlights(LightGroup::LoungeRight, &[(-2.10, -0.65), (-0.70, -0.65), (-2.10, 0.65), (-0.70, 0.65)])
-        .cut(vec2(-2.2, 1.35), vec2(1.6, 0.3))
-        .cut(vec2(-0.15, 1.8), vec2(0.2, 1.0))
+        .cut(PASSAGES[0].0, PASSAGES[0].1)
+        .cut(PASSAGES[1].0, PASSAGES[1].1)
         .window(vec2(-1.15, -1.35), 0.0, 1.4, 0.9)
         .window(vec2(1.75, -1.35), 0.0, 0.70, 0.9)
         .furniture(Kind::Radiator, (-1.15, -1.25, 0.0), (1.4, 0.1, 0.6), 0.0)
         .furniture(Kind::SillArrangement, (-1.40, -1.33, 0.945), (0.24, 0.20, 0.64), 0.0)
-        .furniture(Kind::Sofa, (-2.525, 0.20, 0.0), (2.28, 0.95, 0.83), -90.0)
+        .furniture(Kind::Sofa, SOFA.0.extend(0.), (SOFA.1.y, SOFA.1.x, 0.83), -90.0)
         .furniture(Kind::Pillow, (-2.54, -0.24, 0.46), (0.39, 0.25, 0.39), -98.0)
         .furniture(Kind::KnitPillow, (-2.54, 0.65, 0.46), (0.40, 0.26, 0.39), -78.0)
         .furniture(Kind::Ottoman, (-1.65, 0.64, 0.02), (0.78, 0.70, 0.43), -90.0)
@@ -378,7 +377,7 @@ fn lounge(room: Room) -> Room {
         .furniture(Kind::Table, (1.65, -1.04, 0.0), (0.045, 0.42, 0.59), 0.0)
         .equipment(Device::Desktop, Kind::DesktopCase, (1.91, -1.04, 0.635), (0.37, 0.32, 0.065), 0.0)
         .equipment(Device::Server, Kind::ServerCase, (2.43, -1.04, 0.635), (0.42, 0.32, 0.058), 0.0)
-        .furniture(Kind::Workstation, (2.65, -0.46, 0.65), (1.42, 0.66, 0.11), 90.0)
+        .furniture(Kind::Workstation, DESK.0.extend(0.65), (DESK.1.y, DESK.1.x, 0.11), 90.0)
         .equipment(Device::Monitor, Kind::DeskMonitor, (2.90, -0.36, 0.80), (0.92, 0.076, 0.48), 90.0)
         .furniture(Kind::MonitorStand, (2.80, -0.36, 0.76), (0.22, 0.16, 0.023), 90.0)
         .furniture(Kind::MonitorStand, (2.85, -0.36, 0.78), (0.095, 0.14, 0.078), 90.0)
@@ -402,7 +401,6 @@ fn kitchen(room: Room) -> Room {
     let joinery_top = 2.32;
     let upper = |length| (length, 0.30, joinery_top - 1.45);
     room.walls(&[Side::Left, Side::Right, Side::Top])
-        .downlights(LightGroup::Kitchen, &[(-0.5, 0.0), (0.7, 0.0)])
         .cut(vec2(1.35, -1.10), vec2(0.42, 1.02))
         .window(vec2(0.3, 1.55), 180.0, 1.4, 1.02)
         .furniture(Kind::Counter, (-1.275, 0.125, 0.0), (2.75, 0.55, 0.9), -90.0)

@@ -22,9 +22,7 @@ const MANUAL_ON: Duration = Duration::from_hours(1);
 const MANUAL_OFF_VACANCY: Duration = Duration::from_mins(10);
 const RETRY: Duration = Duration::from_millis(500);
 
-/// The light groups that follow presence, which come first in `LightGroup` order.
-pub(super) const ZONES: [LightGroup; 5] =
-    [LightGroup::Hall, LightGroup::Kitchen, LightGroup::LoungeLeft, LightGroup::LoungeRight, LightGroup::Bedroom];
+pub(super) const ZONES: [LightGroup; LightGroup::ALL.len()] = LightGroup::ALL;
 
 impl LightGroup {
     const fn devices(self) -> &'static ZoneDevices {
@@ -34,16 +32,20 @@ impl LightGroup {
     pub(super) fn locate(point: Vec2) -> Option<Self> {
         let room = RoomId::at(point)?;
         let local = point - room.footprint().0;
-        match room {
-            RoomId::Hall => Some(Self::Hall),
-            RoomId::Kitchen => Some(Self::Kitchen),
-            RoomId::Lounge if local.x >= 0.0 => Some(Self::LoungeLeft),
-            RoomId::Lounge => Some(Self::LoungeRight),
-            // Someone in bed is not a night-light trigger.
-            RoomId::Bedroom if (local - BED.0).abs().cmple(BED.1 * 0.5).all() => None,
-            RoomId::Bedroom | RoomId::Ensuite => Some(Self::Bedroom),
-            _ => None,
+        // Preserve the bed exclusion and the ensuite's shared bedroom circuit.
+        if room == RoomId::Bedroom && (local - BED.0).abs().cmple(BED.1 * 0.5).all() {
+            return None;
         }
+        if room == RoomId::Ensuite {
+            return Some(Self::Bedroom);
+        }
+        room.lights()
+            .iter()
+            .flat_map(|&(group, positions)| {
+                positions.iter().map(move |&(x, y)| (group, local.distance_squared(vec2(x, y))))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(group, _)| group)
     }
 }
 
@@ -79,12 +81,13 @@ macro_rules! zone_devices {
     };
 }
 
-const DEVICES: [ZoneDevices; 5] = [
+const DEVICES: [ZoneDevices; ZONES.len()] = [
     zone_devices!(Hall, "hall", &[0, 1, 2], None; "", "_2", "_3", "_4"),
     zone_devices!(Kitchen, "kitchen", &[0, 1], None; "", "_2"),
     zone_devices!(LoungeLeft, "lounge_left", &[0, 1], Some(("light.lounge_left_downlights_zigbee", 3)); "_3", "_4", "_5", "_6"),
     zone_devices!(LoungeRight, "lounge_right", &[0, 1], None; "", "_2", "_3", "_4"),
     zone_devices!(Bedroom, "bedroom", &[2], None; "", "_2", "_8", "_9"),
+    zone_devices!(Spare, "spare", &[0, 1, 2], None; "", "_2"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +127,7 @@ impl Environment {
                 let blue = (MORNING..9 * 60).contains(&minute) && self.rain.is_some_and(|rain| rain > 40.0);
                 (ramp(minute, 10, 80), if blue { Color::RainBlue } else { white(3000) })
             }
-            LightGroup::Kitchen => (ramp(minute, 40, 90), white(3000)),
+            LightGroup::Kitchen | LightGroup::Spare => (ramp(minute, 40, 90), white(3000)),
             LightGroup::Bedroom if self.sun_below && night => (3, white(2202)),
             LightGroup::Bedroom if self.sun_below => (25, white(2700)),
             LightGroup::LoungeLeft | LightGroup::LoungeRight
@@ -136,7 +139,7 @@ impl Environment {
                     (false, false) => (60, white(3000)),
                 }
             }
-            LightGroup::Bedroom | LightGroup::LoungeLeft | LightGroup::LoungeRight | LightGroup::Spare => return None,
+            LightGroup::Bedroom | LightGroup::LoungeLeft | LightGroup::LoungeRight => return None,
         };
         Some(Action::On { brightness, color })
     }
@@ -156,7 +159,7 @@ enum Reading {
     Unknown,
 }
 
-fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Reading, Option<Detection>); 5] {
+fn readings(frame: &Frame, origin: Vec2, since: Instant, now: Instant) -> [(Reading, Option<Detection>); ZONES.len()] {
     let zone_at = |point| LightGroup::locate(origin + point * vec2(1.0, -1.0));
     let mut occupied = [None; ZONES.len()];
     for person in &frame.people {

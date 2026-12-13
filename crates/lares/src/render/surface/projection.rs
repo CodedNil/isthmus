@@ -183,26 +183,67 @@ pub fn occlusion(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Vec2 {
     vec2(height, (hit.cap + hit.side).min(1.0))
 }
 
+/// Use the same intersections as the desktop renderer, but fetch baked detail
+/// in object coordinates so moving doors and chairs carry their textures.
+pub fn paint_cached(mark: Mark, point: Vec2, lean: Vec2, pixel: f32, materials: &Image) -> Surface {
+    if mark.kind == Kind::WallFace {
+        return wall_face(mark, point, lean, pixel);
+    }
+    let Intersection { mut cap, side, side_height, foot, normal, distance } = intersect(mark, point, lean, pixel);
+    if cap + side <= 0.0 {
+        return Surface::EMPTY;
+    }
+    let receiver = point - lean * mark.top;
+    let uv = mark.material_uv.xy() + mark.quad.local(receiver) * mark.material_uv.zw();
+    let detail = materials.sample_raw(uv);
+    let lens = matches!(mark.kind, Kind::Lamp | Kind::Downlight);
+    let glass = mark.kind == Kind::GlassPane;
+    cap *= if lens {
+        1.0
+    } else if glass {
+        0.83
+    } else {
+        detail.w
+    };
+    let alpha = cap + side;
+    if alpha <= 0.0 {
+        return Surface::EMPTY;
+    }
+    let top = cap >= side;
+    let albedo = (detail.truncate() * cap + mark.color * (side * facing_light(normal))) / alpha;
+    let response = if lens || glass {
+        Vec3::ZERO
+    } else if mark.layer == Layer::Rug {
+        albedo
+    } else {
+        albedo * 0.68
+    };
+    let color = if lens {
+        fixture_lens(mark.radius, mark.emission, distance, pixel)
+    } else if glass {
+        vec3(0.38, 0.54, 0.56)
+    } else {
+        albedo * (if mark.layer == Layer::Rug { 0.0 } else { 0.25 }) + vec3(0.18, 0.22, 0.25) * response
+    };
+    Surface {
+        color,
+        response,
+        alpha: alpha.min(1.0),
+        receiver: if top { receiver } else { foot + normal * 0.014 },
+        normal: if top { Vec3::Z } else { normal.extend(0.0) },
+        height: if top { mark.top } else { side_height },
+        thin_cap: top && mark.solid && mark.quad.size.min_element() < TEXEL,
+        door_axis: if matches!(mark.kind, Kind::Door | Kind::EntryDoor) { mark.quad.axis } else { Vec2::ZERO },
+        ..Surface::EMPTY
+    }
+}
+
 pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
     if mark.kind == Kind::StandingPurifier {
         return upright_purifier(mark, point, lean, pixel);
     }
     if mark.kind == Kind::WallFace {
-        let axis = mark.quad.axis;
-        if lean.dot(axis) >= -0.002 {
-            return Surface::EMPTY;
-        }
-        let (alpha, height, foot, _) = face(mark, point, lean, axis, vec2(0.0, mark.quad.size.y * 0.5), pixel);
-        let (color, response) = wall_paint(mark, height, facing_light(axis), pixel);
-        return Surface {
-            color,
-            response,
-            receiver: foot + axis * 0.014,
-            normal: axis.extend(0.0),
-            alpha,
-            height,
-            ..Surface::EMPTY
-        };
+        return wall_face(mark, point, lean, pixel);
     }
     let cap_point = point - lean * mark.top;
     let Intersection { mut cap, mut side, side_height, foot, normal, distance } = intersect(mark, point, lean, pixel);
@@ -339,5 +380,23 @@ pub fn paint(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
         finish: if top { finish } else { Vec4::ZERO },
         thin_cap: top && mark.solid && mark.quad.size.min_element() < TEXEL,
         door_axis: if matches!(mark.kind, Kind::Door | Kind::EntryDoor) { mark.quad.axis } else { Vec2::ZERO },
+    }
+}
+
+fn wall_face(mark: Mark, point: Vec2, lean: Vec2, pixel: f32) -> Surface {
+    let axis = mark.quad.axis;
+    if lean.dot(axis) >= -0.002 {
+        return Surface::EMPTY;
+    }
+    let (alpha, height, foot, _) = face(mark, point, lean, axis, vec2(0.0, mark.quad.size.y * 0.5), pixel);
+    let (color, response) = wall_paint(mark, height, facing_light(axis), pixel);
+    Surface {
+        color,
+        response,
+        receiver: foot + axis * 0.014,
+        normal: axis.extend(0.0),
+        alpha,
+        height,
+        ..Surface::EMPTY
     }
 }

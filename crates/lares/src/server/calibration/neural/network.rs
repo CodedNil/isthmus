@@ -8,7 +8,7 @@ use glam::{Vec2, vec2};
 use std::array;
 use tokio::time::Instant;
 
-const HIDDEN: usize = 18;
+pub(super) const HIDDEN: usize = 48;
 const OUTPUT: usize = 9;
 const FUSION: usize = HIDDEN + 5;
 const LINK: usize = HIDDEN + 8;
@@ -28,7 +28,9 @@ pub(in crate::server) struct Signature {
     pub(super) uncertainty: f32,
 }
 
+#[derive(Clone)]
 pub(super) struct Network {
+    alignment: [Vec2; 3],
     input: [[[f32; INPUT]; HIDDEN]; 3],
     recurrent: [[f32; HIDDEN]; HIDDEN],
     bias: Embedding,
@@ -51,7 +53,7 @@ impl Network {
             (seed >> 8) as f32 / 16_777_216.0 - 0.5
         };
         Self {
-            input: [[[0.0; INPUT]; HIDDEN]; 3].map(|sensor| sensor.map(|row| row.map(|_| random() * 0.38))),
+            input: array::from_fn(|_| array::from_fn(|_| array::from_fn(|_| random() * 0.38))),
             recurrent: array::from_fn(|i| array::from_fn(|j| if i == j { 0.64 } else { 0.0 })),
             bias: [0.0; HIDDEN],
             output: [[0.0; HIDDEN]; OUTPUT].map(|row| row.map(|_| random() * 0.12)),
@@ -61,9 +63,30 @@ impl Network {
             presence,
             postures,
             facing,
+            alignment: [Vec2::ZERO; 3],
             fusion: [0.0; FUSION],
             motion: [[0.0; HIDDEN + 1]; 2],
         }
+    }
+
+    // Average the supervised weights before fitting association and fusion.
+    pub(super) fn blend_encoder(&mut self, other: &Self, fraction: f32) {
+        fn blend<const N: usize>(into: &mut [f32; N], from: &[f32; N], fraction: f32) {
+            for (a, b) in into.iter_mut().zip(from) {
+                *a += fraction * (b - *a);
+            }
+        }
+        for (a, b) in self.input.iter_mut().flatten().zip(other.input.iter().flatten()) {
+            blend(a, b, fraction);
+        }
+        for (a, b) in self.recurrent.iter_mut().zip(&other.recurrent) {
+            blend(a, b, fraction);
+        }
+        for (a, b) in self.output.iter_mut().zip(&other.output) {
+            blend(a, b, fraction);
+        }
+        blend(&mut self.bias, &other.bias, fraction);
+        blend(&mut self.output_bias, &other.output_bias, fraction);
     }
 
     fn encode(&self, input: &Sequence) -> [Embedding; STEPS + 1] {
@@ -86,7 +109,9 @@ impl Network {
 
     pub(super) fn predict(&self, input: &Sequence) -> (NeuralTrack, Embedding) {
         let state = self.encode(input)[input.len];
-        (self.readout(&state), state)
+        let mut track = self.readout(&state);
+        track.position += self.alignment[input.sensor as usize];
+        (track, state)
     }
 
     fn readout(&self, state: &Embedding) -> NeuralTrack {
@@ -163,6 +188,12 @@ impl Network {
         }
     }
 
+    pub(super) fn adjust(&mut self, sensor: Sensor, offset: Vec2, reliability: f32) {
+        let i = sensor as usize;
+        self.alignment[i] = offset.clamp_length_max(0.12);
+        self.fusion[HIDDEN + i] += reliability.clamp(-0.25, 0.25);
+    }
+
     fn fusion_features(source: &Signature, now: Instant) -> [f32; FUSION] {
         let mut features = [0.0; FUSION];
         features[..HIDDEN].copy_from_slice(&source.state);
@@ -172,7 +203,7 @@ impl Network {
         features
     }
 
-    fn attention(&self, sources: &[Signature]) -> (Embedding, [f32; 3], Signature) {
+    pub(super) fn attention(&self, sources: &[Signature]) -> (Embedding, [f32; 3], Signature) {
         let latest = *sources.iter().max_by_key(|source| source.seen).expect("a sensor report");
         let mut weights = [0.0; 3];
         for (weight, source) in weights.iter_mut().zip(sources) {
@@ -182,7 +213,7 @@ impl Network {
         for weight in &mut weights {
             *weight /= sum;
         }
-        let mut fused = Embedding::default();
+        let mut fused = [0.0; HIDDEN];
         for (source, weight) in sources.iter().zip(weights) {
             for (value, state) in fused.iter_mut().zip(source.state) {
                 *value += weight * state;
@@ -208,6 +239,9 @@ impl Network {
     pub(super) fn fuse(&self, sources: &[Signature]) -> (NeuralTrack, Signature) {
         let (state, weights, latest) = self.attention(sources);
         let mut track = self.readout(&state);
+        for (source, weight) in sources.iter().zip(weights) {
+            track.position += self.alignment[source.sensor as usize] * weight;
+        }
         // Identity compares report positions, before extrapolation to the query time.
         let memory =
             Signature { state, position: track.position, uncertainty: track.uncertainty, elapsed: 0.0, ..latest };
@@ -289,7 +323,7 @@ fn dot<const N: usize>(a: &[f32; N], b: &[f32; N]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-fn sigmoid(value: f32) -> f32 {
+pub(super) fn sigmoid(value: f32) -> f32 {
     1.0 / (1.0 + (-value).exp())
 }
 

@@ -46,6 +46,7 @@ struct LightPress {
     device: DeviceId,
     origin: Vec2,
     dimmable: bool,
+    threshold: f32,
     touch_history: Option<Detail>,
     /// Time at which a stationary hold opens the history or slider.
     deadline: Option<Instant>,
@@ -127,12 +128,20 @@ impl App {
         self.hovering = true;
         if let Gesture::Level(press) = self.gesture {
             let delta = (position - press.origin).abs();
-            let dragged = delta.y >= LIGHT_DRAG_THRESHOLD && delta.y >= delta.x;
+            let threshold = press.threshold;
+            let dragged = delta.y >= threshold && delta.y >= delta.x;
             if self.slider.is_none() && press.dimmable && dragged {
-                self.overlays.dismiss();
-                self.slider = Some(LightSlider::open(&self.scene, self.view, press, press.origin.y, now));
+                self.open_slider(press, press.origin.y, now);
             }
-            if let Some(slider) = &mut self.slider {
+            if self.cancel_distant_slider(position) {
+                self.pointer = position;
+                return;
+            }
+            if let Some(slider) = &mut self.slider
+                && (slider.level != slider.initial_level
+                    || delta.y >= threshold
+                    || (slider.speed_steps.is_some() && delta.x >= threshold))
+            {
                 slider.move_to(position, now);
             }
         }
@@ -140,6 +149,22 @@ impl App {
             self.overlays.scrub(plot, position);
         }
         self.pointer = position;
+    }
+
+    fn cancel_distant_slider(&mut self, point: Vec2) -> bool {
+        let Some(slider) = &self.slider else { return false };
+        if self.scene.touch_scale <= 0.0 || slider.released.is_some() || slider.speed_steps.is_some() {
+            return false;
+        }
+        let rail = slider.style;
+        let nearest = vec2(rail.rail_x, point.y.clamp(rail.track.x, rail.track.y));
+        if point.distance(nearest) <= 64.0 * self.scene.touch_scale {
+            return false;
+        }
+        self.gesture = Gesture::Idle;
+        self.overlays.dismiss();
+        self.slider = None;
+        true
     }
 
     pub const fn pointer_left(&mut self) {
@@ -203,9 +228,17 @@ impl App {
         } else if let Some((fixture, device, dimmable)) = self.scene.control_at(view, pointer) {
             let touch_history =
                 detail.filter(|detail| touch && matches!(detail, Detail::Light(_) | Detail::Purifier(_)));
+            let threshold = LIGHT_DRAG_THRESHOLD * self.scene.touch_scale.max(1.0);
             let deadline = (dimmable || touch_history.is_some()).then_some(now + LIGHT_HOLD);
-            self.gesture =
-                Gesture::Level(LightPress { fixture, device, origin: pointer, dimmable, touch_history, deadline });
+            self.gesture = Gesture::Level(LightPress {
+                fixture,
+                device,
+                origin: pointer,
+                dimmable,
+                threshold,
+                touch_history,
+                deadline,
+            });
             self.slider = None;
         } else if let Some(detail) = detail.filter(|_| self.scene.home.connected) {
             self.overlays.toggle(detail);
@@ -243,10 +276,22 @@ impl App {
         };
         let action = if let Some(slider) = &mut self.slider {
             slider.released = Some(now);
+            if commit
+                && slider.level == slider.initial_level
+                && self.pointer.distance(press.origin) < press.threshold
+                && let Some(detail @ Detail::Light(_)) = press.touch_history
+            {
+                self.overlays.pin(detail);
+                self.slider = None;
+                return;
+            }
+            if press.touch_history.is_some() {
+                self.overlays.dismiss();
+            }
             (slider.level != slider.initial_level).then(|| slider.level.map_or(LevelAction::Auto, LevelAction::Set))
         } else {
             let held = press.deadline.is_some_and(|deadline| now >= deadline);
-            (!held && self.pointer.distance(press.origin) < LIGHT_DRAG_THRESHOLD).then_some(LevelAction::Toggle)
+            (!held && self.pointer.distance(press.origin) < press.threshold).then_some(LevelAction::Toggle)
         };
         if let Some(action) = action.filter(|_| commit) {
             self.commands.push(Command::Level(press.device, action));
@@ -261,14 +306,25 @@ impl App {
         })
     }
 
+    fn open_slider(&mut self, press: LightPress, grab_y: f32, now: Instant) {
+        if let Some(detail @ Detail::Light(_)) = press.touch_history {
+            self.overlays.pin(detail);
+        } else {
+            self.overlays.dismiss();
+        }
+        self.slider = Some(LightSlider::open(&self.scene, self.view, press, grab_y, now));
+    }
+
     fn advance_slider(&mut self, now: Instant) {
         if let Gesture::Level(press) = self.gesture
             && self.slider_deadline().is_some_and(|deadline| now >= deadline)
         {
-            if let Some(detail) = press.touch_history {
+            if let Some(detail) = press.touch_history
+                && !(press.dimmable && matches!(detail, Detail::Light(_)))
+            {
                 self.overlays.pin(detail);
             } else {
-                self.slider = Some(LightSlider::open(&self.scene, self.view, press, self.pointer.y, now));
+                self.open_slider(press, self.pointer.y, now);
             }
         }
         self.slider = self.slider.take().filter(|slider| slider.closing(now) < 1.0);
@@ -286,13 +342,17 @@ impl LightSlider {
         });
         let initial_level = (!fan.is_some_and(|(fan, _)| fan.auto)).then(|| level.clamp(0.0, 1.0));
         let level = initial_level.unwrap_or_default();
-        let (radius, auto_left) = if fan.is_some() { (16.0, 48.0) } else { ((radius * 1.14).clamp(11.0, 24.0), 0.0) };
+        let (radius, auto_left) = if fan.is_some() {
+            (16.0, 48.0)
+        } else {
+            ((radius * 1.14).clamp(11.0, 24.0).max(12.0 * scene.touch_scale), 0.0)
+        };
         let shift = if initial_level.is_none() { auto_left } else { 0.0 };
         let min_x = auto_left + 24.0;
         let rail_x =
             if fan.is_some() { (center.x + shift).clamp(min_x, (viewport.x - 24.0).max(min_x)) } else { center.x };
         let length = (viewport.y * 0.23)
-            .clamp(96.0, 220.0)
+            .clamp(96.0, 220.0 * scene.touch_scale.max(1.0))
             .min((center.y - 16.0) / (1.0 - level).max(0.001))
             .min((viewport.y - center.y - 16.0) / level.max(0.001))
             .max(32.0);

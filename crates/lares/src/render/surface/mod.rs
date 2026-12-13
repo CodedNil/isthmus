@@ -42,6 +42,7 @@ pub struct Mark {
     pub solid: bool,
     pub radius: f32,
     pub plant_clearance: Vec4,
+    pub material_uv: Vec4,
 }
 
 const PAINT: Vec3 = vec3(0.94, 0.90, 0.82);
@@ -136,6 +137,7 @@ impl Mark {
             kind,
             solid,
             radius,
+            material_uv: Vec4::ZERO,
             plant_clearance: Vec4::splat(f32::MAX),
         }
     }

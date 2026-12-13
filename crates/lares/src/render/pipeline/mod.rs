@@ -32,6 +32,7 @@ use std::{
 
 mod damage;
 mod groups;
+mod materials;
 mod paint;
 
 /// Items with a list of the ones in each tile: a range into the same buffer per tile, then their indices.
@@ -142,6 +143,8 @@ fn sources(scene: &Scene) -> Vec<Source> {
         .collect()
 }
 
+const MOBILE_PLAN_SIZE: f32 = 960.0;
+
 struct PlanImage {
     camera: Perspective,
     region: Rect,
@@ -167,7 +170,8 @@ impl PlanImage {
         // Keep the costly floor-plan pass within the mobile fragment budget. The final
         // composite and controls still use the window's native resolution.
         let size = region.size();
-        let raster = if cfg!(feature = "android") { size * (1100.0 / size.max_element()).min(1.0) } else { size };
+        let raster =
+            if cfg!(feature = "android") { size * (MOBILE_PLAN_SIZE / size.max_element()).min(3.0) } else { size };
         let raster = raster.round().max(Vec2::ONE).as_uvec2().to_array();
         let (surface, image) = gpu.add_image_format(raster, TextureFormat::Rgba16Float);
         let damage = gpu.add_image_format(raster.map(|side| side.div_ceil(damage::BLOCK)), TextureFormat::Rgba16Float);
@@ -199,6 +203,7 @@ impl PlanImage {
 pub struct View {
     map: Map,
     mesh: Spatial<Mark>,
+    materials: Option<Image>,
     floors: Resident<Floor>,
     /// Where the marks of the floors end, then those of the walls.
     architecture: UVec2,
@@ -438,11 +443,11 @@ fn trace_probes(
                 .shader("plan filter")
                 .format(TextureFormat::Rgba16Float)
                 .blend(Blend::Raw)
-                .with((map, visibility, transport))
+                .with((map, visibility, transport, probe_blockers, blocker_tiles))
                 .bounds(Rect::new(Vec2::ZERO, map.size))
                 .paint(|_frame, surface| {
                     let cell = (surface.pixel / illumination::TEXEL).as_ivec2();
-                    illumination::filter(map, visibility, transport, cell)
+                    illumination::filter(map, Grid::new(probe_blockers, blocker_tiles), visibility, transport, cell)
                 });
         });
     }
@@ -545,6 +550,7 @@ impl View {
                 }
             })
             .collect();
+        let materials = cfg!(feature = "android").then(|| materials::bake(&mut marks, scene.bounds));
         let marks = marks.into_iter().map(|(mark, reach)| {
             let margin = match mark.layer {
                 Layer::Wall => 0.49,
@@ -594,7 +600,7 @@ impl View {
             map,
             walls.into_iter().map(|(wall, rect, _)| {
                 let margin = if wall.moving {
-                    (2.2 * illumination::TEXEL).max(illumination::CONTACT_REACH)
+                    (4.25 * illumination::TEXEL).max(illumination::CONTACT_REACH)
                 } else {
                     1.42 * illumination::TEXEL
                 };
@@ -605,6 +611,7 @@ impl View {
         Self {
             map,
             mesh,
+            materials,
             floors,
             architecture,
             sources: gpu.resident(sources),
@@ -636,7 +643,7 @@ impl View {
         }
         let start = self.startup_rows;
         // Leave the compositor and touch loop room between submissions on phones.
-        let end = if cfg!(feature = "android") { (start + 4).min(map.probes.y) } else { map.probes.y };
+        let end = if cfg!(feature = "android") { (start + 8).min(map.probes.y) } else { map.probes.y };
         let inputs = self.lighting_inputs();
         let band = Rect::new(
             vec2(0.0, start as f32 * illumination::TEXEL),
@@ -759,7 +766,7 @@ impl View {
                     object.drawn = item;
                     self.mesh.items.update(object.marks.clone(), |target| {
                         for (slot, mark) in target.iter_mut().zip(object_marks(item, &[])) {
-                            *slot = mark;
+                            *slot = Mark { material_uv: slot.material_uv, ..mark };
                         }
                     });
                     if !object.blockers.is_empty() {
@@ -890,7 +897,14 @@ impl View {
         let sky: &Image = &plan.sky.1;
         let sky_size: Vec2 = UVec2::from_array(sky.size()).as_vec2();
         let weather = globals.weather;
-        let sky_time = if weather.animates_sky() { globals.weather_time } else { 0.0 };
+        let sky_time = if !weather.animates_sky() {
+            0.0
+        } else if cfg!(target_os = "android") {
+            let interval = super::weather::SKY_TICK_MS as f32 * 0.001;
+            (globals.weather_time / interval + 0.001).floor() * interval
+        } else {
+            globals.weather_time
+        };
         let sky_stamp = (sky_phase(globals.sun.direction.z), [weather.cloud, weather.fog, weather.rain, sky_time]);
         let redraw_sky = plan.sky_stamp != Some(sky_stamp);
         let redraw_plan = if blend_plan {
@@ -924,6 +938,7 @@ impl View {
         let blockers: &[Blocker] = &self.blockers.items;
         let blocker_tiles: &[u32] = &self.blockers.tiles;
         let heights: &Image = &self.probe_heights.1;
+        let materials: &Image = self.materials.as_ref().unwrap_or(heights);
         let lighting = LightingInputs {
             map,
             probe_blockers: &self.probe_blockers,
@@ -1087,6 +1102,7 @@ impl View {
                             light,
                             blocker_tiles,
                             heights,
+                            materials,
                             flooring,
                             damage_field,
                             partial,
@@ -1113,6 +1129,7 @@ impl View {
                                 Grid::new(marks, tiles),
                                 light,
                                 heights,
+                                materials,
                                 flooring,
                                 surface.pixel.as_ivec2(),
                                 (point, lean, pixel * plan_scale.max_element()),
@@ -1123,19 +1140,25 @@ impl View {
                 });
             }
             if redraw_sky {
-                render.surface("Sky field", plan.sky.0, sky_size, globals, |mut frame: Frame<'_>| {
-                    frame
-                        .shader("plan sky field")
-                        .format(TextureFormat::Rgba16Float)
-                        .blend(Blend::Raw)
-                        .with((house_bounds, sky_size))
-                        .bounds(Rect::new(Vec2::ZERO, sky_size))
-                        .paint(|frame, surface| {
-                            let camera = frame.globals.camera;
-                            let point = camera.sightline(surface.pixel * (camera.viewport / sky_size)).0;
-                            sky_field(house_bounds, point, frame.globals).extend(1.0)
-                        });
-                });
+                render.surface(
+                    "Sky field",
+                    plan.sky.0,
+                    sky_size,
+                    Globals { weather_time: sky_time, ..globals },
+                    |mut frame: Frame<'_>| {
+                        frame
+                            .shader("plan sky field")
+                            .format(TextureFormat::Rgba16Float)
+                            .blend(Blend::Raw)
+                            .with((house_bounds, sky_size))
+                            .bounds(Rect::new(Vec2::ZERO, sky_size))
+                            .paint(|frame, surface| {
+                                let camera = frame.globals.camera;
+                                let point = camera.sightline(surface.pixel * (camera.viewport / sky_size)).0;
+                                sky_field(house_bounds, point, frame.globals).extend(1.0)
+                            });
+                    },
+                );
             }
             render.surface("2D plan", output, size, globals, |mut frame: Frame<'_>| {
                 frame

@@ -23,6 +23,8 @@ use jiff::Timestamp;
 use std::{array, collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
+mod motion;
+
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
@@ -185,6 +187,20 @@ pub(super) fn validate<'recordings>(
     clips: impl Iterator<Item = &'recordings Recording>,
     network: &Snapshot,
 ) -> Option<NeuralValidation> {
+    evaluate(clips, network, None)
+}
+
+pub(super) fn diagnostics(clip: &Recording, network: &Snapshot) -> Option<(NeuralValidation, motion::Metrics)> {
+    let mut motion = motion::Motion::default();
+    let scores = evaluate([clip].into_iter(), network, Some(&mut motion))?;
+    Some((scores, motion.finish()))
+}
+
+fn evaluate<'recordings>(
+    clips: impl Iterator<Item = &'recordings Recording>,
+    network: &Snapshot,
+    mut motion: Option<&mut motion::Motion>,
+) -> Option<NeuralValidation> {
     let mut score = Score::default();
     let mut quality = Quality::default();
     let mut recordings = 0;
@@ -206,7 +222,8 @@ pub(super) fn validate<'recordings>(
             if tick > run.until {
                 break;
             }
-            if timer <= tick {
+            let periodic = timer <= tick;
+            if periodic {
                 timer += TICK;
             }
             let mut updated = false;
@@ -227,11 +244,14 @@ pub(super) fn validate<'recordings>(
                 let estimates = network.estimates(&history, tick);
                 identities.publish(network, estimates, tick, &mut frame);
             } else if query == Some(tick) {
-                identities.refresh(network, &history, tick, &mut frame);
+                identities.refresh(network, tick, &mut frame);
             }
             if updated || query == Some(tick) {
                 quality.record(&run, &frame, tick);
                 query = network.next_query(&history, tick, !frame.people.is_empty());
+            }
+            if periodic && let Some(stats) = motion.as_deref_mut() {
+                stats.record(&run, &frame, tick);
             }
             policy.tick(&frame, tick, &visits);
         }

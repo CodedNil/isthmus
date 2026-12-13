@@ -86,6 +86,7 @@ pub(super) fn shade(
     marks: Grid<'_, Mark>,
     light: &Image,
     heights: &Image,
+    materials: &Image,
     flooring: &Image,
     cell: IVec2,
     sightline: (Vec2, Vec2, f32),
@@ -157,7 +158,11 @@ pub(super) fn shade(
         if mark.top <= lowest {
             continue;
         }
-        let surface = projection::paint(mark, point, lean, pixel);
+        let surface = if cfg!(feature = "android") {
+            projection::paint_cached(mark, point, lean, pixel, materials)
+        } else {
+            projection::paint(mark, point, lean, pixel)
+        };
         if surface.alpha > 0.0 {
             if glass_mark {
                 if surface.height > glass.height {

@@ -2,7 +2,7 @@
 use crate::client::runtime::Runtime;
 use calloop::{EventLoop, channel};
 use input::Input;
-use isthmus::WaylandWindow;
+use isthmus::{WaylandWindow, glam::Vec2};
 use std::{
     env,
     error::Error,
@@ -218,9 +218,8 @@ impl Wayland {
             });
             self.runtime.insert(runtime)
         };
-        let ready = runtime.startup(size, || {
-            self.frame_callback = Some(window.wl.frame(queue, ()));
-        })?;
+        runtime.app.resize(Vec2::from_array(size.map(|value| value as f32)));
+        let ready = runtime.startup()?;
         if ready
             && !runtime.draw(window, size, || {
                 self.frame_callback = Some(window.wl.frame(queue, ()));

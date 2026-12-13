@@ -1,5 +1,8 @@
 //! Label whole report windows. Seed on unambiguous counts, then assign by learned positions.
-use super::{Example, History, Network, QUERY_INTERVAL, QUERY_STEPS, Sequence, Signature, Snapshot};
+use super::{
+    Example, History, Network, Posture, QUERY_INTERVAL, QUERY_STEPS, Rest, Sequence, Signature, Snapshot,
+    trajectory::{Decoder, Sample},
+};
 use crate::{
     floor_plan::RoomId,
     protocol::{
@@ -8,16 +11,19 @@ use crate::{
     },
     server::{
         calibration::{Recording, replay},
-        radar::ReportState,
+        radar::{Observation, ReportState},
     },
 };
-use glam::{Vec2, vec2};
+use glam::{Vec2, Vec3, vec2};
 use std::{array, mem, sync::Arc, thread, time::Duration};
 use tokio::time::Instant;
 
 const CLIPS: usize = 20;
 const REPORTS: usize = 96;
-const EPOCHS: usize = 28;
+const EPOCHS: usize = 360;
+const AVERAGE_FROM: usize = EPOCHS * 3 / 4;
+// A solo recording usually contains many more real returns than reflections.
+const NEGATIVE_WEIGHT: f32 = 6.0;
 type Targets = [Option<Person>; PEOPLE];
 type TrainingClip<'clip> = (&'clip [Window], [f32; 3]);
 
@@ -26,7 +32,9 @@ struct Window {
     seen: Instant,
     targets: Targets,
     queries: Vec<(Duration, Targets)>,
+    future: Vec<(f32, Targets)>,
     candidates: Vec<Candidate>,
+    solo: Option<usize>,
 }
 
 struct Candidate {
@@ -48,9 +56,9 @@ impl Window {
 
     fn assign(&self, network: Option<&Network>) -> [Option<usize>; PEOPLE] {
         let mut slots = [None; PEOPLE];
-        if self.candidates.len() == 1 && self.targets.iter().flatten().count() == 1 {
+        if let Some(index) = self.solo {
             if let Some(slot) = self.targets.iter().position(Option::is_some) {
-                slots[slot] = Some(0);
+                slots[slot] = Some(index);
             }
         } else if let Some(network) = network {
             let positions: Vec<_> =
@@ -96,25 +104,56 @@ impl Window {
     }
 }
 
+fn solo_index(last: &mut Option<(u32, Instant, usize)>, report: &Observation, marks: Targets) -> Option<usize> {
+    let previous = last.take();
+    if report.state != ReportState::Complete || marks.iter().flatten().count() != 1 {
+        return None;
+    }
+    let slot = marks.iter().position(Option::is_some)?;
+    let index = if report.tracks.len() == 1 {
+        0
+    } else {
+        let (id, seen, old_slot) = previous?;
+        if slot != old_slot || report.seen.max(seen) - report.seen.min(seen) > super::RECENT {
+            return None;
+        }
+        report.tracks.iter().position(|t| t.id == id)?
+    };
+    *last = Some((report.tracks[index].id, report.seen, slot));
+    Some(index)
+}
+
 fn windows(recording: &Recording) -> Vec<Window> {
     let run = recording.timeline(RoomId::plan_origin());
     let mut history = History::default();
     let mut frames = Vec::new();
     let stride = run.observations.len().div_ceil(REPORTS).max(1);
     let mut seen = [0usize; 3];
+    // Follow an unambiguous object through a labelled solo interval in
+    // either direction. Only the labels use future reports, never the inputs.
+    let mut ids = [None; 3];
+
     let mut next = [run.until; 3];
     let until: Vec<_> = run
         .observations
         .iter()
         .rev()
         .map(|report| {
+            let future = solo_index(&mut ids[report.sensor as usize], report, run.marks_at(report.seen));
             let next = &mut next[report.sensor as usize];
-            mem::replace(next, report.seen)
+            (mem::replace(next, report.seen), future)
         })
         .collect();
-    for (report, until) in run.observations.iter().zip(until.into_iter().rev()) {
+    ids.fill(None);
+    for (report, (until, future)) in run.observations.iter().zip(until.into_iter().rev()) {
         history.record(report);
         let index = report.sensor as usize;
+        let marks = run.marks_at(report.seen);
+        let past = solo_index(&mut ids[index], report, marks);
+        let solo = match (past, future) {
+            (Some(a), Some(b)) if a != b => None,
+            (a, b) => a.or(b),
+        };
         seen[index] += 1;
         if report.state != ReportState::Complete || !seen[index].is_multiple_of(stride) || report.tracks.is_empty() {
             continue;
@@ -122,7 +161,7 @@ fn windows(recording: &Recording) -> Vec<Window> {
         if run.labels.first().is_none_or(|(start, _)| report.seen < *start) {
             continue;
         }
-        let targets = run.marks_at(report.seen);
+        let targets = marks;
         // Query only times for which the label is available and this report
         // would still have been the newest one from this sensor.
         let queries = (1..=QUERY_STEPS)
@@ -139,12 +178,44 @@ fn windows(recording: &Recording) -> Vec<Window> {
                 input: history.input(&candidate),
             })
             .collect();
-        frames.push(Window { sensor: report.sensor, seen: report.seen, targets, queries, candidates });
+        let future = (1..=20)
+            .map(|step| QUERY_INTERVAL * step)
+            .take_while(|&age| report.seen + age <= run.until)
+            .map(|age| (age.as_secs_f32(), run.marks_at(report.seen + age)))
+            .collect();
+        frames.push(Window { future, solo, sensor: report.sensor, seen: report.seen, targets, queries, candidates });
     }
     frames
 }
 
-fn shuffle(indices: &mut [usize], seed: &mut usize) {
+fn resting_places(clip: &[Window]) -> Vec<Rest> {
+    Sensor::ALL
+        .into_iter()
+        .filter_map(|sensor| {
+            let mut samples = Vec::new();
+            let mut person = None;
+            for w in clip.iter().filter(|w| w.sensor == sensor) {
+                let index = w.solo?;
+                let mark = *w.targets.iter().flatten().next()?;
+                let first = person.get_or_insert(mark);
+                if mark.label.posture == Posture::Standing || mark.label != first.label {
+                    return None;
+                }
+                samples.push(w.candidates[index].input.measurement(0)?);
+            }
+            if samples.len() < 5 {
+                return None;
+            }
+            let center = samples.iter().copied().sum::<Vec3>() / samples.len() as f32;
+            if samples.iter().any(|p| p.distance(center) > 0.5) {
+                return None;
+            }
+            Some(Rest { sensor, center, person: person? })
+        })
+        .collect()
+}
+
+pub(super) fn shuffle(indices: &mut [usize], seed: &mut usize) {
     for index in (1..indices.len()).rev() {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         indices.swap(index, *seed % (index + 1));
@@ -166,9 +237,33 @@ pub(super) fn fit(recordings: &[Arc<Recording>]) -> (Option<Snapshot>, Readiness
     let mut readiness = Readiness { solo_clips: counts.map(|count| count as u8), ..Readiness::default() };
     let mut held = vec![false; frames.len()];
     let mut reserve = if frames.len() >= 6 { 2 } else { usize::from(frames.len() >= 4) };
-    for (index, support) in support.iter().take(support.len().saturating_sub(2)).enumerate() {
+    // Prefer shorter repeats. Never reserve the only example of a place/posture
+    // for a sensor, even if it has many examples elsewhere.
+    let mut order: Vec<_> = (0..frames.len().saturating_sub(2)).collect();
+    order.sort_by_key(|&i| frames[i].len());
+    for index in order {
+        let support = &support[index];
         if reserve == 0 {
             break;
+        }
+        let covered = frames[index].iter().all(|window| {
+            window.targets.iter().flatten().all(|person| {
+                frames.iter().enumerate().any(|(i, other)| {
+                    i != index
+                        && !held[i]
+                        && other.iter().any(|w| {
+                            w.sensor == window.sensor
+                                && w.candidates.len() == 1
+                                && w.targets.iter().flatten().any(|p| {
+                                    p.label.posture == person.label.posture
+                                        && p.label.position.distance_squared(person.label.position) < 0.5 * 0.5
+                                })
+                        })
+                })
+            })
+        });
+        if !covered || frames[index].is_empty() {
+            continue;
         }
         let enough_clips = counts.iter().sum::<usize>() - support.iter().filter(|&&yes| yes).count() >= 2;
         if enough_clips && support.iter().zip(counts).all(|(&found, count)| !found || count >= 2) {
@@ -193,7 +288,7 @@ pub(super) fn fit(recordings: &[Arc<Recording>]) -> (Option<Snapshot>, Readiness
             if *held {
                 return None;
             }
-            let recency = newer.map(|count| 0.70f32.powi(count).max(0.10));
+            let recency = newer.map(|count| 0.85f32.powi(count).max(0.30));
             for (count, &has_example) in newer.iter_mut().zip(support) {
                 *count += i32::from(has_example);
             }
@@ -205,13 +300,16 @@ pub(super) fn fit(recordings: &[Arc<Recording>]) -> (Option<Snapshot>, Readiness
     let labels = || training_windows().flat_map(|window| window.targets.into_iter().flatten());
     let postures = array::from_fn(|index| labels().any(|person| person.label.posture as usize == index));
     let facing = labels().any(|person| person.facing.is_some());
-    let presence = training_windows().any(|window| window.targets.iter().all(Option::is_none));
+    let presence = training_windows().any(|window| {
+        window.targets.iter().all(Option::is_none) || (window.solo.is_some() && window.candidates.len() > 1)
+    });
     let moving = Sensor::ALL.map(|sensor| {
         trained[sensor as usize] && training_windows().any(|window| window.sensor == sensor && window.has_motion())
     });
     let mut network = Network::new(presence, postures, facing);
     let mut seed = 83usize;
     let mut pool = Vec::new();
+    let mut average = network.clone();
     for epoch in 0..EPOCHS {
         if [0, 8, 16, 22].contains(&epoch) {
             pool.clear();
@@ -225,10 +323,10 @@ pub(super) fn fit(recordings: &[Arc<Recording>]) -> (Option<Snapshot>, Readiness
                     .collect();
                 let stride = samples.len().div_ceil(REPORTS).max(1);
                 let weight = 32.0 / samples.len().div_ceil(stride).max(32) as f32;
-                samples
-                    .into_iter()
-                    .step_by(stride)
-                    .map(move |example| Example { weight: example.weight * weight, ..example })
+                samples.into_iter().step_by(stride).map(move |example| Example {
+                    weight: example.weight * weight * if example.target.is_none() { NEGATIVE_WEIGHT } else { 1.0 },
+                    ..example
+                })
             }));
         }
         let mut order: Vec<_> = (0..pool.len()).collect();
@@ -241,20 +339,120 @@ pub(super) fn fit(recordings: &[Arc<Recording>]) -> (Option<Snapshot>, Readiness
                 // newest measurement must still locate someone on its own.
                 let mut input = example.input;
                 input.steps[0] = input.steps[input.len - 1];
+                input.steps[0][13..].fill(0.);
                 input.len = 1;
                 network.train(&Example { input, ..*example }, rate);
             } else {
                 network.train(example, rate);
             }
         }
+        if epoch >= AVERAGE_FROM {
+            average.blend_encoder(&network, 1. / (epoch - AVERAGE_FROM + 1) as f32);
+        }
         thread::yield_now();
     }
+    network = average;
     train_tracks(&mut network, &train, trained, moving);
-    let mut snapshot = Snapshot { network, validation: None, trained, moving };
-    snapshot.validation =
-        replay::validate(clips.iter().zip(held).filter(|(_, held)| *held).map(|(clip, _)| clip.as_ref()), &snapshot);
+    let held_out = clips.iter().zip(held).filter(|(_, held)| *held).map(|(clip, _)| Arc::clone(clip)).collect();
+    let rests = train.iter().flat_map(|(clip, _)| resting_places(clip)).collect();
+    let decoder = fit_trajectory(&network, &train, trained);
+    let mut snapshot = Snapshot { decoder, rests, network, validation: None, trained, moving, held_out };
+    snapshot.validation = replay::validate(snapshot.held_out.iter().map(AsRef::as_ref), &snapshot);
     readiness.ready = trained;
     (Some(snapshot), readiness)
+}
+
+fn fit_trajectory(network: &Network, train: &[TrainingClip<'_>], trained: [bool; 3]) -> Option<Arc<Decoder>> {
+    let mut samples = Vec::new();
+    let mut pairs = Vec::new();
+    let mut other: [Vec<Signature>; 3] = array::from_fn(|_| Vec::new());
+    for (clip, _) in train {
+        let mut positive: [Vec<Signature>; 3] = array::from_fn(|_| Vec::new());
+        let mut previous: [[Option<Signature>; 3]; PEOPLE] = [[None; 3]; PEOPLE];
+        for window in clip.iter().filter(|w| trained[w.sensor as usize]) {
+            let slots = window.assign(Some(network));
+            let mut report = Vec::new();
+            for (i, candidate) in window.candidates.iter().enumerate() {
+                let (track, state) = network.predict(&candidate.input);
+                let current = Signature {
+                    sensor: window.sensor,
+                    id: candidate.id,
+                    seen: window.seen,
+                    position: track.position,
+                    height: candidate.height,
+                    state,
+                    elapsed: 0.,
+                    uncertainty: track.uncertainty,
+                };
+                let assigned = slots.iter().position(|idx| *idx == Some(i));
+                if slots.iter().flatten().count() == window.targets.iter().flatten().count() {
+                    report.push((current, assigned.is_some()));
+                }
+                if let Some(slot) = assigned {
+                    let person = window.targets[slot].unwrap();
+                    // A lone return is not necessarily the labelled person. Reject a
+                    // gross mismatch only when both other radars support the label.
+                    let supported = previous[slot]
+                        .iter()
+                        .flatten()
+                        .filter(|s| {
+                            s.sensor != current.sensor
+                                && current.seen.duration_since(s.seen) <= super::RECENT
+                                && s.position.distance(person.label.position) < 1.25
+                        })
+                        .count();
+                    if supported == 2 && current.position.distance(person.label.position) > 2.0 {
+                        samples.push(Sample::new(network, &[current], Vec::new(), false, Vec2::ZERO));
+                        previous[slot][window.sensor as usize] = None;
+                        continue;
+                    }
+                    positive[window.sensor as usize].push(current);
+                    previous[slot][window.sensor as usize] = Some(current);
+                    let sources: Vec<_> = previous[slot]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .filter(|s| current.seen.duration_since(s.seen) <= super::RECENT)
+                        .collect();
+                    let future = window
+                        .future
+                        .iter()
+                        .filter_map(|(t, marks)| Some((*t, marks[slot]?.label.position - person.label.position)))
+                        .collect();
+                    samples.push(Sample::new(
+                        network,
+                        &sources,
+                        future,
+                        true,
+                        person.label.position - network.fuse(&sources).1.position,
+                    ));
+                } else if slots.iter().flatten().count() == window.targets.iter().flatten().count() {
+                    samples.push(Sample::new(network, &[current], Vec::new(), false, Vec2::ZERO));
+                }
+            }
+            for &(a, real) in &report {
+                for &(b, valid) in &report {
+                    if a.id != b.id && (valid || real) {
+                        pairs.push((a, b, real));
+                    }
+                }
+            }
+        }
+        // Synthetic two-person reports from independent solo recordings. Use
+        // the same radar and separated locations, with both orderings valid.
+        for (views, bank) in positive.into_iter().zip(&mut other) {
+            for a in views.iter().step_by(4) {
+                if let Some(b) = bank.iter().rev().find(|b| b.position.distance(a.position) > 2.) {
+                    pairs.extend([(*a, *b, true), (*b, *a, true)]);
+                }
+            }
+            bank.extend(views);
+        }
+    }
+    if samples.len() < 6 {
+        return None;
+    }
+    Some(Arc::new(Decoder::fit(&samples, &pairs)))
 }
 
 fn train_tracks(network: &mut Network, train: &[TrainingClip<'_>], trained: [bool; 3], moving: [bool; 3]) {
@@ -375,6 +573,48 @@ mod tests {
     use std::slice;
 
     #[test]
+    fn solo_labels_can_resolve_early_reflections_without_future_inputs() {
+        let start = Instant::now();
+        let labels = [
+            Some(Person { label: Label { position: Vec2::ZERO, posture: Posture::Standing }, facing: None }),
+            None,
+            None,
+            None,
+        ];
+        let report = |i, ids: &[u32]| {
+            let tracks: Vec<_> =
+                ids.iter().map(|&id| RadarTrack { id, x: id as f32, y: 1., ..RadarTrack::default() }).collect();
+            Observation {
+                sensor: Sensor::Lounge,
+                seen: start + Duration::from_secs(i),
+                event: Some(test_event(&tracks)),
+                tracks,
+                delay: Duration::ZERO,
+                state: ReportState::Complete,
+            }
+        };
+        let recording = Run {
+            until: start + Duration::from_secs(6),
+            labels: vec![(start, labels)],
+            observations: vec![
+                report(0, &[1, 2]),
+                report(1, &[2]),
+                report(2, &[2, 3]),
+                report(3, &[3]),
+                report(4, &[]),
+                report(5, &[1, 3]),
+            ],
+            last: [None; 3],
+            origin: RoomId::plan_origin(),
+        }
+        .finish();
+        let frames = windows(&recording);
+        assert_eq!(frames[0].solo, Some(1));
+        assert_eq!(frames[0].candidates[1].input.len, 1);
+        assert_eq!(frames[2].solo, None, "contradictory IDs are ambiguous");
+        assert_eq!(frames[4].solo, None, "a gap terminates continuity");
+    }
+    #[test]
     fn elapsed_queries_learn_where_a_walking_person_is_now() {
         let start = Instant::now();
         let position = |tenths: u32| vec2(-2.0, -2.0 + tenths as f32 * 0.06);
@@ -437,9 +677,9 @@ mod tests {
         }
         let seen = frame.people[0].seen;
         let id = frame.tracks[0].id;
-        let at_report = frame.tracks[0].position;
+        let at_report = frame.people[0].detection.position;
         assert_eq!(snapshot.next_query(&history, seen, true), Some(seen + QUERY_INTERVAL));
-        ids.refresh(&snapshot, &history, seen + QUERY_AGE, &mut frame);
+        ids.refresh(&snapshot, seen + QUERY_AGE, &mut frame);
         assert_eq!(frame.people[0].seen, seen);
         assert_eq!(frame.people[0].detection.position, at_report);
         assert_eq!(frame.tracks[0].id, id);
@@ -495,6 +735,24 @@ mod tests {
             assert!(estimate.posture[Posture::Lying as usize].is_some_and(|confidence| confidence >= 0.70));
             estimate.position
         };
+        // A known resting location requires consecutive stable observations.
+        // Moving out of the calibrated region must release the constraint.
+        let stable = fit(&[Arc::clone(&original), Arc::clone(&original)]).0.unwrap();
+        let run = original.timeline(origin);
+        let mut history = History::default();
+        for (i, report) in run.observations.iter().take(3).enumerate() {
+            let mut report = report.clone();
+            if i == 2 {
+                report.tracks[0].x += 0.75;
+            }
+            history.record(&report);
+            let estimate = &stable.estimates(&history, report.seen)[0];
+            assert_eq!(estimate.rest.is_some(), i == 1);
+        }
+        let mut split = vec![Arc::clone(&original); 2];
+        split.extend(vec![Arc::clone(&newer); 4]);
+        let snapshot = fit(&split).0.unwrap();
+        assert!(snapshot.held_out.iter().filter(|clip| Arc::ptr_eq(clip, &original)).count() <= 1);
         let mut clips = vec![Arc::clone(&original); 6];
         assert!(predict(&clips).distance(old) < 0.45);
         clips.push(Arc::clone(&newer));
@@ -614,5 +872,109 @@ mod tests {
         }
         assert_eq!(frame.tracks.len(), 2);
         assert_ne!(frame.tracks[0].id, frame.tracks[1].id);
+    }
+
+    // Combine two static, independently labelled runs at the raw report level.
+    // A second person has a separate local ID even if the original radars reused one.
+    fn overlap(a: &Recording, b: &Recording) -> Option<Recording> {
+        let origin = RoomId::plan_origin();
+        let mut left = a.timeline(origin);
+        let right = b.timeline(origin);
+        let single = |run: &Run| {
+            let &(start, marks) = run.labels.first()?;
+            if run.labels.len() != 1 || marks.iter().flatten().count() != 1 {
+                return None;
+            }
+            Some((start, *marks.iter().flatten().next()?))
+        };
+        let (start, first) = single(&left)?;
+        let (other, second) = single(&right)?;
+        if first.label.position.distance(second.label.position) < 2.0 {
+            return None;
+        }
+        left.labels = vec![(start, [Some(first), Some(second), None, None])];
+        left.until = left.until.min(start + (right.until - other));
+        left.observations.retain_mut(|r| {
+            if r.seen > left.until || r.state != ReportState::Complete {
+                return false;
+            }
+            let at = other + (r.seen - start);
+            let nearest = right
+                .observations
+                .iter()
+                .filter(|s| s.sensor == r.sensor && s.state == ReportState::Complete)
+                .min_by_key(|s| s.seen.max(at) - s.seen.min(at));
+            let Some(s) = nearest.filter(|s| s.seen.max(at) - s.seen.min(at) <= Duration::from_millis(750)) else {
+                return false;
+            };
+            r.tracks.extend(s.tracks.iter().cloned().map(|mut t| {
+                t.id ^= 1 << 31;
+                t
+            }));
+            r.event = Some(test_event(&r.tracks));
+            true
+        });
+        Some(left.finish())
+    }
+
+    #[test]
+    #[expect(clippy::print_stderr, reason = "local replay report for --nocapture")]
+    #[ignore = "requires LARES_REPLAY pointing to a calibration journal"]
+    fn journal_replay() {
+        use std::{env, fs};
+        let Ok(path) = env::var("LARES_REPLAY") else { return };
+        let recordings: Vec<Recording> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let clips: Vec<_> = recordings.into_iter().map(Arc::new).collect();
+        let (snapshot, ready) = fit(&clips);
+        let snapshot = snapshot.unwrap();
+        eprintln!("support {ready:?}");
+        let mut baseline = snapshot.clone();
+        baseline.decoder = None;
+        for (i, a) in snapshot.held_out.iter().enumerate() {
+            for b in &snapshot.held_out[..i] {
+                if let Some(mixed) = overlap(a, b) {
+                    eprintln!("synthetic pair {:?}", replay::validate([&mixed].into_iter(), &snapshot));
+                }
+            }
+        }
+        for (i, clip) in clips.iter().enumerate() {
+            let held = snapshot.held_out.iter().any(|c| Arc::ptr_eq(c, clip));
+            let run = clip.timeline(RoomId::plan_origin());
+            if run.labels.len() == 1 {
+                let mut history = History::default();
+                let mut ids = Identities::default();
+                let mut previous: Option<(u32, Vec2)> = None;
+                let mut travel = 0.;
+                let mut peak = 0f32;
+                for r in &run.observations {
+                    history.record(r);
+                    let mut frame = Frame::default();
+                    ids.publish(&snapshot, snapshot.estimates(&history, r.seen), r.seen, &mut frame);
+                    if let [t] = frame.tracks.as_slice() {
+                        if let Some((id, pos)) = previous
+                            && t.id == id
+                        {
+                            let step = pos.distance(t.position);
+                            travel += step;
+                            peak = peak.max(step);
+                        }
+                        previous = Some((t.id, t.position));
+                    }
+                }
+                eprintln!("still {i} travel={travel:.3} peak={peak:.3}");
+            }
+            let (score, motion) = replay::diagnostics(clip, &snapshot).unwrap();
+            let (_, before) = replay::diagnostics(clip, &baseline).unwrap();
+            eprintln!("before {i} {before:?}");
+            eprintln!("motion {i} {motion:?}");
+            eprintln!(
+                "clip {i} held={held} error={:.3} missed={:.2} extra={:.2} posture={:.2} light={:?}",
+                score.position_error.unwrap_or(-1.),
+                score.missed_rate.unwrap_or(-1.),
+                score.false_positive_rate.unwrap_or(-1.),
+                score.posture_accuracy.unwrap_or(-1.),
+                score.lighting
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 //! Authored room footprints, shared by the headless controller and the rendered floor plan.
+use crate::protocol::LightGroup;
 #[cfg(feature = "client")]
 use crate::protocol::tracks::Sensor;
 use glam::{Vec2, vec2};
@@ -10,6 +11,11 @@ pub mod model;
 
 /// The bed's centre and footprint in the bedroom, as it lies along the room's x axis.
 pub const BED: (Vec2, Vec2) = (vec2(0.8, -0.45), vec2(2.1, 1.4));
+
+// Shared plan-space footprints, in room-local coordinates.
+pub const DESK: (Vec2, Vec2) = (vec2(2.65, -0.46), vec2(0.66, 1.42));
+pub const SOFA: (Vec2, Vec2) = (vec2(-2.525, 0.20), vec2(0.95, 2.28));
+pub const PASSAGES: [(Vec2, Vec2); 2] = [(vec2(-2.2, 1.35), vec2(1.6, 0.3)), (vec2(-0.15, 1.8), vec2(0.2, 1.0))];
 
 /// The modelled mounting point and aim, in the room's authored coordinates.
 #[cfg(feature = "client")]
@@ -79,6 +85,40 @@ plan! {
 }
 
 impl RoomId {
+    pub const fn doorway(self) -> Option<(Vec2, f32)> {
+        Some(match self {
+            Self::Hall => (vec2(-1.7, 2.55), 0.8),
+            Self::Bedroom => (vec2(-0.25, 1.35), 0.8),
+            Self::Ensuite => (vec2(0.8, -0.85), 0.8),
+            Self::Storage | Self::EntranceStorage => (vec2(0.75, 0.), 0.8),
+            Self::Boiler => (vec2(0., 0.5), 0.6),
+            Self::Spare => (vec2(-1.1, -0.9), 0.8),
+            Self::Bathroom => (vec2(0.7, -1.), 0.8),
+            Self::Kitchen | Self::Lounge => return None,
+        })
+    }
+
+    #[cfg(feature = "server")]
+    pub fn surroundings(point: Vec2, neighbor: Vec2) -> f32 {
+        let Some(room) = Self::at(point) else { return 0. };
+        let inside = |p: Vec2, (center, size): (Vec2, Vec2)| (p - center).abs().cmple(size * 0.5).all();
+        if Self::at(neighbor) == Some(room) {
+            let local = neighbor - room.footprint().0;
+            let occupied = match room {
+                Self::Bedroom => inside(local, BED),
+                Self::Lounge => inside(local, SOFA) || inside(local, DESK),
+                _ => false,
+            };
+            return if occupied { 0.5 } else { 1. };
+        }
+        let mid = point.midpoint(neighbor);
+        let open = Self::ALL
+            .iter()
+            .any(|r| r.doorway().is_some_and(|(center, width)| mid.distance(r.footprint().0 + center) < width * 0.5))
+            || PASSAGES.iter().any(|&passage| inside(mid - Self::Lounge.footprint().0, passage));
+        if open { 0.75 } else { 0. }
+    }
+
     #[cfg(feature = "server")]
     pub fn at(point: Vec2) -> Option<Self> {
         Self::ALL.iter().copied().find(|room| {
@@ -93,6 +133,25 @@ impl RoomId {
             let (position, outline) = room.footprint();
             outline.iter().map(move |&corner| position + corner)
         }))
+    }
+}
+
+type Fixtures = (LightGroup, &'static [(f32, f32)]);
+
+impl RoomId {
+    /// The renderer and the presence controller share the same groups and fixture positions.
+    pub const fn lights(self) -> &'static [Fixtures] {
+        match self {
+            Self::Hall => &[(LightGroup::Hall, &[(-1.675, 0.0), (0.0, 0.0), (1.675, 0.0), (-1.7, 1.55)])],
+            Self::Kitchen => &[(LightGroup::Kitchen, &[(-0.5, 0.0), (0.7, 0.0)])],
+            Self::Lounge => &[
+                (LightGroup::LoungeLeft, &[(0.70, -0.65), (2.10, -0.65), (0.70, 0.65), (2.10, 0.65)]),
+                (LightGroup::LoungeRight, &[(-2.10, -0.65), (-0.70, -0.65), (-2.10, 0.65), (-0.70, 0.65)]),
+            ],
+            Self::Bedroom => &[(LightGroup::Bedroom, &[(-0.95, -0.95), (0.95, -0.95), (-0.95, 0.15), (0.95, 0.15)])],
+            Self::Spare => &[(LightGroup::Spare, &[(-0.725, -0.1), (0.725, -0.1)])],
+            _ => &[],
+        }
     }
 }
 

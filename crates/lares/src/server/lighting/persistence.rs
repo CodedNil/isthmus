@@ -18,7 +18,7 @@ use tokio::{
 };
 use tracing::warn;
 
-const STATE_HEADER: &[u8] = b"LARES\x01";
+const STATE_HEADER: &[u8] = b"LARES\x02";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Saved {
@@ -89,6 +89,13 @@ impl Store {
 
 fn read_state(path: &Path) -> io::Result<Saved> {
     let bytes = fs::read(path)?;
+    if let Some(payload) = bytes.strip_prefix(b"LARES\x01") {
+        // V1 already kept all six histories, but only the first five overrides.
+        let (history, old): ([Vec<LightEvent>; 6], [Option<Override>; 5]) = decode(payload)?;
+        let mut overrides = [None; ZONES.len()];
+        overrides[..old.len()].copy_from_slice(&old);
+        return Ok(Saved { history, overrides });
+    }
     let payload =
         bytes.strip_prefix(STATE_HEADER).ok_or_else(|| invalid("unrecognized Lares state format or version"))?;
     decode(payload)
@@ -132,6 +139,20 @@ mod tests {
     use tempfile::tempdir;
     use tokio::time::timeout;
 
+    #[test]
+    fn migrates_five_overrides_without_losing_history() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(STATE_FILE);
+        let mut history: [Vec<LightEvent>; 6] = Default::default();
+        history[5].push(LightEvent { time: 10, on: true, trigger: LightTrigger::Lares });
+        let payload = encode(&(&history, [Some(Override::Off); 5])).unwrap();
+        fs::write(&path, [b"LARES\x01".as_slice(), &payload].concat()).unwrap();
+        let saved = read_state(&path).unwrap();
+        assert_eq!(saved.history, history);
+        assert!(saved.overrides[..5].iter().all(|v| matches!(v, Some(Override::Off))));
+        assert!(saved.overrides[5].is_none());
+    }
+
     #[tokio::test]
     async fn saves_history_and_restores_unexpired_overrides() {
         let directory = tempdir().unwrap();
@@ -141,7 +162,10 @@ mod tests {
         let mut history: [Vec<LightEvent>; LightGroup::ALL.len()] = Default::default();
         history[LightGroup::Hall as usize].push(event);
         let hold = Manual::OnUntil(store.started + MANUAL_ON / 2);
-        store.record(&history, [Manual::Off, hold, Manual::Auto, Manual::Auto, Manual::Auto]);
+        let mut manual = [Manual::Auto; ZONES.len()];
+        manual[0] = Manual::Off;
+        manual[1] = hold;
+        store.record(&history, manual);
 
         timeout(Duration::from_secs(3), async {
             while !path.is_file() {

@@ -68,7 +68,12 @@ impl Pipelines {
         let mut jobs: Vec<_> = P::SHADERS.iter().enumerate().collect();
         jobs.sort_unstable_by_key(|(_, entry)| Reverse(entry.code[1].len()));
         // Compile small presentation shaders first so apps can draw while large shaders build.
-        let first_small = jobs.iter().take_while(|(_, entry)| entry.code[1].len() > LARGE_SHADER_BYTES).count();
+        // On Android even small shader compilations must yield to activity callbacks.
+        let first_small = if cfg!(target_os = "android") {
+            jobs.len()
+        } else {
+            jobs.iter().take_while(|(_, entry)| entry.code[1].len() > LARGE_SHADER_BYTES).count()
+        };
         let (deferred, jobs) = jobs.split_at(first_small);
         let parallelism = if cfg!(target_os = "android") { 1 } else { 4 };
         let count = thread::available_parallelism().map_or(1, usize::from).min(parallelism).min(jobs.len());
@@ -130,7 +135,9 @@ impl Pipelines {
                         .map(|&(index, entry)| {
                             let began = Instant::now();
                             let result = shared.compile(cache, format, layout, entry, statistics);
-                            tracing::info!(shader = entry.name, elapsed = ?began.elapsed(), "large pipeline ready");
+                            if entry.code[1].len() > LARGE_SHADER_BYTES {
+                                tracing::info!(shader = entry.name, elapsed = ?began.elapsed(), "large pipeline ready");
+                            }
                             (index, entry.name, result)
                         })
                         .collect()

@@ -419,10 +419,7 @@ impl Calibration {
                 {
                     "Point the facing dot toward the feet".into()
                 }
-                Status::Idle if self.marks.iter().any(Option::is_some) => {
-                    let [kitchen, lounge, bedroom] = self.readiness.solo_clips;
-                    format!("Kitchen {kitchen} · Lounge {lounge} · Bedroom {bedroom}")
-                }
+                Status::Idle if self.marks.iter().any(Option::is_some) => "Drag to adjust position".into(),
                 Status::Idle => "Tap to place a person".into(),
                 Status::Recording => "Drag a person as they move".into(),
                 Status::Preview(preview) if preview.usable => {
@@ -434,7 +431,7 @@ impl Calibration {
                         },
                     )
                 }
-                Status::Preview(_) => "No usable radar reports".into(),
+                Status::Preview(_) => "Too few radar samples · retry longer".into(),
                 Status::Saved => "Calibration saved".into(),
                 Status::Error(error) => error.clone(),
             }
@@ -460,12 +457,7 @@ impl Calibration {
         }
         Self::text(frame, heading, &info, INK, scale);
         if matches!(self.status, Status::Idle) && self.marks.iter().all(Option::is_none) {
-            for (column, (name, count)) in
-                ["Kitchen", "Lounge", "Bedroom"].into_iter().zip(self.readiness.solo_clips).enumerate()
-            {
-                let tint = if self.readiness.ready[column] { INK } else { MARK };
-                Self::text(frame, Self::cell(panel, 1, column), &format!("{name} {count}"), tint, scale);
-            }
+            Self::text(frame, Self::row(panel, 1), "Use + to add another person", INK, scale);
         } else if self.editable() {
             for (column, (posture, name)) in POSTURES.into_iter().enumerate() {
                 let cell = Self::cell(panel, 1, column);
