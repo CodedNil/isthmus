@@ -49,8 +49,8 @@ tokio = { version = "1.54.2", features = [
 tokio-tungstenite = "0.30.0"
 
 # Diagnostics
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = "0.3.23"
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = "0.3.24"
 
 # Serialization and URL encoding
 form_urlencoded = "1.2.3"

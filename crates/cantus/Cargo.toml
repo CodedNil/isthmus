@@ -68,7 +68,7 @@ tempfile.workspace = true
 # Configuration and serialization
 schemars = { version = "1.2.3", features = ["arrayvec07", "preserve_order"] }
 serde.workspace = true
-serde-saphyr = { version = "3.0.0", default-features = false, features = [
+serde-saphyr = { version = "3.1.0", default-features = false, features = [
     "deserialize",
     "serialize",
 ] }

@@ -23,13 +23,14 @@ let
     lockFile = ./Cargo.lock;
     outputHashes."ash-0.38.0+1.4.352" =
       (lib.importJSON ./crate-hashes.json)
-      ."git+https://github.com/ash-rs/ash.git?rev=80e5856982af6651d56337f9a10e46308145c2d2#ash@0.38.0+1.4.352";
+      ."git+https://github.com/ash-rs/ash.git?rev=69caaf042f4a570e0a353ad6d5b72878fb0c77fa#ash@0.38.0+1.4.352";
   };
   workspace = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
+      ./crate-hashes.json
       ./LICENSE
       (lib.fileset.fileFilter (file: file.name != ".env" && !lib.hasPrefix ".env." file.name) ./crates)
     ];
@@ -44,8 +45,12 @@ let
       })
     ];
   };
-  cargo = import ./Cargo.nix {
-    inherit pkgs;
+  inherit (import "${pkgs.crate2nix.src}/tools.nix" { inherit pkgs; }) appliedCargoNix;
+  generated = appliedCargoNix {
+    name = "isthmus";
+    src = workspace;
+  };
+  cargo = generated.override {
     buildRustCrateForPkgs =
       builderPkgs:
       builderPkgs.buildRustCrate.override {

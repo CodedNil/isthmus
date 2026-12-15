@@ -14,7 +14,7 @@ isthmus_macros.workspace = true
 spirv-std = "0.11.0"
 
 [target.'cfg(not(target_arch = "spirv"))'.dependencies]
-ash = { git = "https://github.com/ash-rs/ash.git", rev = "80e5856982af6651d56337f9a10e46308145c2d2" }
+ash = { git = "https://github.com/ash-rs/ash.git", rev = "69caaf042f4a570e0a353ad6d5b72878fb0c77fa" }
 # gpu-allocator 0.28 uses the crates.io ash API.
 ash-allocator = { package = "ash", version = "0.38.0" }
 gpu-allocator = { version = "0.28.0", default-features = false, features = [

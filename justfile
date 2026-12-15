@@ -4,7 +4,6 @@ default: cantus
 
 update:
     cargo update
-    crate2nix generate
 
 cantus:
     cargo run --locked -p cantus --features rebuild-shaders -- --update-nix-options

@@ -82,7 +82,6 @@ rec {
           ];
           packages = with pkgs; [
             rust
-            crate2nix
             just
             nixfmt
             pkg-config
